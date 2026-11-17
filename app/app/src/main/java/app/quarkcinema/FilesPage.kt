@@ -107,10 +107,39 @@ fun FilesPage(
 
         state = LayerState.Loading
         state = try {
-            val stoken = viewModel.shareStoken(hit.shareUrl)
-            val listing = quark.listShareDir(store.cookie, hit.shareId, stoken, currentFid)
-            if (currentFid == "0") viewModel.putShare(hit.shareUrl, listing, stoken)
-            LayerState.Ready(listing)
+            if (currentFid == "0") {
+                /**
+                 * 根目录：stoken 必须先换到手。
+                 *
+                 * 之前这里直接拿 `viewModel.shareStoken()` 的返回值去请求，
+                 * 但新点的资源缓存里根本没有 stoken —— 空串发给服务端，
+                 * 就是那句 `guest missing pwd_id or stoken` 的来源。
+                 *
+                 * resolveShare 内部会先调 /share/sharepage/token 换 stoken，
+                 * 再列根目录，返回的 DirListing 自带 stoken，一并缓存，
+                 * 之后进子目录才有凭据可用。
+                 */
+                val cached = viewModel.shareStoken(hit.shareUrl)
+                val listing = if (cached.isEmpty()) {
+                    quark.resolveShare(store.cookie, hit.shareUrl)
+                } else {
+                    quark.listShareDir(store.cookie, hit.shareId, cached, "0")
+                }
+                viewModel.putShare(hit.shareUrl, listing, listing.stoken)
+                LayerState.Ready(listing)
+            } else {
+                /**
+                 * 子目录：走到这里说明根目录已经加载过，stoken 必然在缓存里。
+                 * 万一没有（比如缓存被清），明确提示重新登录，别再发空 token。
+                 */
+                val cached = viewModel.shareStoken(hit.shareUrl)
+                if (cached.isEmpty()) {
+                    LayerState.Failed("登录态已失效，请退出后重新登录")
+                } else {
+                    val listing = quark.listShareDir(store.cookie, hit.shareId, cached, currentFid)
+                    LayerState.Ready(listing)
+                }
+            }
         } catch (e: Exception) {
             LayerState.Failed(e.message ?: "读取失败")
         }

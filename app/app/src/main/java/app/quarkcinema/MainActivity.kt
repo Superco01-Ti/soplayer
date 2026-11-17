@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -85,7 +86,6 @@ class MainActivity : ComponentActivity() {
 /** 当前在哪一页。 */
 private sealed interface Screen {
     data object Search : Screen
-    data object Login : Screen
     data class Files(val hit: SearchHit) : Screen
     data class Play(val session: PlaySession, val title: String) : Screen
 }
@@ -105,6 +105,16 @@ private fun AppRoot(initialKeyword: String = "") {
     var transientError by remember { mutableStateOf<String?>(null) }
     // 登录态变化要能触发重组，所以单独用一个版本号
     var sessionVersion by remember { mutableStateOf(0) }
+
+    /** 登录走独立 Activity（WebView + 输入法在 Compose 里不工作）。 */
+    val launchLogin = rememberLoginLauncher { cookie ->
+        scope.launch {
+            val account = SessionProbe.probe(cookie)
+            store.saveSession(cookie, account)
+            sessionVersion += 1
+            transientError = null
+        }
+    }
 
     fun runSearch() {
         val term = keyword.trim()
@@ -134,8 +144,8 @@ private fun AppRoot(initialKeyword: String = "") {
             state = state,
             store = store,
             sessionVersion = sessionVersion,
-            // 未登录时点这条会直接进登录页 —— 用户不需要知道 cookie 是什么
-            onLogin = { screen = Screen.Login },
+            // 未登录时点这条会直接拉起登录 —— 用户不需要知道 cookie 是什么
+            onLogin = launchLogin,
             onLogout = {
                 store.clear()
                 sessionVersion += 1
@@ -144,22 +154,9 @@ private fun AppRoot(initialKeyword: String = "") {
             onOpenHit = { hit ->
                 if (!store.hasCookie) {
                     transientError = "请先登录夸克网盘"
-                    screen = Screen.Login
+                    launchLogin()
                 } else {
                     screen = Screen.Files(hit)
-                }
-            },
-        )
-
-        is Screen.Login -> LoginScreen(
-            onBack = { screen = Screen.Search },
-            onLoggedIn = { cookie ->
-                // 拿到 cookie 后再探测一次，把昵称/会员一并存下来
-                scope.launch {
-                    val account = SessionProbe.probe(cookie)
-                    store.saveSession(cookie, account)
-                    sessionVersion += 1
-                    screen = Screen.Search
                 }
             },
         )
@@ -224,7 +221,18 @@ private fun SearchPage(
     val loggedIn = remember(sessionVersion) { store.hasCookie }
     val label = remember(sessionVersion, loggedIn) { store.displayLabel }
 
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+    /**
+     * imePadding：软键盘弹出时把整列往上顶，列表才不会被遮住。
+     *
+     * 没有它，键盘会盖住结果列表 —— 用户看不见也点不到列表项，
+     * 表现就是"点了没反应"。
+     */
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
+            .padding(horizontal = 16.dp)
+    ) {
         Spacer(Modifier.height(48.dp))
 
         Text("夸克影视", color = TextMain, fontSize = 26.sp, fontWeight = FontWeight.Bold)

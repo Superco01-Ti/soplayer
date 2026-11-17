@@ -47,6 +47,39 @@ object SessionProbe {
         }
     }
 
+    /**
+     * 同 [isUsable] 的阻塞版本。
+     *
+     * 给 `LoginWebActivity` 的轮询线程用 —— 那里是普通 Thread 而非协程，
+     * 调用 suspend 函数需要额外搭 bridge，不如直接暴露一个同步入口。
+     */
+    fun isUsableBlocking(cookie: String): Boolean {
+        if (cookie.isBlank()) return false
+        return try {
+            val request = Request.Builder()
+                .url("https://pan.quark.cn/account/info?fr=pc&platform=pc")
+                .header("user-agent", QuarkApi.USER_AGENT)
+                .header("origin", "https://pan.quark.cn")
+                .header("referer", "https://pan.quark.cn/")
+                .header("accept", "application/json, text/plain, */*")
+                .header("cookie", cookie)
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (text.isEmpty()) return false
+                val payload = JSONObject(text)
+                payload.optBoolean("success") == true &&
+                    payload.optJSONObject("data")?.let { data ->
+                        data.optString("nick_name").isNotEmpty() ||
+                            data.optString("nickname").isNotEmpty()
+                    } == true
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     /** 取账号信息；失败返回 null。 */
     suspend fun probe(cookie: String): AccountInfo? = withContext(Dispatchers.IO) {
         if (cookie.isBlank()) return@withContext null

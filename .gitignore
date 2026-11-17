@@ -1,0 +1,19 @@
+# 凭据与运行时数据：绝不入库
+server/var/
+
+# 依赖
+node_modules/
+.pnpm-store/
+
+# 构建产物
+app/build/
+app/.gradle/
+*.apk
+*.aab
+
+# 编辑器与系统
+.idea/
+.vscode/
+*.log
+.DS_Store
+Thumbs.db

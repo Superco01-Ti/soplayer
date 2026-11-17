@@ -1,0 +1,13 @@
+{
+  "name": "quarkcinema-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "影视刮削后端：检索公开分享 → 转存公共夸克账号 → HLS 代理播放",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "check:search": "node scripts/check-search.mjs"
+  }
+}

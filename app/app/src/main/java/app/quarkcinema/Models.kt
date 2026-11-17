@@ -67,10 +67,28 @@ data class DirListing(
     val dirs: List<DriveEntry> get() = entries.filter { it.isDir }
 }
 
-/** 播放会话：HLS 清单地址 + 能过 CDN 校验的完整 cookie。 */
+/**
+ * 播放会话：媒体地址 + 能过 CDN 校验的完整 cookie。
+ *
+ * ## `isHls` 为什么必须探测出来
+ *
+ * 追剧插件的注释说 `/file/play` 返回 HLS 清单，据此一律用 HlsMediaSource。
+ * 但真机实测（2026-11-17）拿到的 `video-play` 地址返回的是**直连 MP4**：
+ *
+ *   ```
+ *   [CDN] 清单请求 HTTP 206
+ *   [CDN] 内容前 80 字符:    ftypisom   isomiso2avc1mp41...
+ *   ```
+ *
+ * `ftypisom` 是 MP4 的文件头。用 HlsMediaSource 去解析它，
+ * 必然抛 `ERROR_CODE_PARSING_MANIFEST_MALFORMED`。
+ *
+ * 所以这里必须按实际内容分流：`#EXTM3U` 开头才是 HLS，否则当渐进式媒体。
+ */
 data class PlaySession(
-    val manifestUrl: String,
+    val mediaUrl: String,
     val cookie: String,
+    val isHls: Boolean,
     val durationMs: Long,
     val width: Int,
     val height: Int,

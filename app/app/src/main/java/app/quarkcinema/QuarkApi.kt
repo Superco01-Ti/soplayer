@@ -344,16 +344,60 @@ class QuarkApi(
             }
 
             val meta = data.optJSONObject("meta")
+            val mergedCookie = merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+
+            /**
+             * 探测这个地址到底是 HLS 清单还是直连媒体文件。
+             *
+             * 不能靠 URL 猜 —— 实测同一个 `video-play` 前缀，
+             * 有时返回 `#EXTM3U` 开头的 m3u8，有时直接返回 MP4
+             * （`ftypisom` 头）。用错解析器就是
+             * `ERROR_CODE_PARSING_MANIFEST_MALFORMED`。
+             *
+             * 只取前 1KB，代价很小；取不到就按非 HLS 处理，
+             * 让 ExoPlayer 走渐进式解析。
+             */
+            val isHls = probeIsHls(manifest, mergedCookie)
 
             PlaySession(
-                manifestUrl = manifest,
-                cookie = merged.entries.joinToString("; ") { "${it.key}=${it.value}" },
+                mediaUrl = manifest,
+                cookie = mergedCookie,
+                isHls = isHls,
                 durationMs = meta?.optLong("duration") ?: 0L,
                 width = meta?.optInt("width") ?: 0,
                 height = meta?.optInt("height") ?: 0,
             )
         }
     }
+
+    /**
+     * 取地址开头的一小段，判断是不是 m3u8。
+     *
+     * 判据是内容而不是扩展名：HLS 清单一定以 `#EXTM3U` 开头；
+     * MP4 则是二进制，`ftyp` 在第 4~8 字节。
+     */
+    private suspend fun probeIsHls(url: String, cookie: String): Boolean =
+        withContext(Dispatchers.IO) {
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .header("user-agent", USER_AGENT)
+                    .header("referer", "https://pan.quark.cn/")
+                    .header("cookie", cookie)
+                    .header("range", "bytes=0-1023")
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful && response.code != 206) return@withContext false
+                    val bytes = response.body?.bytes() ?: return@withContext false
+                    val head = String(bytes, Charsets.UTF_8).trimStart()
+                    head.startsWith("#EXTM3U")
+                }
+            } catch (e: Exception) {
+                // 探测失败不阻断播放，交给 ExoPlayer 按渐进式试
+                false
+            }
+        }
 
     // ---------------------------------------------------------------- HTTP 底座
 

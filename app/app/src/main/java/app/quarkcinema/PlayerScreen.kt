@@ -27,6 +27,7 @@ import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 
 /**
@@ -82,8 +83,23 @@ fun PlayerScreen(
             .setConnectTimeoutMs(30_000)
             .setReadTimeoutMs(60_000)
 
-        val mediaSource = HlsMediaSource.Factory(dataSourceFactory)
-            .createMediaSource(MediaItem.fromUri(session.manifestUrl))
+        /**
+         * 按实际内容选解析器，不能一律当 HLS。
+         *
+         * 实测（2026-11-17）`/file/play` 返回的 `video-play` 地址
+         * 有时是直连 MP4（`ftypisom` 头）。用 HlsMediaSource 解析它
+         * 会直接抛 `ERROR_CODE_PARSING_MANIFEST_MALFORMED`，
+         * 就是用户看到的那条报错。
+         *
+         * `isHls` 由 QuarkApi 在取地址时探测（看开头是不是 #EXTM3U）。
+         */
+        val mediaSource = if (session.isHls) {
+            HlsMediaSource.Factory(dataSourceFactory)
+                .createMediaSource(MediaItem.fromUri(session.mediaUrl))
+        } else {
+            ProgressiveMediaSource.Factory(dataSourceFactory)
+                .createMediaSource(MediaItem.fromUri(session.mediaUrl))
+        }
 
         player.setMediaSource(mediaSource)
         player.prepare()

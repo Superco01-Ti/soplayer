@@ -83,6 +83,20 @@ class MainActivity : ComponentActivity() {
         viewModel.restoreIfRecreated(savedInstanceState != null)
 
         initialKeyword = intent?.getStringExtra(EXTRA_KEYWORD).orEmpty()
+
+        /**
+         * 直接播放某个 fid。
+         *
+         * 用途有两个：
+         *   1. 深链：从别处带着 fid 跳进来直接播（将来网页/分享会用到）
+         *   2. 排查问题时不依赖点击坐标 —— 自动化脚本能确定性地复现播放
+         *
+         * `adb shell am start -n app.quarkcinema/.MainActivity -e playFid <fid>`
+         */
+        intent?.getStringExtra(EXTRA_PLAY_FID)?.takeIf { it.isNotBlank() }?.let {
+            viewModel.requestDirectPlay(it)
+        }
+
         enableEdgeToEdge()
         setContent {
             Surface(modifier = Modifier.fillMaxSize(), color = Bg) {
@@ -93,6 +107,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_KEYWORD = "keyword"
+        const val EXTRA_PLAY_FID = "playFid"
     }
 }
 
@@ -153,6 +168,25 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
         if (initialKeyword.isNotBlank()) {
             viewModel.updateKeyword(initialKeyword)
             runSearch()
+        }
+    }
+
+    /** 处理深链直接播放。 */
+    LaunchedEffect(Unit) {
+        val fid = viewModel.consumeDirectPlay() ?: return@LaunchedEffect
+        if (!store.hasCookie) {
+            transientError = "请先登录夸克网盘"
+            launchLogin()
+            return@LaunchedEffect
+        }
+        busyText = "正在获取播放地址…"
+        try {
+            val session = quark.createPlaySession(store.cookie, fid)
+            busyText = null
+            viewModel.goPlay(session, fid, PlayOrigin.FromDrive)
+        } catch (e: Exception) {
+            busyText = null
+            transientError = e.message ?: "播放失败"
         }
     }
 

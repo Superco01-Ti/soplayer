@@ -57,6 +57,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         persistRoute()
     }
 
+    /**
+     * 请求直接播放某个 fid（深链 / 自动化测试用）。
+     *
+     * 不在此处发网络请求 —— ViewModel 拿不到 cookie 也不该管 IO。
+     * 交给 UI 层在协程里取播放地址，这里只留一个待办标记。
+     */
+    var directPlayFid by mutableStateOf<String?>(null)
+        private set
+
+    fun requestDirectPlay(fid: String) {
+        directPlayFid = fid
+    }
+
+    fun consumeDirectPlay(): String? {
+        val value = directPlayFid
+        directPlayFid = null
+        return value
+    }
+
     /** 系统返回键的统一处理。返回 true 表示"我消费了这次返回"。 */
     fun onBackPressed(): Boolean = when (val current = screen) {
         is Screen.Search -> false              // 让系统退出 App

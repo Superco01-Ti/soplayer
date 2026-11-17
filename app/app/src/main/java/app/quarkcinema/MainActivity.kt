@@ -31,6 +31,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,14 +57,30 @@ private val Danger = Color(0xFFFF6B6B)
 
 class MainActivity : ComponentActivity() {
 
+    /**
+     * 启动时可以直接带一个关键词，用于自动化测试与将来的分享跳转。
+     *
+     * `adb shell am start -n app.quarkcinema/.MainActivity -e keyword 繁花`
+     *
+     * 这么做的原因是 adb 的 `input text` 传不了中文 —— 没有 ADBKeyboard
+     * 就没法用模拟输入的方式验证搜索。走 Intent extra 绕开这个限制，
+     * 顺带把「从别处带片名进来」这个真实功能一起做掉。
+     */
+    private var initialKeyword: String = ""
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        initialKeyword = intent?.getStringExtra(EXTRA_KEYWORD).orEmpty()
         enableEdgeToEdge()
         setContent {
             Surface(modifier = Modifier.fillMaxSize(), color = Bg) {
-                AppRoot()
+                AppRoot(initialKeyword = initialKeyword)
             }
         }
+    }
+
+    companion object {
+        const val EXTRA_KEYWORD = "keyword"
     }
 }
 
@@ -75,7 +92,7 @@ private sealed interface Screen {
 }
 
 @Composable
-private fun AppRoot() {
+private fun AppRoot(initialKeyword: String = "") {
     val context = androidx.compose.ui.platform.LocalContext.current
     val store = remember { CookieStore(context) }
     val kuakeku = remember { KuakekuClient() }
@@ -83,7 +100,7 @@ private fun AppRoot() {
     val scope = rememberCoroutineScope()
 
     var screen by remember { mutableStateOf<Screen>(Screen.Search) }
-    var keyword by remember { mutableStateOf("") }
+    var keyword by remember { mutableStateOf(initialKeyword) }
     var state by remember { mutableStateOf<SearchState>(SearchState.Idle) }
     var cookieDraft by remember { mutableStateOf("") }
     var showCookieEditor by remember { mutableStateOf(false) }
@@ -104,6 +121,11 @@ private fun AppRoot() {
                 state = SearchState.Failure(e.message ?: "搜索失败")
             }
         }
+    }
+
+    // 带关键词启动时自动搜一次，省掉一次手工点击。
+    LaunchedEffect(initialKeyword) {
+        if (initialKeyword.isNotBlank()) runSearch()
     }
 
     when (val current = screen) {

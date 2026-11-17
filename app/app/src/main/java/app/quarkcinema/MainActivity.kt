@@ -22,11 +22,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -54,6 +52,7 @@ private val TextMain = Color(0xFFE8EDF7)
 private val TextDim = Color(0xFF8A93A6)
 private val Warn = Color(0xFFFFB020)
 private val Danger = Color(0xFFFF6B6B)
+private val Ok = Color(0xFF3DD68C)
 
 class MainActivity : ComponentActivity() {
 
@@ -62,9 +61,8 @@ class MainActivity : ComponentActivity() {
      *
      * `adb shell am start -n app.quarkcinema/.MainActivity -e keyword 繁花`
      *
-     * 这么做的原因是 adb 的 `input text` 传不了中文 —— 没有 ADBKeyboard
-     * 就没法用模拟输入的方式验证搜索。走 Intent extra 绕开这个限制，
-     * 顺带把「从别处带片名进来」这个真实功能一起做掉。
+     * 原因是 adb 的 `input text` 传不了中文 —— 设备没装 ADBKeyboard 时
+     * 没法用模拟输入验证搜索。走 Intent extra 绕开这个限制。
      */
     private var initialKeyword: String = ""
 
@@ -87,6 +85,7 @@ class MainActivity : ComponentActivity() {
 /** 当前在哪一页。 */
 private sealed interface Screen {
     data object Search : Screen
+    data object Login : Screen
     data class Files(val hit: SearchHit) : Screen
     data class Play(val session: PlaySession, val title: String) : Screen
 }
@@ -102,10 +101,10 @@ private fun AppRoot(initialKeyword: String = "") {
     var screen by remember { mutableStateOf<Screen>(Screen.Search) }
     var keyword by remember { mutableStateOf(initialKeyword) }
     var state by remember { mutableStateOf<SearchState>(SearchState.Idle) }
-    var cookieDraft by remember { mutableStateOf("") }
-    var showCookieEditor by remember { mutableStateOf(false) }
     var busyText by remember { mutableStateOf<String?>(null) }
     var transientError by remember { mutableStateOf<String?>(null) }
+    // 登录态变化要能触发重组，所以单独用一个版本号
+    var sessionVersion by remember { mutableStateOf(0) }
 
     fun runSearch() {
         val term = keyword.trim()
@@ -123,7 +122,6 @@ private fun AppRoot(initialKeyword: String = "") {
         }
     }
 
-    // 带关键词启动时自动搜一次，省掉一次手工点击。
     LaunchedEffect(initialKeyword) {
         if (initialKeyword.isNotBlank()) runSearch()
     }
@@ -135,18 +133,35 @@ private fun AppRoot(initialKeyword: String = "") {
             onSearch = { runSearch() },
             state = state,
             store = store,
-            showCookieEditor = showCookieEditor,
-            cookieDraft = cookieDraft,
-            onCookieDraftChange = { cookieDraft = it },
-            onToggleCookieEditor = { showCookieEditor = !showCookieEditor },
-            onSaveCookie = {
-                store.cookie = cookieDraft
-                cookieDraft = ""
-                showCookieEditor = false
-                transientError = null
+            sessionVersion = sessionVersion,
+            // 未登录时点这条会直接进登录页 —— 用户不需要知道 cookie 是什么
+            onLogin = { screen = Screen.Login },
+            onLogout = {
+                store.clear()
+                sessionVersion += 1
             },
             transientError = transientError,
-            onOpenHit = { hit -> screen = Screen.Files(hit) },
+            onOpenHit = { hit ->
+                if (!store.hasCookie) {
+                    transientError = "请先登录夸克网盘"
+                    screen = Screen.Login
+                } else {
+                    screen = Screen.Files(hit)
+                }
+            },
+        )
+
+        is Screen.Login -> LoginScreen(
+            onBack = { screen = Screen.Search },
+            onLoggedIn = { cookie ->
+                // 拿到 cookie 后再探测一次，把昵称/会员一并存下来
+                scope.launch {
+                    val account = SessionProbe.probe(cookie)
+                    store.saveSession(cookie, account)
+                    sessionVersion += 1
+                    screen = Screen.Search
+                }
+            },
         )
 
         is Screen.Files -> FilesPage(
@@ -178,7 +193,6 @@ private fun AppRoot(initialKeyword: String = "") {
         )
     }
 
-    // 全屏遮罩：转存/取地址期间挡住交互，避免重复点击。
     busyText?.let { text ->
         Box(
             modifier = Modifier.fillMaxSize().background(Color(0xCC000000)),
@@ -200,14 +214,16 @@ private fun SearchPage(
     onSearch: () -> Unit,
     state: SearchState,
     store: CookieStore,
-    showCookieEditor: Boolean,
-    cookieDraft: String,
-    onCookieDraftChange: (String) -> Unit,
-    onToggleCookieEditor: () -> Unit,
-    onSaveCookie: () -> Unit,
+    sessionVersion: Int,
+    onLogin: () -> Unit,
+    onLogout: () -> Unit,
     transientError: String?,
     onOpenHit: (SearchHit) -> Unit,
 ) {
+    // sessionVersion 参与读取，保证登录态变化后这里会重组
+    val loggedIn = remember(sessionVersion) { store.hasCookie }
+    val label = remember(sessionVersion, loggedIn) { store.displayLabel }
+
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(48.dp))
 
@@ -246,70 +262,43 @@ private fun SearchPage(
 
         Spacer(Modifier.height(12.dp))
 
-        // 凭据状态条
+        // 账号卡片：未登录 -> 引导登录；已登录 -> 显示昵称与退出
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Card, RoundedCornerShape(10.dp))
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .clickable { if (!loggedIn) onLogin() }
+                .padding(horizontal = 12.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 modifier = Modifier
                     .size(8.dp)
-                    .background(if (store.hasCookie) Color(0xFF3DD68C) else Danger, RoundedCornerShape(4.dp))
+                    .background(if (loggedIn) Ok else Danger, RoundedCornerShape(4.dp))
             )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = if (store.hasCookie) "已配置登录态" else "未配置登录态（无法转存）",
-                color = if (store.hasCookie) TextDim else Warn,
-                fontSize = 12.sp,
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(onClick = onToggleCookieEditor) {
-                Text(if (showCookieEditor) "收起" else "设置", color = Accent, fontSize = 12.sp)
-            }
-        }
-
-        if (showCookieEditor) {
-            Spacer(Modifier.height(10.dp))
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Card, RoundedCornerShape(10.dp))
-                    .padding(12.dp),
-            ) {
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    "从浏览器登录 pan.quark.cn 后，复制请求头里的 Cookie 整串粘贴到这里。",
-                    color = TextDim,
-                    fontSize = 11.sp,
+                    text = label,
+                    color = if (loggedIn) TextMain else Warn,
+                    fontSize = 13.sp,
+                    fontWeight = if (loggedIn) FontWeight.Normal else FontWeight.Medium,
                 )
-                Spacer(Modifier.height(8.dp))
+                if (!loggedIn) {
+                    Text("点击登录你自己的夸克网盘", color = TextDim, fontSize = 11.sp)
+                }
+            }
+            if (loggedIn) {
+                TextButton(onClick = onLogout) {
+                    Text("退出", color = TextDim, fontSize = 12.sp)
+                }
+            } else {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(72.dp)
-                        .background(Bg, RoundedCornerShape(8.dp))
-                        .padding(8.dp),
+                        .background(Accent, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
                 ) {
-                    if (cookieDraft.isEmpty()) {
-                        Text("粘贴 cookie…", color = TextDim, fontSize = 12.sp)
-                    }
-                    BasicTextField(
-                        value = cookieDraft,
-                        onValueChange = onCookieDraftChange,
-                        textStyle = TextStyle(color = TextMain, fontSize = 12.sp),
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-                    TextButton(onClick = onSaveCookie) {
-                        Text("保存", color = Accent, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-                if (store.hasCookie) {
-                    Text("当前：${store.maskedPreview}", color = TextDim, fontSize = 10.sp)
+                    Text("登录", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }

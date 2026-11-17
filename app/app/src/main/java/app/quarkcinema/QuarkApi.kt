@@ -41,37 +41,42 @@ class QuarkApi(
 
     // ---------------------------------------------------------------- 解析分享
 
-    suspend fun resolveShare(cookie: String, shareUrl: String): ResolvedShare =
+    suspend fun resolveShare(cookie: String, shareUrl: String): DirListing =
         withContext(Dispatchers.IO) {
             val pwdId = shareIdOf(shareUrl) ?: throw IOException("这不是一个夸克分享链接")
-
-            val tokenPayload = driveJson(
-                cookie = cookie,
-                path = "/share/sharepage/token",
-                method = "POST",
-                body = JSONObject().put("pwd_id", pwdId).put("passcode", ""),
-            )
-            val stoken = tokenPayload.optJSONObject("data")?.optString("stoken").orEmpty()
-            if (tokenPayload.optInt("status") != 200 || stoken.isEmpty()) {
-                throw IOException(tokenPayload.optString("message").ifEmpty { "分享失效或需要提取码" })
-            }
-
-            val files = mutableListOf<ShareFile>()
-            walkShare(cookie, pwdId, stoken, "0", 0, files)
-
-            ResolvedShare(pwdId = pwdId, stoken = stoken, files = files)
+            val stoken = fetchStoken(cookie, pwdId)
+            listShareDir(cookie, pwdId, stoken, "0")
         }
 
-    private suspend fun walkShare(
+    /** 分享可能带提取码，这里只处理无密码的（上游聚合的分享基本都无密码）。 */
+    private suspend fun fetchStoken(cookie: String, pwdId: String): String {
+        val tokenPayload = driveJson(
+            cookie = cookie,
+            path = "/share/sharepage/token",
+            method = "POST",
+            body = JSONObject().put("pwd_id", pwdId).put("passcode", ""),
+        )
+        val stoken = tokenPayload.optJSONObject("data")?.optString("stoken").orEmpty()
+        if (tokenPayload.optInt("status") != 200 || stoken.isEmpty()) {
+            throw IOException(
+                tokenPayload.optString("message").ifEmpty { "分享失效或需要提取码" }
+            )
+        }
+        return stoken
+    }
+
+    /**
+     * 拉取分享里**某一层**的目录内容。
+     *
+     * 不递归：用户点进文件夹才拉下一层。这样几十集的剧集不会一次性
+     * 堆成几百行，用户也能看清结构。
+     */
+    suspend fun listShareDir(
         cookie: String,
         pwdId: String,
         stoken: String,
         pdirFid: String,
-        depth: Int,
-        out: MutableList<ShareFile>,
-    ) {
-        if (depth > 6) return
-
+    ): DirListing = withContext(Dispatchers.IO) {
         val payload = driveJson(
             cookie = cookie,
             path = "/share/sharepage/detail",
@@ -89,52 +94,111 @@ class QuarkApi(
             ),
         )
 
-        val list = payload.optJSONObject("data")?.optJSONArray("list") ?: return
+        val list = payload.optJSONObject("data")?.optJSONArray("list")
+            ?: throw IOException(payload.optString("message").ifEmpty { "读取目录失败" })
 
+        val entries = ArrayList<DriveEntry>(list.length())
         for (i in 0 until list.length()) {
             val item = list.optJSONObject(i) ?: continue
             val fid = item.optString("fid")
             if (fid.isEmpty()) continue
-
-            if (item.optBoolean("dir")) {
-                walkShare(cookie, pwdId, stoken, fid, depth + 1, out)
-                continue
-            }
-
-            out.add(
-                ShareFile(
+            entries.add(
+                DriveEntry(
                     fid = fid,
                     fidToken = item.optString("share_fid_token"),
                     name = item.optString("file_name"),
                     size = item.optLong("size"),
+                    isDir = item.optBoolean("dir"),
                 )
             )
         }
+
+        DirListing(pwdId, stoken, pdirFid, sortEntries(entries))
     }
+
+    // ---------------------------------------------------------------- 浏览自己的网盘
+
+    /**
+     * 列出自己网盘里某一层的内容。
+     *
+     * 这是「我的网盘」页的数据源 —— 用户转存完的片子在这里才能播放。
+     *
+     * 与分享的区别：
+     *   · 走 `/file/sort` 而不是 `/share/sharepage/detail`
+     *   · `pdir_fid=0` 表示根目录
+     *   · 没有 stoken / fidToken
+     */
+    suspend fun listDrive(
+        cookie: String,
+        pdirFid: String = "0",
+    ): List<DriveEntry> = withContext(Dispatchers.IO) {
+        val payload = driveJson(
+            cookie = cookie,
+            path = "/file/sort",
+            query = mapOf(
+                "pdir_fid" to pdirFid,
+                "_page" to "1",
+                "_size" to "200",
+                "_fetch_total" to "1",
+                "_sort" to "file_type:asc,updated_at:desc",
+            ),
+        )
+
+        val list = payload.optJSONObject("data")?.optJSONArray("list")
+            ?: throw IOException(payload.optString("message").ifEmpty { "读取网盘失败" })
+
+        val entries = ArrayList<DriveEntry>(list.length())
+        for (i in 0 until list.length()) {
+            val item = list.optJSONObject(i) ?: continue
+            val fid = item.optString("fid")
+            if (fid.isEmpty()) continue
+            entries.add(
+                DriveEntry(
+                    fid = fid,
+                    fidToken = "",
+                    name = item.optString("file_name"),
+                    size = item.optLong("size"),
+                    // `/file/sort` 里目录的 file_type 是 0，文件是 1
+                    isDir = item.optBoolean("dir") || item.optInt("file_type") == 0,
+                )
+            )
+        }
+
+        sortEntries(entries)
+    }
+
+    /** 目录优先、再按名称排，符合文件管理器的习惯。 */
+    private fun sortEntries(input: List<DriveEntry>): List<DriveEntry> =
+        input.sortedWith(
+            compareByDescending<DriveEntry> { it.isDir }.thenBy { it.name }
+        )
 
     // ---------------------------------------------------------------- 转存
 
     /**
-     * 把分享里的单个文件转存到自己网盘，返回落盘后的 fid。
+     * 把分享里的一个条目（文件或整个文件夹）转存到自己网盘根目录。
      *
-     * 转存前先按文件名查根目录：同名就直接复用，不重复转存。
-     * 70GB 的文件转存一次很久，也不能把空间撑爆。
+     * 转存前先按名字查根目录：同名就直接复用，不重复转存。
+     * 70GB 的文件夹转存一次很久，也不能把空间撑爆。
+     *
+     * 支持文件夹：`fid_list` 里放目录 fid 时夸克会把整个目录搬过来，
+     * 这符合「整包转存」的使用习惯。
      */
     suspend fun saveToDrive(
         cookie: String,
-        share: ResolvedShare,
-        file: ShareFile,
-    ): ShareFile = withContext(Dispatchers.IO) {
-        // 1) 已有同名文件就复用
-        findByPath(cookie, file.name)?.let { return@withContext it }
+        listing: DirListing,
+        entry: DriveEntry,
+    ): String = withContext(Dispatchers.IO) {
+        // 1) 已有同名条目就复用，返回 true 表示「本来就有」
+        if (findByName(cookie, entry.name) != null) return@withContext entry.name
 
         // 2) 提交转存任务
         val body = JSONObject()
-            .put("fid_list", JSONArray().put(file.fid))
-            .put("fid_token_list", JSONArray().put(file.fidToken))
+            .put("fid_list", JSONArray().put(entry.fid))
+            .put("fid_token_list", JSONArray().put(entry.fidToken))
             .put("to_pdir_fid", "0")
-            .put("pwd_id", share.pwdId)
-            .put("stoken", share.stoken)
+            .put("pwd_id", listing.pwdId)
+            .put("stoken", listing.stoken)
             .put("pdir_fid", "0")
             .put("scene", "link")
 
@@ -156,12 +220,14 @@ class QuarkApi(
         val taskId = payload.optJSONObject("data")?.optString("task_id").orEmpty()
         if (taskId.isNotEmpty()) waitTask(cookie, taskId)
 
-        // 4) 落盘后再按名字找一次
-        findByPath(cookie, file.name)
-            ?: throw IOException("转存完成但没能在网盘里找到该文件")
+        // 4) 落盘后再按名字确认一次
+        findByName(cookie, entry.name)
+            ?: throw IOException("转存完成但没能在网盘里找到「${entry.name}」")
+
+        entry.name
     }
 
-    private suspend fun findByPath(cookie: String, name: String): ShareFile? {
+    private suspend fun findByName(cookie: String, name: String): DriveEntry? {
         val payload = driveJson(
             cookie = cookie,
             path = "/file/sort",
@@ -178,11 +244,12 @@ class QuarkApi(
         for (i in 0 until list.length()) {
             val item = list.optJSONObject(i) ?: continue
             if (item.optString("file_name") == name) {
-                return ShareFile(
+                return DriveEntry(
                     fid = item.optString("fid"),
                     fidToken = "",
                     name = item.optString("file_name"),
                     size = item.optLong("size"),
+                    isDir = item.optBoolean("dir") || item.optInt("file_type") == 0,
                 )
             }
         }

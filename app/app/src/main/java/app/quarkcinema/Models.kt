@@ -14,19 +14,27 @@ data class SearchHit(
     val curated: Boolean,
 )
 
-/** 分享里的一个文件（已展平，目录不单独存在）。 */
-data class ShareFile(
+/**
+ * 一个文件或文件夹条目。
+ *
+ * 分享和用户自己的网盘都返回这个结构 —— 两边的字段语义几乎一致，
+ * 统一成一个类型可以让浏览器界面只写一份。
+ *
+ * `fidToken` 只有分享里的文件才有（转存时需要），网盘里的文件为空。
+ */
+data class DriveEntry(
     val fid: String,
     val fidToken: String,
     val name: String,
     val size: Long,
+    val isDir: Boolean,
 ) {
     val isVideo: Boolean
-        get() = VIDEO_EXT.containsMatchIn(name)
+        get() = !isDir && VIDEO_EXT.containsMatchIn(name)
 
     val readableSize: String
         get() = when {
-            size <= 0L -> ""
+            isDir || size <= 0L -> ""
             size < 1024L * 1024L -> "${size / 1024} KB"
             size < 1024L * 1024L * 1024L -> "${size / 1024 / 1024} MB"
             else -> String.format("%.1f GB", size / 1024.0 / 1024.0 / 1024.0)
@@ -38,13 +46,25 @@ data class ShareFile(
     }
 }
 
-/** 解析出来的一个分享。 */
-data class ResolvedShare(
+/**
+ * 一层目录的内容。
+ *
+ * ## 为什么不再展平成文件列表
+ *
+ * 之前 `resolveShare` 会递归把整个分享树压成一个文件列表，
+ * 结果是：用户看到几百个文件平铺，完全不知道哪个文件夹里是什么，
+ * 也做不到「整个文件夹一次转存」。
+ *
+ * 现在改成按需加载一层 —— 用户点进哪个文件夹就拉哪一层。
+ */
+data class DirListing(
     val pwdId: String,
     val stoken: String,
-    val files: List<ShareFile>,
+    val parentFid: String,
+    val entries: List<DriveEntry>,
 ) {
-    val videos: List<ShareFile> get() = files.filter { it.isVideo }
+    val videos: List<DriveEntry> get() = entries.filter { it.isVideo }
+    val dirs: List<DriveEntry> get() = entries.filter { it.isDir }
 }
 
 /** 播放会话：HLS 清单地址 + 能过 CDN 校验的完整 cookie。 */
@@ -67,16 +87,24 @@ sealed interface SearchState {
 /**
  * 当前在哪一页。
  *
- * `Play` 里带 `from` 是刻意的：从播放页返回应该回到**文件列表**，
- * 而不是一路跳回搜索结果。之前没带来源，返回就直接跳到搜索页，
- * 用户还得重新点一次片子。
+ * `Play` 里带 `from` 是刻意的：从播放页返回应该回到**来源页**
+ * （搜索流程回文件列表，网盘流程回网盘），而不是一路跳回搜索。
  */
 sealed interface Screen {
     data object Search : Screen
     data class Files(val hit: SearchHit) : Screen
+    data object Drive : Screen
+
+    /** 播放。`origin` 决定返回时去哪。 */
     data class Play(
         val session: PlaySession,
         val title: String,
-        val from: SearchHit,
+        val origin: PlayOrigin,
     ) : Screen
+}
+
+/** 播放页的来源，用于决定返回目标。 */
+sealed interface PlayOrigin {
+    data class FromShare(val hit: SearchHit) : PlayOrigin
+    data object FromDrive : PlayOrigin
 }

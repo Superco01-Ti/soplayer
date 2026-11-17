@@ -2,6 +2,7 @@ package app.quarkcinema
 
 import android.app.Application
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
@@ -46,8 +47,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         persistRoute()
     }
 
-    fun goPlay(session: PlaySession, title: String, from: SearchHit) {
-        screen = Screen.Play(session, title, from)
+    fun goDrive() {
+        screen = Screen.Drive
+        persistRoute()
+    }
+
+    fun goPlay(session: PlaySession, title: String, origin: PlayOrigin) {
+        screen = Screen.Play(session, title, origin)
         persistRoute()
     }
 
@@ -55,7 +61,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun onBackPressed(): Boolean = when (val current = screen) {
         is Screen.Search -> false              // 让系统退出 App
         is Screen.Files -> { screen = Screen.Search; persistRoute(); true }
-        is Screen.Play -> { screen = Screen.Files(current.from); persistRoute(); true }
+        is Screen.Drive -> { screen = Screen.Search; persistRoute(); true }
+        is Screen.Play -> {
+            // 回到来源页：从网盘来的回网盘，从分享来的回文件列表
+            screen = when (val origin = current.origin) {
+                is PlayOrigin.FromShare -> Screen.Files(origin.hit)
+                is PlayOrigin.FromDrive -> Screen.Drive
+            }
+            persistRoute()
+            true
+        }
     }
 
     // ---------------------------------------------------------------- 搜索
@@ -115,15 +130,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
 
         /**
-         * 恢复到文件列表，不恢复播放页。
+         * 恢复到文件列表或网盘，不恢复播放页。
          *
          * `PlaySession` 带 CDN 校验用的 cookie 且有时效，持久化它
          * 等于把凭据落盘、还会恢复出一个必然失效的播放器。
          */
         val route = NavSnapshot.load(app)
-        if (route != null) {
-            snapshot.hits.firstOrNull { it.shareUrl == route }?.let {
-                screen = Screen.Files(it)
+        when (route) {
+            ROUTE_DRIVE -> screen = Screen.Drive
+            else -> if (route != null) {
+                snapshot.hits.firstOrNull { it.shareUrl == route }?.let {
+                    screen = Screen.Files(it)
+                }
             }
         }
     }
@@ -133,7 +151,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val route = when (val current = screen) {
             is Screen.Search -> ""
             is Screen.Files -> current.hit.shareUrl
-            is Screen.Play -> current.from.shareUrl
+            is Screen.Drive -> ROUTE_DRIVE
+            is Screen.Play -> when (val origin = current.origin) {
+                is PlayOrigin.FromShare -> origin.hit.shareUrl
+                is PlayOrigin.FromDrive -> ROUTE_DRIVE
+            }
         }
         NavSnapshot.save(getApplication(), route)
     }
@@ -151,21 +173,63 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- 分享解析缓存
 
-    private data class CachedShare(val share: ResolvedShare, val at: Long)
+    private data class CachedListing(
+        val listing: DirListing,
+        val stoken: String,
+        val at: Long,
+    )
 
-    private val shareCache = mutableMapOf<String, CachedShare>()
+    /** shareUrl -> 根目录内容。只缓存根目录；子目录按需拉，不占内存。 */
+    private val shareCache = mutableMapOf<String, CachedListing>()
 
-    fun cachedShare(shareUrl: String): ResolvedShare? {
+    fun cachedShare(shareUrl: String): DirListing? {
         val entry = shareCache[shareUrl] ?: return null
         if (System.currentTimeMillis() - entry.at > SHARE_TTL_MS) {
             shareCache.remove(shareUrl)
             return null
         }
-        return entry.share
+        return entry.listing
     }
 
-    fun putShare(shareUrl: String, share: ResolvedShare) {
-        shareCache[shareUrl] = CachedShare(share, System.currentTimeMillis())
+    /**
+     * 取分享的 stoken。
+     *
+     * stoken 是进子目录必需的凭据，跟根目录内容一起缓存 ——
+     * 否则每次点进文件夹都要重新换一次 token，白多一次请求。
+     */
+    fun shareStoken(shareUrl: String): String {
+        val entry = shareCache[shareUrl] ?: return ""
+        if (System.currentTimeMillis() - entry.at > SHARE_TTL_MS) return ""
+        return entry.stoken
+    }
+
+    fun putShare(shareUrl: String, listing: DirListing, stoken: String) {
+        shareCache[shareUrl] = CachedListing(listing, stoken, System.currentTimeMillis())
+    }
+
+    // ---------------------------------------------------------------- 转存状态
+
+    /** 转存进度提示，null 表示空闲。 */
+    var savingText by mutableStateOf<String?>(null)
+
+    /** 已转存成功的条目名，用来把按钮变成「已转存」。 */
+    val savedNames = mutableStateListOf<String>()
+
+    /** 一次性错误提示，UI 显示后调 [consumeError] 清掉。 */
+    var lastError by mutableStateOf<String?>(null)
+
+    fun consumeError() {
+        lastError = null
+    }
+
+    fun markSaved(name: String) {
+        if (!savedNames.contains(name)) savedNames.add(name)
+        savingText = null
+    }
+
+    fun reportError(message: String) {
+        lastError = message
+        savingText = null
     }
 
     private companion object {
@@ -176,6 +240,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
          * 15 分钟够覆盖"进列表 → 回搜索 → 再进列表"这个来回。
          */
         const val SHARE_TTL_MS = 15 * 60 * 1000L
+
+        /** 路由哨兵：表示上次停在「我的网盘」。 */
+        const val ROUTE_DRIVE = "__drive__"
     }
 }
 

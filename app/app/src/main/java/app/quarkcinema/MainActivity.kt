@@ -179,6 +179,14 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     viewModel.goFiles(hit)
                 }
             },
+            onOpenDrive = {
+                if (!store.hasCookie) {
+                    transientError = "请先登录夸克网盘"
+                    launchLogin()
+                } else {
+                    viewModel.goDrive()
+                }
+            },
         )
 
         is Screen.Files -> FilesPage(
@@ -188,16 +196,20 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
             viewModel = viewModel,
             // 返回到搜索页：保留结果，不重搜
             onBack = { viewModel.goSearch() },
-            onPlay = { share, file ->
+        )
+
+        is Screen.Drive -> DrivePage(
+            quark = quark,
+            store = store,
+            onBack = { viewModel.goSearch() },
+            onPlay = { entry ->
                 scope.launch {
-                    busyText = "正在转存 ${file.name.take(24)}…"
+                    busyText = "正在获取播放地址…"
                     transientError = null
                     try {
-                        val saved = quark.saveToDrive(store.cookie, share, file)
-                        busyText = "正在获取播放地址…"
-                        val session = quark.createPlaySession(store.cookie, saved.fid)
+                        val session = quark.createPlaySession(store.cookie, entry.fid)
                         busyText = null
-                        viewModel.goPlay(session, saved.name, current.hit)
+                        viewModel.goPlay(session, entry.name, PlayOrigin.FromDrive)
                     } catch (e: Exception) {
                         busyText = null
                         transientError = e.message ?: "播放失败"
@@ -208,12 +220,13 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
 
         is Screen.Play -> PlayerScreen(
             session = current.session,
-            // 返回到文件列表（不是搜索页），用户不用重新点片
-            onBack = { viewModel.goFiles(current.from) },
+            onBack = { viewModel.onBackPressed() },
         )
     }
 
-    busyText?.let { text ->
+    // 全局遮罩：转存 / 取播放地址期间挡住交互，避免重复点击
+    val overlay = viewModel.savingText ?: busyText
+    overlay?.let { text ->
         Box(
             modifier = Modifier.fillMaxSize().background(Color(0xCC000000)),
             contentAlignment = Alignment.Center,
@@ -239,6 +252,7 @@ private fun SearchPage(
     onLogout: () -> Unit,
     transientError: String?,
     onOpenHit: (SearchHit) -> Unit,
+    onOpenDrive: () -> Unit,
 ) {
     // sessionVersion 参与读取，保证登录态变化后这里会重组
     val loggedIn = remember(sessionVersion) { store.hasCookie }
@@ -331,6 +345,31 @@ private fun SearchPage(
                 ) {
                     Text("登录", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
+            }
+        }
+
+        // 「我的网盘」入口 —— 播放只在这里发生
+        if (loggedIn) {
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Card, RoundedCornerShape(10.dp))
+                    .clickable(onClick = onOpenDrive)
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("📁", fontSize = 15.sp)
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    "我的网盘",
+                    color = TextMain,
+                    fontSize = 13.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text("播放已转存的内容", color = TextDim, fontSize = 11.sp)
+                Spacer(Modifier.width(6.dp))
+                Text("›", color = TextDim, fontSize = 16.sp)
             }
         }
 

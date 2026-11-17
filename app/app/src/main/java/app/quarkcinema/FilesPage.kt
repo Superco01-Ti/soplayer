@@ -18,15 +18,20 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,25 +40,40 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 
-private val Bg2 = Color(0xFF0B0E14)
-private val Card2 = Color(0xFF161B26)
-private val Accent2 = Color(0xFF5B6EF5)
-private val TextMain2 = Color(0xFFE8EDF7)
-private val TextDim2 = Color(0xFF8A93A6)
-private val Danger2 = Color(0xFFFF6B6B)
+private val FpBg = Color(0xFF0B0E14)
+private val FpCard = Color(0xFF161B26)
+private val FpAccent = Color(0xFF5B6EF5)
+private val FpTextMain = Color(0xFFE8EDF7)
+private val FpTextDim = Color(0xFF8A93A6)
+private val FpDanger = Color(0xFFFF6B6B)
+private val FpOk = Color(0xFF3DD68C)
+private val FpFolder = Color(0xFFFFB020)
 
-/** 分享解析状态。 */
-private sealed interface FilesState {
-    data object Loading : FilesState
-    data class Ready(val share: ResolvedShare) : FilesState
-    data class Failed(val message: String) : FilesState
+/** 一层目录的加载状态。 */
+private sealed interface LayerState {
+    data object Loading : LayerState
+    data class Ready(val listing: DirListing) : LayerState
+    data class Failed(val message: String) : LayerState
 }
 
 /**
- * 文件选择页：把一个分享解析成文件列表，用户点某个文件就转存并播放。
+ * 分享资源浏览页。
  *
- * 粒度控制放在这里 —— 用户自己选整包还是单集，符合夸克原生的使用习惯。
+ * ## 这里只做「看」和「转存」，不做播放
+ *
+ * 上游分享里的东西不属于用户，直接播放等于用户在看别人的网盘。
+ * 正确的路径是：先转存到自己网盘 → 去「我的网盘」里播。
+ *
+ * 所以这个页面的操作只有两种：
+ *   · 文件夹 → 点进去看下一层
+ *   · 文件   → 转存到自己网盘
+ *
+ * ## 为什么按层加载而不是一次拉完
+ *
+ * 之前把整个分享树压平成一个列表，后果是：几十集的剧集铺成几百行，
+ * 用户既看不清结构，也没法整包转存一个文件夹。
  */
 @Composable
 fun FilesPage(
@@ -62,45 +82,73 @@ fun FilesPage(
     store: CookieStore,
     viewModel: AppViewModel,
     onBack: () -> Unit,
-    onPlay: (ResolvedShare, ShareFile) -> Unit,
 ) {
-    // 先看缓存：从播放页返回时不该重新解析一遍（那要发 2 次 HTTP）
-    var state by remember {
-        mutableStateOf<FilesState>(
-            viewModel.cachedShare(hit.shareUrl)
-                ?.let { FilesState.Ready(it) }
-                ?: FilesState.Loading
-        )
-    }
+    val scope = rememberCoroutineScope()
 
-    LaunchedEffect(hit.shareUrl) {
-        // 命中缓存就别再请求
-        if (state is FilesState.Ready) return@LaunchedEffect
+    // 面包屑：空表示还在分享根目录
+    val crumbs = remember { mutableStateListOf<Pair<String, String>>() } // fid to name
+    var state by remember { mutableStateOf<LayerState>(LayerState.Loading) }
 
+    val currentFid = crumbs.lastOrNull()?.first ?: "0"
+
+    LaunchedEffect(hit.shareUrl, currentFid) {
         if (!store.hasCookie) {
-            state = FilesState.Failed("请先登录夸克网盘")
+            state = LayerState.Failed("请先登录夸克网盘")
             return@LaunchedEffect
         }
+
+        // 根目录命中缓存时直接显示，不重复请求
+        if (currentFid == "0") {
+            viewModel.cachedShare(hit.shareUrl)?.let {
+                state = LayerState.Ready(it)
+                return@LaunchedEffect
+            }
+        }
+
+        state = LayerState.Loading
         state = try {
-            val share = quark.resolveShare(store.cookie, hit.shareUrl)
-            viewModel.putShare(hit.shareUrl, share)
-            FilesState.Ready(share)
+            val stoken = viewModel.shareStoken(hit.shareUrl)
+            val listing = quark.listShareDir(store.cookie, hit.shareId, stoken, currentFid)
+            if (currentFid == "0") viewModel.putShare(hit.shareUrl, listing, stoken)
+            LayerState.Ready(listing)
         } catch (e: Exception) {
-            FilesState.Failed(e.message ?: "解析分享失败")
+            LayerState.Failed(e.message ?: "读取失败")
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize().background(Bg2)) {
+    /** 转存一个条目。耗时可能几十秒，所以放在协程里且显示进度。 */
+    fun save(listing: DirListing, entry: DriveEntry) {
+        scope.launch {
+            viewModel.savingText = "正在转存「${entry.name.take(18)}」…"
+            try {
+                quark.saveToDrive(store.cookie, listing, entry)
+                viewModel.markSaved(entry.name)
+            } catch (e: Exception) {
+                viewModel.reportError(e.message ?: "转存失败")
+            }
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().background(FpBg)) {
+        // 顶栏：返回 + 标题 + 转存全部
         Row(
             modifier = Modifier.fillMaxWidth().padding(top = 8.dp, start = 4.dp, end = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = TextMain2)
+            IconButton(
+                onClick = {
+                    if (crumbs.isEmpty()) onBack() else crumbs.removeAt(crumbs.size - 1)
+                },
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "返回",
+                    tint = FpTextMain,
+                )
             }
             Text(
-                hit.title,
-                color = TextMain2,
+                text = crumbs.lastOrNull()?.second ?: hit.title,
+                color = FpTextMain,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
@@ -109,47 +157,62 @@ fun FilesPage(
             )
         }
 
-        when (val current = state) {
-            is FilesState.Loading -> Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center,
+        // 面包屑
+        if (crumbs.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(color = Accent2)
-                    Spacer(Modifier.height(12.dp))
-                    Text("正在解析分享内容…", color = TextDim2, fontSize = 12.sp)
+                TextButton(onClick = { while (crumbs.size > 0) crumbs.removeAt(crumbs.size - 1) }) {
+                    Text("根目录", color = FpAccent, fontSize = 11.sp)
                 }
+                Text("/", color = FpTextDim, fontSize = 11.sp)
+                Text(
+                    crumbs.last().second,
+                    color = FpTextDim,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        when (val current = state) {
+            is LayerState.Loading -> CenterBox {
+                CircularProgressIndicator(color = FpAccent)
+                Spacer(Modifier.height(12.dp))
+                Text("正在读取分享内容…", color = FpTextDim, fontSize = 12.sp)
             }
 
-            is FilesState.Failed -> Box(
-                modifier = Modifier.fillMaxSize().padding(24.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(current.message, color = Danger2, fontSize = 13.sp)
+            is LayerState.Failed -> CenterBox {
+                Text(current.message, color = FpDanger, fontSize = 13.sp)
             }
 
-            is FilesState.Ready -> {
-                val videos = current.share.videos
+            is LayerState.Ready -> {
+                val entries = current.listing.entries
                 Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(8.dp))
                     Text(
-                        "共 ${current.share.files.size} 个文件，其中 ${videos.size} 个视频",
-                        color = TextDim2,
-                        fontSize = 12.sp,
+                        "${entries.count { it.isDir }} 个文件夹 · ${entries.count { !it.isDir }} 个文件",
+                        color = FpTextDim,
+                        fontSize = 11.sp,
                     )
                     Spacer(Modifier.height(10.dp))
 
-                    if (videos.isEmpty()) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text("这个分享里没有视频文件", color = TextDim2, fontSize = 13.sp)
-                        }
+                    if (entries.isEmpty()) {
+                        CenterBox { Text("这个文件夹是空的", color = FpTextDim, fontSize = 13.sp) }
                     } else {
                         LazyColumn(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.fillMaxSize(),
                         ) {
-                            items(videos, key = { it.fid }) { file ->
-                                FileRow(file) { onPlay(current.share, file) }
+                            items(entries, key = { it.fid }) { entry ->
+                                EntryRow(
+                                    entry = entry,
+                                    isSaved = viewModel.savedNames.contains(entry.name),
+                                    onOpenDir = { crumbs.add(entry.fid to entry.name) },
+                                    onSave = { save(current.listing, entry) },
+                                )
                             }
                         }
                     }
@@ -160,35 +223,60 @@ fun FilesPage(
 }
 
 @Composable
-private fun FileRow(file: ShareFile, onClick: () -> Unit) {
+private fun EntryRow(
+    entry: DriveEntry,
+    isSaved: Boolean,
+    onOpenDir: () -> Unit,
+    onSave: () -> Unit,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Card2, RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
+            .background(FpCard, RoundedCornerShape(8.dp))
+            .clickable { if (entry.isDir) onOpenDir() }
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        Icon(
+            imageVector = if (entry.isDir) Icons.Default.Folder else Icons.Default.Movie,
+            contentDescription = null,
+            tint = if (entry.isDir) FpFolder else FpTextDim,
+            modifier = Modifier.size(18.dp),
+        )
+        Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                file.name,
-                color = TextMain2,
+                entry.name,
+                color = FpTextMain,
                 fontSize = 13.sp,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (file.readableSize.isNotEmpty()) {
+            if (entry.readableSize.isNotEmpty()) {
                 Spacer(Modifier.height(2.dp))
-                Text(file.readableSize, color = TextDim2, fontSize = 10.sp)
+                Text(entry.readableSize, color = FpTextDim, fontSize = 10.sp)
             }
         }
         Spacer(Modifier.width(8.dp))
-        Box(
-            modifier = Modifier
-                .background(Accent2, RoundedCornerShape(6.dp))
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-        ) {
-            Text("播放", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+
+        if (isSaved) {
+            Text("已转存", color = FpOk, fontSize = 11.sp)
+        } else {
+            Box(
+                modifier = Modifier
+                    .background(FpAccent, RoundedCornerShape(6.dp))
+                    .clickable(onClick = onSave)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Text("转存", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
         }
+    }
+}
+
+@Composable
+private fun CenterBox(content: @Composable () -> Unit) {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) { content() }
     }
 }

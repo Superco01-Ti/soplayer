@@ -2,8 +2,10 @@ package app.quarkcinema
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -67,13 +69,24 @@ class MainActivity : ComponentActivity() {
      */
     private var initialKeyword: String = ""
 
+    private val viewModel: AppViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        /**
+         * 只有系统回收进程后重建时才恢复状态。
+         *
+         * savedInstanceState 为 null 说明是全新启动（用户主动杀 app 后
+         * 重开、或首装）—— 那种情况用户期望干净开始，只保留登录态。
+         */
+        viewModel.restoreIfRecreated(savedInstanceState != null)
+
         initialKeyword = intent?.getStringExtra(EXTRA_KEYWORD).orEmpty()
         enableEdgeToEdge()
         setContent {
             Surface(modifier = Modifier.fillMaxSize(), color = Bg) {
-                AppRoot(initialKeyword = initialKeyword)
+                AppRoot(viewModel = viewModel, initialKeyword = initialKeyword)
             }
         }
     }
@@ -83,28 +96,28 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/** 当前在哪一页。 */
-private sealed interface Screen {
-    data object Search : Screen
-    data class Files(val hit: SearchHit) : Screen
-    data class Play(val session: PlaySession, val title: String) : Screen
-}
-
 @Composable
-private fun AppRoot(initialKeyword: String = "") {
+private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
     val context = androidx.compose.ui.platform.LocalContext.current
     val store = remember { CookieStore(context) }
     val kuakeku = remember { KuakekuClient() }
     val quark = remember { QuarkApi() }
     val scope = rememberCoroutineScope()
 
-    var screen by remember { mutableStateOf<Screen>(Screen.Search) }
-    var keyword by remember { mutableStateOf(initialKeyword) }
-    var state by remember { mutableStateOf<SearchState>(SearchState.Idle) }
     var busyText by remember { mutableStateOf<String?>(null) }
     var transientError by remember { mutableStateOf<String?>(null) }
     // 登录态变化要能触发重组，所以单独用一个版本号
     var sessionVersion by remember { mutableStateOf(0) }
+
+    /**
+     * 系统返回键先交给 ViewModel —— 否则一按返回就 finish 掉 Activity，
+     * 搜索结果全丢（用户最常踩的坑）。
+     *
+     * 只有在搜索页才放行，让系统正常退出 App。
+     */
+    BackHandler(enabled = true) {
+        viewModel.onBackPressed()
+    }
 
     /** 登录走独立 Activity（WebView + 输入法在 Compose 里不工作）。 */
     val launchLogin = rememberLoginLauncher { cookie ->
@@ -117,31 +130,38 @@ private fun AppRoot(initialKeyword: String = "") {
     }
 
     fun runSearch() {
-        val term = keyword.trim()
+        val term = viewModel.keyword.trim()
         if (term.isEmpty()) return
         scope.launch {
-            state = SearchState.Loading
+            viewModel.updateSearchState(SearchState.Loading)
             transientError = null
             val started = System.currentTimeMillis()
             try {
                 val hits = kuakeku.search(term)
-                state = SearchState.Success(hits, System.currentTimeMillis() - started)
+                viewModel.updateSearchState(
+                    SearchState.Success(hits, System.currentTimeMillis() - started)
+                )
+                // 落盘，供切后台被回收后恢复
+                viewModel.rememberSearch(term, hits)
             } catch (e: Exception) {
-                state = SearchState.Failure(e.message ?: "搜索失败")
+                viewModel.updateSearchState(SearchState.Failure(e.message ?: "搜索失败"))
             }
         }
     }
 
     LaunchedEffect(initialKeyword) {
-        if (initialKeyword.isNotBlank()) runSearch()
+        if (initialKeyword.isNotBlank()) {
+            viewModel.updateKeyword(initialKeyword)
+            runSearch()
+        }
     }
 
-    when (val current = screen) {
+    when (val current = viewModel.screen) {
         is Screen.Search -> SearchPage(
-            keyword = keyword,
-            onKeywordChange = { keyword = it },
+            keyword = viewModel.keyword,
+            onKeywordChange = { viewModel.updateKeyword(it) },
             onSearch = { runSearch() },
-            state = state,
+            state = viewModel.searchState,
             store = store,
             sessionVersion = sessionVersion,
             // 未登录时点这条会直接拉起登录 —— 用户不需要知道 cookie 是什么
@@ -156,7 +176,7 @@ private fun AppRoot(initialKeyword: String = "") {
                     transientError = "请先登录夸克网盘"
                     launchLogin()
                 } else {
-                    screen = Screen.Files(hit)
+                    viewModel.goFiles(hit)
                 }
             },
         )
@@ -165,7 +185,9 @@ private fun AppRoot(initialKeyword: String = "") {
             hit = current.hit,
             quark = quark,
             store = store,
-            onBack = { screen = Screen.Search },
+            viewModel = viewModel,
+            // 返回到搜索页：保留结果，不重搜
+            onBack = { viewModel.goSearch() },
             onPlay = { share, file ->
                 scope.launch {
                     busyText = "正在转存 ${file.name.take(24)}…"
@@ -175,7 +197,7 @@ private fun AppRoot(initialKeyword: String = "") {
                         busyText = "正在获取播放地址…"
                         val session = quark.createPlaySession(store.cookie, saved.fid)
                         busyText = null
-                        screen = Screen.Play(session, saved.name)
+                        viewModel.goPlay(session, saved.name, current.hit)
                     } catch (e: Exception) {
                         busyText = null
                         transientError = e.message ?: "播放失败"
@@ -186,7 +208,8 @@ private fun AppRoot(initialKeyword: String = "") {
 
         is Screen.Play -> PlayerScreen(
             session = current.session,
-            onBack = { screen = Screen.Search },
+            // 返回到文件列表（不是搜索页），用户不用重新点片
+            onBack = { viewModel.goFiles(current.from) },
         )
     }
 
@@ -404,3 +427,4 @@ private fun CenterHint(text: String, color: Color = TextDim) {
         Text(text, color = color, fontSize = 13.sp)
     }
 }
+

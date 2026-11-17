@@ -63,3 +63,20 @@ sealed interface SearchState {
     data class Success(val hits: List<SearchHit>, val elapsedMs: Long) : SearchState
     data class Failure(val message: String) : SearchState
 }
+
+/**
+ * 当前在哪一页。
+ *
+ * `Play` 里带 `from` 是刻意的：从播放页返回应该回到**文件列表**，
+ * 而不是一路跳回搜索结果。之前没带来源，返回就直接跳到搜索页，
+ * 用户还得重新点一次片子。
+ */
+sealed interface Screen {
+    data object Search : Screen
+    data class Files(val hit: SearchHit) : Screen
+    data class Play(
+        val session: PlaySession,
+        val title: String,
+        val from: SearchHit,
+    ) : Screen
+}

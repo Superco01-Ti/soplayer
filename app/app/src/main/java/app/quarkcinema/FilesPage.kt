@@ -60,18 +60,31 @@ fun FilesPage(
     hit: SearchHit,
     quark: QuarkApi,
     store: CookieStore,
+    viewModel: AppViewModel,
     onBack: () -> Unit,
     onPlay: (ResolvedShare, ShareFile) -> Unit,
 ) {
-    var state by remember { mutableStateOf<FilesState>(FilesState.Loading) }
+    // 先看缓存：从播放页返回时不该重新解析一遍（那要发 2 次 HTTP）
+    var state by remember {
+        mutableStateOf<FilesState>(
+            viewModel.cachedShare(hit.shareUrl)
+                ?.let { FilesState.Ready(it) }
+                ?: FilesState.Loading
+        )
+    }
 
     LaunchedEffect(hit.shareUrl) {
+        // 命中缓存就别再请求
+        if (state is FilesState.Ready) return@LaunchedEffect
+
         if (!store.hasCookie) {
-            state = FilesState.Failed("还没配置登录态，先在首页设置 Cookie")
+            state = FilesState.Failed("请先登录夸克网盘")
             return@LaunchedEffect
         }
         state = try {
-            FilesState.Ready(quark.resolveShare(store.cookie, hit.shareUrl))
+            val share = quark.resolveShare(store.cookie, hit.shareUrl)
+            viewModel.putShare(hit.shareUrl, share)
+            FilesState.Ready(share)
         } catch (e: Exception) {
             FilesState.Failed(e.message ?: "解析分享失败")
         }

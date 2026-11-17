@@ -1,0 +1,181 @@
+package app.quarkcinema
+
+import android.app.Application
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+
+/**
+ * 整个 App 的导航与数据状态。
+ *
+ * ## 为什么必须用 ViewModel
+ *
+ * 之前这些状态都在 `remember` 里，有两条丢失路径：
+ *
+ *   1. 按系统返回键 → Activity finish → 重进 onCreate → 全清空
+ *   2. 系统回收进程 → 回来时重建 → 全清空
+ *
+ * 第 1 条是用户最常踩的：搜了 300 多条结果，进文件列表看一眼，
+ * 手一滑按了返回，结果没了，又得等 40 秒重搜。
+ *
+ * ViewModel 挂在 Activity 的 ViewModelStore 上，配置变化（旋转、
+ * 深色模式切换）不会重建；配合 [SearchCache] 的磁盘快照，
+ * 进程被回收后也能恢复。
+ *
+ * ## 分享解析也缓存
+ *
+ * `FilesPage` 每次进入都会重新调 `resolveShare`（要发 2 次 HTTP）。
+ * 从文件列表进播放再返回，本来不该重新解析。这里按 shareUrl 缓存，
+ * 带 15 分钟 TTL —— 分享失效得重新取，但不能永久缓存。
+ */
+class AppViewModel(app: Application) : AndroidViewModel(app) {
+
+    // ---------------------------------------------------------------- 导航
+
+    var screen by mutableStateOf<Screen>(Screen.Search)
+        private set
+
+    fun goSearch() {
+        screen = Screen.Search
+        persistRoute()
+    }
+
+    fun goFiles(hit: SearchHit) {
+        screen = Screen.Files(hit)
+        persistRoute()
+    }
+
+    fun goPlay(session: PlaySession, title: String, from: SearchHit) {
+        screen = Screen.Play(session, title, from)
+        persistRoute()
+    }
+
+    /** 系统返回键的统一处理。返回 true 表示"我消费了这次返回"。 */
+    fun onBackPressed(): Boolean = when (val current = screen) {
+        is Screen.Search -> false              // 让系统退出 App
+        is Screen.Files -> { screen = Screen.Search; persistRoute(); true }
+        is Screen.Play -> { screen = Screen.Files(current.from); persistRoute(); true }
+    }
+
+    // ---------------------------------------------------------------- 搜索
+
+    var keyword by mutableStateOf("")
+        private set
+
+    var searchState by mutableStateOf<SearchState>(SearchState.Idle)
+        private set
+
+    fun updateKeyword(value: String) {
+        keyword = value
+    }
+
+    fun updateSearchState(value: SearchState) {
+        searchState = value
+    }
+
+    /**
+     * 恢复上次状态 —— 但**只在系统回收进程后重建时**。
+     *
+     * ## 两种"重开"必须区别对待
+     *
+     * | 场景 | savedInstanceState | 用户期望 |
+     * |---|---|---|
+     * | 切后台被系统回收 | **非 null** | 回到原处，结果还在 |
+     * | 从最近任务划掉后重开 | **null** | 干净启动，重新开始 |
+     * | 旋转屏幕 | ViewModel 不重建，不走这里 | 无缝 |
+     *
+     * 判据用 `savedInstanceState` 是 Android 的标准做法：
+     * Activity 被系统重建时系统会带上它，用户主动杀进程则不会。
+     *
+     * 主动杀的那次不恢复，顺手把磁盘快照也清掉 —— 否则下次切后台
+     * 被回收时，会把一份"上次已作废"的旧结果恢复出来。
+     *
+     * 登录态不走这里：`CookieStore` 是 SharedPreferences，本来就地持久，
+     * 主动杀 app 也不会丢。用户的要求正是"只保留登录态"。
+     */
+    fun restoreIfRecreated(savedInstanceStatePresent: Boolean) {
+        val app = getApplication<Application>()
+
+        if (!savedInstanceStatePresent) {
+            // 干净启动：清掉旧快照，但不碰登录态
+            SearchCache.clear(app)
+            NavSnapshot.save(app, "")
+            return
+        }
+
+        val snapshot = SearchCache.load(app) ?: return
+        if (!snapshot.isFresh) return
+
+        keyword = snapshot.keyword
+        searchState = SearchState.Success(
+            hits = snapshot.hits,
+            // 恢复的结果没有真实耗时，用 0 表示「来自缓存」
+            elapsedMs = 0,
+        )
+
+        /**
+         * 恢复到文件列表，不恢复播放页。
+         *
+         * `PlaySession` 带 CDN 校验用的 cookie 且有时效，持久化它
+         * 等于把凭据落盘、还会恢复出一个必然失效的播放器。
+         */
+        val route = NavSnapshot.load(app)
+        if (route != null) {
+            snapshot.hits.firstOrNull { it.shareUrl == route }?.let {
+                screen = Screen.Files(it)
+            }
+        }
+    }
+
+    /** 页面变化时记一笔，供进程被回收后恢复。 */
+    private fun persistRoute() {
+        val route = when (val current = screen) {
+            is Screen.Search -> ""
+            is Screen.Files -> current.hit.shareUrl
+            is Screen.Play -> current.from.shareUrl
+        }
+        NavSnapshot.save(getApplication(), route)
+    }
+
+    /** 搜索成功后落盘，供下次恢复。 */
+    fun rememberSearch(keyword: String, hits: List<SearchHit>) {
+        SearchCache.save(getApplication(), keyword, hits)
+    }
+
+    fun clearSearch() {
+        keyword = ""
+        searchState = SearchState.Idle
+        SearchCache.clear(getApplication())
+    }
+
+    // ---------------------------------------------------------------- 分享解析缓存
+
+    private data class CachedShare(val share: ResolvedShare, val at: Long)
+
+    private val shareCache = mutableMapOf<String, CachedShare>()
+
+    fun cachedShare(shareUrl: String): ResolvedShare? {
+        val entry = shareCache[shareUrl] ?: return null
+        if (System.currentTimeMillis() - entry.at > SHARE_TTL_MS) {
+            shareCache.remove(shareUrl)
+            return null
+        }
+        return entry.share
+    }
+
+    fun putShare(shareUrl: String, share: ResolvedShare) {
+        shareCache[shareUrl] = CachedShare(share, System.currentTimeMillis())
+    }
+
+    private companion object {
+        /**
+         * 分享解析结果的缓存时长。
+         *
+         * 比搜索快照短：分享被删/改权限是常事，缓存太久点进去只会报错。
+         * 15 分钟够覆盖"进列表 → 回搜索 → 再进列表"这个来回。
+         */
+        const val SHARE_TTL_MS = 15 * 60 * 1000L
+    }
+}
+

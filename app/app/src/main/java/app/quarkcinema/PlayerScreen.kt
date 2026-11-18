@@ -1,10 +1,16 @@
 package app.quarkcinema
 
+import android.util.Log
 import android.view.ViewGroup
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -25,6 +31,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
@@ -49,6 +56,13 @@ import androidx.media3.ui.PlayerView
  * `setDefaultRequestProperties` 是建工厂时一次性设置，播放中途不能改。
  * 夸克的 `__puus` 在 `/file/play` 时下发、播放期内固定，因此够用；
  * 会话过期就重建 player 重取。
+ *
+ * ## 解码能力不是所有设备都一样
+ *
+ * 用户的设备可能不支持 HEVC / 杜比视界 / 某些音频格式。
+ * 这里不假装能兜住一切——按错误类型给人话提示，
+ * 让用户知道「换片源」或「重新登录」，而不是对着错误码发懵。
+ * 见 [friendlyMessage]。
  */
 @Composable
 fun PlayerScreen(
@@ -56,7 +70,7 @@ fun PlayerScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
-    var error by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<PlaybackException?>(null) }
 
     val player = remember {
         ExoPlayer.Builder(context).build()
@@ -69,6 +83,8 @@ fun PlayerScreen(
     }
 
     LaunchedEffect(session) {
+        error = null
+
         val headers = mapOf(
             "cookie" to session.cookie,
             // CDN 对 UA 也有要求，用与业务接口一致的桌面 UA 最稳。
@@ -88,8 +104,7 @@ fun PlayerScreen(
          *
          * 实测（2026-11-17）`/file/play` 返回的 `video-play` 地址
          * 有时是直连 MP4（`ftypisom` 头）。用 HlsMediaSource 解析它
-         * 会直接抛 `ERROR_CODE_PARSING_MANIFEST_MALFORMED`，
-         * 就是用户看到的那条报错。
+         * 会直接抛 `ERROR_CODE_PARSING_MANIFEST_MALFORMED`。
          *
          * `isHls` 由 QuarkApi 在取地址时探测（看开头是不是 #EXTM3U）。
          */
@@ -107,7 +122,16 @@ fun PlayerScreen(
 
         player.addListener(object : Player.Listener {
             override fun onPlayerError(e: PlaybackException) {
-                error = "${e.errorCodeName}: ${e.message ?: "未知错误"}"
+                // 出错就别让播放器在后台空转重试
+                player.pause()
+
+                // 原始错误进日志：排查问题时这才是真相
+                Log.e(
+                    "PlayerScreen",
+                    "播放失败 code=${e.errorCode} name=${e.errorCodeName} cause=${e.cause}",
+                    e,
+                )
+                error = e
             }
         })
     }
@@ -127,16 +151,75 @@ fun PlayerScreen(
             modifier = Modifier.fillMaxSize(),
         )
 
-        error?.let { message ->
-            Text(
-                text = "播放失败\n\n$message\n\n点左上角返回",
-                color = Color(0xFFFF6B6B),
-                fontSize = 14.sp,
-                textAlign = TextAlign.Center,
+        error?.let { e ->
+            Column(
                 modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(24.dp),
-            )
+                    .fillMaxSize()
+                    .background(Color(0xEE000000))
+                    .padding(32.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text("播放失败", color = Color(0xFFFF6B6B), fontSize = 16.sp)
+                Spacer(Modifier.height(20.dp))
+                Text(
+                    friendlyMessage(e),
+                    color = Color(0xFFE8EDF7),
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(24.dp))
+                Button(onClick = onBack) {
+                    Text("返回")
+                }
+                Spacer(Modifier.height(20.dp))
+                // 原始码留一行小字：用户截图反馈时能直接带来线索
+                Text(
+                    e.errorCodeName ?: "ERROR_CODE_${e.errorCode}",
+                    color = Color(0xFF8A93A6),
+                    fontSize = 10.sp,
+                )
+            }
         }
     }
+}
+
+/**
+ * 把 Media3 的错误码翻译成用户能行动的话。
+ *
+ * ## 为什么按这个顺序判断
+ *
+ * 解码类放最前——它最常见，而且提示里的「换片源」是用户**真能做的动作**。
+ * 网络类和鉴权类分开，是因为「检查网络」和「重新登录」是完全不同的操作，
+ * 混成一句「播放失败请重试」等于什么都没说。
+ *
+ * ## 为什么没有"用外部播放器打开"回退
+ *
+ * 我们的流带私有 cookie，普通 Intent 传不了自定义 header，
+ * 外部播放器打开就是黑屏。与其给一个必然失败的按钮，不如明确建议换片源。
+ */
+private fun friendlyMessage(e: PlaybackException): String = when (e.errorCode) {
+    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+    PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ->
+        "当前设备不支持这个视频的编码格式\n建议换一个片源试试"
+
+    PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+    PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ->
+        "播放地址格式异常，资源可能已失效\n换一个片源试试"
+
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+        "网络连接失败\n检查一下网络再试"
+
+    PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> {
+        // 401/403 说明会话过期了，提示重登比提示换片源准确得多
+        val status = (e.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+        when (status) {
+            401, 403 -> "登录已过期\n请退出后重新登录"
+            else -> "服务器返回异常（HTTP ${status ?: "?"}）\n资源可能已失效"
+        }
+    }
+
+    else -> "播放出错，请稍后重试"
 }

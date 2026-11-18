@@ -116,6 +116,14 @@ fun PlayerScreen(
     /** 当前拖动的主轴，null 表示还没锁定。 */
     var dragAxis by remember { mutableStateOf<DragAxis?>(null) }
 
+    /**
+     * PlayerView 引用。
+     *
+     * 手势层需要直接调它的 showController / hideController ——
+     * 单击切换控制栏只能这么做，事件传不下去（见 detectTapGestures 处的注释）。
+     */
+    var playerView by remember { mutableStateOf<PlayerView?>(null) }
+
     LaunchedEffect(seekFeedback) {
         if (seekFeedback != null) {
             delay(900)
@@ -139,6 +147,15 @@ fun PlayerScreen(
     DisposableEffect(Unit) {
         onDispose {
             saveProgress(context, session.fid, player.currentPosition, player.duration)
+
+            /*
+             * 退出播放页必须恢复方向。
+             *
+             * 用户可能在播放页手动转了横屏，不恢复的话回到网盘列表
+             * 整个 App 都是横的，得自己把手机转回来才能正常用。
+             */
+            (context as? android.app.Activity)?.let { ScreenOrientation.release(it) }
+
             player.release()
         }
     }
@@ -284,6 +301,8 @@ fun PlayerScreen(
                 PlayerView(ctx).apply {
                     this.player = player
                     useController = true
+                    // 手势层要用它切换控制栏显隐
+                    playerView = this
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -380,6 +399,59 @@ fun PlayerScreen(
                     } else {
                         Log.w("PlayerScreen", "拿不到内置字幕按钮，字幕菜单将不可用（反射失败）")
                     }
+
+                    /**
+                     * 屏幕方向按钮。
+                     *
+                     * ## 为什么复用 vrButton
+                     *
+                     * Media3 控制栏里每个按钮的位置都是它的布局管理器算好的。
+                     * 想加按钮必须往那个布局里塞 —— vrButton 是唯一一个
+                     * 「默认隐藏、没有内置行为、且有公开 setter」的槽位。
+                     *
+                     * ## 为什么还是要反射拿 controlView
+                     *
+                     * `setShowVrButton` / `setVrButtonListener` 本身是公开方法，
+                     * 但它们是 `PlayerControlView` 的，而 `PlayerView.controller`
+                     * 字段是私有的 —— 所以只是为了拿到那个对象。
+                     */
+                    val controlViewForVr = runCatching {
+                        PlayerView::class.java
+                            .getDeclaredField("controller")
+                            .apply { isAccessible = true }
+                            .get(this) as? androidx.media3.ui.PlayerControlView
+                    }.getOrNull()
+
+                    if (controlViewForVr != null) {
+                        controlViewForVr.setShowVrButton(true)
+                        controlViewForVr.setVrButtonListener {
+                            val activity = context as? android.app.Activity
+                            if (activity != null) {
+                                val nowLandscape = ScreenOrientation.toggle(activity)
+                                Log.i(
+                                    "PlayerScreen",
+                                    "屏幕方向切换 -> ${if (nowLandscape) "横屏" else "竖屏"}",
+                                )
+                            }
+                        }
+
+                        // 把 VR 头盔图标换成方向图标，语义才对得上
+                        runCatching {
+                            val vrField = androidx.media3.ui.PlayerControlView::class.java
+                                .getDeclaredField("vrButton")
+                                .apply { isAccessible = true }
+                            (vrField.get(controlViewForVr) as? android.widget.ImageView)?.apply {
+                                setImageResource(android.R.drawable.ic_menu_rotate)
+                                contentDescription = "切换屏幕方向"
+                            }
+                        }.onFailure {
+                            Log.w("PlayerScreen", "换方向图标失败，保留默认 VR 图标")
+                        }
+
+                        Log.i("PlayerScreen", "屏幕方向按钮已挂到控制栏")
+                    } else {
+                        Log.w("PlayerScreen", "拿不到 controlView，屏幕方向按钮不可用")
+                    }
                 }
             },
             modifier = Modifier.fillMaxSize(),
@@ -441,8 +513,34 @@ fun PlayerScreen(
                      */
                     var startOffset = androidx.compose.ui.geometry.Offset.Zero
 
-                    // 双击快进：和拖动共用这一层，避免两层手势互相抢事件
+                    // 双击快进 + 单击切换控制栏，都在这一层处理
                     detectTapGestures(
+                        /*
+                         * 单击必须自己处理，不能指望事件"透下去"。
+                         *
+                         * 这是上一版的实际错误：注释写着"单击不消费，
+                         * 让 PlayerView 处理控制栏显隐"，但 detectTapGestures
+                         * 一旦注册，它会为了区分单双击而**消费所有触摸**，
+                         * 事件根本到不了下层 PlayerView。
+                         * 表现就是用户反馈的"点一下画面控制栏不弹"。
+                         */
+                        onTap = {
+                            /*
+                             * 拖动结束后不要再切控制栏。
+                             *
+                             * detectTapGestures 和 detectDragGestures 是两层
+                             * 独立的识别器，一次"滑动"在拖动结束时也可能被
+                             * 判定成 tap，导致滑完音量控制栏闪一下。
+                             * 用 dragAxis 兜一下：刚拖过就忽略这次 tap。
+                             */
+                            if (dragAxis == null) {
+                                playerView?.let { pv ->
+                                    // isControllerFullyVisible 是 Media3 唯一公开的可见性查询
+                                    if (pv.isControllerFullyVisible) pv.hideController()
+                                    else pv.showController()
+                                }
+                            }
+                        },
                         onDoubleTap = { offset ->
                             gestureState.onDoubleTap(offset, size)?.let {
                                 seekFeedback = it

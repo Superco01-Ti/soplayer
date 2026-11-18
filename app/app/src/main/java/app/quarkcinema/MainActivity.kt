@@ -117,8 +117,11 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
 
-        intent.getStringExtra(EXTRA_PLAY_FID)?.takeIf { it.isNotBlank() }?.let {
+        val fid = intent.getStringExtra(EXTRA_PLAY_FID)
+        android.util.Log.d("MainActivity", "onNewIntent fid=$fid")
+        fid?.takeIf { it.isNotBlank() }?.let {
             viewModel.requestDirectPlay(it)
+            android.util.Log.d("MainActivity", "requestDirectPlay tick=${viewModel.directPlayTick}")
         }
     }
 

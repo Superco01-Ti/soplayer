@@ -4,6 +4,8 @@ import android.util.Log
 import android.view.ViewGroup
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -123,6 +125,14 @@ fun PlayerScreen(
      * 单击切换控制栏只能这么做，事件传不下去（见 detectTapGestures 处的注释）。
      */
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
+
+    /**
+     * 控制栏 View 的引用。
+     *
+     * 用于读它的 alpha 判断当前是否可见 —— 见 onClick 处的注释，
+     * Media3 的两个公开 API 在这件事上都不可靠。
+     */
+    var controlViewRef by remember { mutableStateOf<androidx.media3.ui.PlayerControlView?>(null) }
 
     LaunchedEffect(seekFeedback) {
         if (seekFeedback != null) {
@@ -298,11 +308,79 @@ fun PlayerScreen(
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             factory = { ctx ->
-                PlayerView(ctx).apply {
+                val pv = PlayerView(ctx).apply {
                     this.player = player
                     useController = true
-                    // 手势层要用它切换控制栏显隐
                     playerView = this
+
+                    /*
+                     * 关键：禁止 Media3 自己响应「点击画面切换控制栏」。
+                     *
+                     * 为什么必须关：双击暂停时会有两次快速点击，
+                     * 如果 PlayerView 各自响应一次，控制栏会连着 toggle 两次；
+                     * 加上播放/暂停状态变化会触发 controllerAutoShow，
+                     * 结果就是双击暂停的同时控制栏duang一下弹出来。
+                     *
+                     * 关掉之后，画面区域的点击完全由 PlayerGestureLayout
+                     * 接管（单击延迟 300ms 判定，双击时取消单击）。
+                     * 控制栏内部的按钮不受影响 —— 它们是子 View，
+                     * 事件先给它们，我们只是在「点击空白画面」时才接手。
+                     */
+                    /*
+                     * 让 PlayerView 自己处理点击切换控制栏。
+                     *
+                     * ## 为什么最终交回给它
+                     *
+                     * 日志实证的冲突：
+                     *   08.128 controllerVisibility -> true    ← PlayerView 响应点击，显示控制栏
+                     *   08.412 singleTap controllerVisible=true ← 我的延迟回调看到"已可见"
+                     *   08.678 controllerVisibility -> false    ← 于是我把刚弹出的关掉了
+                     *
+                     * 根因：`controllerHideOnTouch=false` 只是「点一下不隐藏」，
+                     * 点一下它**照样会显示**。我的 300ms 延迟回调永远慢一步，
+                     * 看到的都是它刚改过的状态，形成互相拆台。
+                     *
+                     * ## 现在的分工
+                     *
+                     * · 单击：完全交给 PlayerView（显示/隐藏 + 5s 自动隐藏，
+                     *   它自己的状态机最准）
+                     * · 双击：我的容器负责暂停/继续。两次点击会让控制栏
+                     *   toggle 两次 —— 显示→隐藏 或 隐藏→显示，净变化为零，
+                     *   所以双击不会留下意外弹窗。
+                     *
+                     * controllerAutoShow 仍设 false，避免播放状态变化时
+                     * 自己弹控制栏干扰观看。
+                     */
+                    setControllerHideOnTouch(true)
+
+                    /*
+                     * 关掉「状态变化自动显示控制栏」。
+                     *
+                     * 这一条是双击暂停时控制栏仍会弹出的真凶：
+                     * `controllerAutoShow` 默认 true，播放/暂停状态一变
+                     * Media3 就自己 showController()。所以即使我们已经
+                     * 拦下了点击，双击暂停时控制栏还是会 duang 一下弹出来。
+                     *
+                     * 关掉后所有显隐都由我们控制，行为可预测。
+                     */
+                    setControllerAutoShow(false)
+
+                    /*
+                     * 自动隐藏超时：8 秒。
+                     *
+                     * ## 为什么比 Media3 默认的 5 秒长
+                     *
+                     * 5 秒对「看清进度 → 想好要跳到哪 → 手指移过去拖」这个
+                     * 过程偏紧。用户实际反馈是「来不及操控」。
+                     *
+                     * 8 秒的取舍：够用户从容拖动和点按钮，又不至于长到
+                     * 一直挡画面（大多数影视 App 在 5~10 秒区间）。
+                     *
+                     * 注：这个超时只在**播放中**生效；暂停时 Media3 会
+                     * 一直显示控制栏，不需要额外处理。
+                     */
+                    setControllerShowTimeoutMs(8_000)
+
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -351,7 +429,9 @@ fun PlayerScreen(
                     // 控制栏显隐 -> Compose 状态，让字幕按钮跟着一起动
                     setControllerVisibilityListener(
                         PlayerView.ControllerVisibilityListener { visibility ->
-                            controllerVisible = visibility == android.view.View.VISIBLE
+                            val nowVisible = visibility == android.view.View.VISIBLE
+                            Log.d("PlayerScreen", "controllerVisibility -> $nowVisible")
+                            controllerVisible = nowVisible
                         }
                     )
 
@@ -423,6 +503,9 @@ fun PlayerScreen(
                     }.getOrNull()
 
                     if (controlViewForVr != null) {
+                        // 存起来给单击判断可见性用
+                        controlViewRef = controlViewForVr
+
                         controlViewForVr.setShowVrButton(true)
                         controlViewForVr.setVrButtonListener {
                             val activity = context as? android.app.Activity
@@ -453,174 +536,88 @@ fun PlayerScreen(
                         Log.w("PlayerScreen", "拿不到 controlView，屏幕方向按钮不可用")
                     }
                 }
+
+                /*
+                 * 用手势容器包住 PlayerView。
+                 *
+                 * 事件全部走原生分发，Compose 不参与 —— 这是关键。
+                 * 容器只在真正拖动时才拦截，点击（含中央按钮、控制栏）
+                 * 一律透给 PlayerView。
+                 */
+                PlayerGestureLayout(ctx).apply {
+                    addView(pv)
+
+                    onVerticalDragStart = { x, y ->
+                        gestureState.onVerticalDragStart(
+                            androidx.compose.ui.geometry.Offset(x, y),
+                            androidx.compose.ui.unit.IntSize(width, height),
+                        )
+                    }
+                    onVerticalDrag = { y ->
+                        gestureState.onVerticalDrag(y, height)
+                    }
+                    onVerticalDragEnd = { gestureState.onVerticalDragEnd() }
+
+                    onHorizontalDragStart = { x ->
+                        gestureState.onHorizontalDragStart(
+                            androidx.compose.ui.geometry.Offset(x, 0f),
+                        )
+                    }
+                    onHorizontalDrag = { x ->
+                        gestureState.onHorizontalDrag(x, width)
+                    }
+                    onHorizontalDragEnd = { gestureState.onHorizontalDragEnd() }
+
+                    onDoubleTap = { x, y ->
+                        /*
+                         * 双击分区：
+                         *   · 左 1/3  → 后退 10 秒
+                         *   · 右 1/3  → 前进 10 秒
+                         *   · 中间    → 暂停 / 继续
+                         *
+                         * 分区逻辑在 PlayerGestureState.onDoubleTap 里，
+                         * 它返回 null 表示"不在两侧"，才走暂停。
+                         *
+                         * 之前这里直接暂停，根本没调那个方法 ——
+                         * 所以左右双击快进一直没生效。
+                         */
+                        val seek = gestureState.onDoubleTap(
+                            androidx.compose.ui.geometry.Offset(x, y),
+                            androidx.compose.ui.unit.IntSize(width, height),
+                        )
+
+                        if (seek != null) {
+                            // 两侧：快进/快退，弹个提示
+                            seekFeedback = seek
+                            Log.d(
+                                "PlayerScreen",
+                                "doubleTap seek delta=${seek.deltaMs} target=${seek.targetMs}",
+                            )
+                        } else {
+                            // 中间：暂停 / 继续
+                            player.playWhenReady = !player.playWhenReady
+                            Log.d(
+                                "PlayerScreen",
+                                "doubleTap pause -> playing=${player.playWhenReady}",
+                            )
+                        }
+                    }
+
+                    /*
+                     * 单击**不在这里处理**。
+                     *
+                     * 交给 PlayerView 原生逻辑（setControllerHideOnTouch(true)）。
+                     * 之前在这里自己 toggle，永远慢它一步，形成互相拆台，
+                     * 表现就是「单击后控制栏闪一下就没了」。
+                     *
+                     * 这里只保留双击（上面的 onDoubleTap），因为它需要
+                     * 300ms 延迟判定，必须由容器统一管理。
+                     */
+                }
             },
             modifier = Modifier.fillMaxSize(),
         )
 
-        /*
-         * 字幕入口不在这里画。
-         *
-         * 之前用 Compose 在 PlayerView 上层叠 TextButton，试过 TopEnd、
-         * 试过 BottomEnd + 72dp，都只能是「浮在画面边上」——
-         * 因为 Compose 的绘制层在 Media3 的 View 树之上，
-         * 无论怎么调 padding 都进不了控制栏内部。
-         *
-         * 现在改为接管 Media3 内置的字幕按钮（见 AndroidView factory 里
-         * 的反射部分），位置由它自己的布局管理，天然在控制栏上。
-         */
-
-        /*
-         * 手势层 + 反馈层。
-         *
-         * ## 为什么盖在 PlayerView 之上
-         *
-         * 手势必须能收到整个画面的触摸事件。PlayerView 自己会消费触摸
-         * 用于显示/隐藏控制栏，所以我们要在它上面铺一层透明的
-         * 手势捕获区。
-         *
-         * ## 为什么单击/双击还能穿透到控制栏
-         *
-         * 手势层只处理「拖动」和「双击」。单击不消费，让事件透下去
-         * 给 PlayerView 处理控制栏显隐 —— 否则用户点一下画面没反应。
-         */
-        /*
-         * 手势层 + 反馈层。
-         *
-         * ## 致命陷阱：不能盖满全屏
-         *
-         * 一开始写成 `fillMaxSize().pointerInput{...}`，看起来没问题，
-         * 实际会**吃掉控制栏的所有点击** —— 播放/暂停/进度条/字幕按钮
-         * 全部失灵。因为 Compose 的手势层在 PlayerView 之上，
-         * 它接管了这块区域的事件。
-         *
-         * ## 解法：只盖上半部分
-         *
-         * 控制栏在底部约 80dp 的带状区域，手势层用 `fillMaxHeight(0.85f)`
-         * 让开下方，用户仍然能正常操作控制栏。
-         *
-         * 代价：底部 15% 区域不能滑动手势。这是可接受的取舍 ——
-         * 手机操作习惯本来就是在画面中部滑动，没人从进度条上滑。
-         */
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.85f)
-                .align(Alignment.TopCenter)
-                .pointerInput(Unit) {
-                    /*
-                     * 起点坐标在拖动/点击之间共享，所以放在同一个
-                     * pointerInput 作用域里。拆成两个 lambda 就拿不到。
-                     */
-                    var startOffset = androidx.compose.ui.geometry.Offset.Zero
-
-                    // 双击快进 + 单击切换控制栏，都在这一层处理
-                    detectTapGestures(
-                        /*
-                         * 单击必须自己处理，不能指望事件"透下去"。
-                         *
-                         * 这是上一版的实际错误：注释写着"单击不消费，
-                         * 让 PlayerView 处理控制栏显隐"，但 detectTapGestures
-                         * 一旦注册，它会为了区分单双击而**消费所有触摸**，
-                         * 事件根本到不了下层 PlayerView。
-                         * 表现就是用户反馈的"点一下画面控制栏不弹"。
-                         */
-                        onTap = {
-                            /*
-                             * 拖动结束后不要再切控制栏。
-                             *
-                             * detectTapGestures 和 detectDragGestures 是两层
-                             * 独立的识别器，一次"滑动"在拖动结束时也可能被
-                             * 判定成 tap，导致滑完音量控制栏闪一下。
-                             * 用 dragAxis 兜一下：刚拖过就忽略这次 tap。
-                             */
-                            if (dragAxis == null) {
-                                playerView?.let { pv ->
-                                    // isControllerFullyVisible 是 Media3 唯一公开的可见性查询
-                                    if (pv.isControllerFullyVisible) pv.hideController()
-                                    else pv.showController()
-                                }
-                            }
-                        },
-                        onDoubleTap = { offset ->
-                            gestureState.onDoubleTap(offset, size)?.let {
-                                seekFeedback = it
-                                Log.d(
-                                    "PlayerScreen",
-                                    "doubleTap delta=${it.deltaMs} target=${it.targetMs}",
-                                )
-                            }
-                        },
-                    )
-                }
-                .pointerInput(Unit) {
-                    var startOffset = androidx.compose.ui.geometry.Offset.Zero
-
-                    detectDragGestures(
-                        onDragStart = { offset ->
-                            startOffset = offset
-                            // 按主轴方向判断：横向偏移大就当快进，否则当音量/亮度
-                            dragAxis = null
-                        },
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-
-                            /*
-                             * 第一次移动时锁定主轴。
-                             *
-                             * 不锁的话，手指稍微斜一点就会在「调音量」和
-                             * 「快进」之间来回切换，表现是画面乱跳。
-                             */
-                            if (dragAxis == null) {
-                                dragAxis = if (kotlin.math.abs(dragAmount.x) >
-                                    kotlin.math.abs(dragAmount.y)
-                                ) DragAxis.HORIZONTAL else DragAxis.VERTICAL
-
-                                when (dragAxis) {
-                                    DragAxis.HORIZONTAL ->
-                                        gestureState.onHorizontalDragStart(startOffset)
-                                    DragAxis.VERTICAL ->
-                                        gestureState.onVerticalDragStart(startOffset, size)
-                                    else -> Unit
-                                }
-                            }
-
-                            when (dragAxis) {
-                                DragAxis.HORIZONTAL -> gestureState.onHorizontalDrag(
-                                    currentX = change.position.x,
-                                    screenWidth = size.width,
-                                )
-                                DragAxis.VERTICAL -> gestureState.onVerticalDrag(
-                                    currentY = change.position.y,
-                                    screenHeight = size.height,
-                                )
-                                else -> Unit
-                            }
-
-                            // 手势是盲操作，日志是唯一能确认它真的跑起来的证据
-                            Log.d(
-                                "PlayerScreen",
-                                "drag axis=$dragAxis " +
-                                    "vol=${gestureState.volumeLevel}/${gestureState.volumeMaxLevel} " +
-                                    "bright=${gestureState.brightnessPercent}% " +
-                                    "seek=${gestureState.seekPositionMs}/${gestureState.seekDurationMs}",
-                            )
-                        },
-                        onDragEnd = {
-                            when (dragAxis) {
-                                DragAxis.HORIZONTAL -> gestureState.onHorizontalDragEnd()
-                                DragAxis.VERTICAL -> gestureState.onVerticalDragEnd()
-                                else -> Unit
-                            }
-                            dragAxis = null
-                        },
-                        onDragCancel = {
-                            gestureState.onHorizontalDragEnd()
-                            gestureState.onVerticalDragEnd()
-                            dragAxis = null
-                        },
-                    )
-                },
-        )
 
         // 手势反馈
         GestureOverlay(gestureState, seekFeedback)
@@ -764,6 +761,22 @@ private fun SubtitleRow(label: String, selected: Boolean, onClick: () -> Unit) {
 
 /** 手势主轴的两种可能。第一次拖动方向决定，中途不再改变。 */
 private enum class DragAxis { HORIZONTAL, VERTICAL }
+
+/**
+ * 双击判定的时间上限。
+ *
+ * Android 系统的 ViewConfiguration.getDoubleTapTimeout() 是 300ms，
+ * 这里取同一个值 —— 和系统行为一致，用户不用适应新节奏。
+ */
+private const val MAX_DOUBLE_TAP_GAP_MS = 300L
+
+/**
+ * 双击允许的位置偏移（像素）。
+ *
+ * 两次点击落点差太多就不是双击了，是两下不同的点击。
+ * 100px 在 520dpi 屏上约 12mm，足够宽容。
+ */
+private const val DOUBLE_TAP_MAX_DRIFT_PX = 100f
 
 /**
  * 手势视觉反馈。

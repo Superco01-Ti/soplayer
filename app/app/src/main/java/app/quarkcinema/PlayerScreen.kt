@@ -4,18 +4,23 @@ import android.util.Log
 import android.view.ViewGroup
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -29,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -104,9 +110,25 @@ fun PlayerScreen(
      */
     var controllerVisible by remember { mutableStateOf(true) }
 
+    /** 双击快进后的临时反馈，1 秒后自己消失。 */
+    var seekFeedback by remember { mutableStateOf<SeekFeedback?>(null) }
+
+    /** 当前拖动的主轴，null 表示还没锁定。 */
+    var dragAxis by remember { mutableStateOf<DragAxis?>(null) }
+
+    LaunchedEffect(seekFeedback) {
+        if (seekFeedback != null) {
+            delay(900)
+            seekFeedback = null
+        }
+    }
+
     val player = remember {
         ExoPlayer.Builder(context).build()
     }
+
+    /** 手势状态：音量/亮度/快进的计算都在这里面。 */
+    val gestureState = remember(player) { PlayerGestureState(player, context) }
 
     /**
      * 退出时保存进度。
@@ -375,6 +397,136 @@ fun PlayerScreen(
          * 的反射部分），位置由它自己的布局管理，天然在控制栏上。
          */
 
+        /*
+         * 手势层 + 反馈层。
+         *
+         * ## 为什么盖在 PlayerView 之上
+         *
+         * 手势必须能收到整个画面的触摸事件。PlayerView 自己会消费触摸
+         * 用于显示/隐藏控制栏，所以我们要在它上面铺一层透明的
+         * 手势捕获区。
+         *
+         * ## 为什么单击/双击还能穿透到控制栏
+         *
+         * 手势层只处理「拖动」和「双击」。单击不消费，让事件透下去
+         * 给 PlayerView 处理控制栏显隐 —— 否则用户点一下画面没反应。
+         */
+        /*
+         * 手势层 + 反馈层。
+         *
+         * ## 致命陷阱：不能盖满全屏
+         *
+         * 一开始写成 `fillMaxSize().pointerInput{...}`，看起来没问题，
+         * 实际会**吃掉控制栏的所有点击** —— 播放/暂停/进度条/字幕按钮
+         * 全部失灵。因为 Compose 的手势层在 PlayerView 之上，
+         * 它接管了这块区域的事件。
+         *
+         * ## 解法：只盖上半部分
+         *
+         * 控制栏在底部约 80dp 的带状区域，手势层用 `fillMaxHeight(0.85f)`
+         * 让开下方，用户仍然能正常操作控制栏。
+         *
+         * 代价：底部 15% 区域不能滑动手势。这是可接受的取舍 ——
+         * 手机操作习惯本来就是在画面中部滑动，没人从进度条上滑。
+         */
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.85f)
+                .align(Alignment.TopCenter)
+                .pointerInput(Unit) {
+                    /*
+                     * 起点坐标在拖动/点击之间共享，所以放在同一个
+                     * pointerInput 作用域里。拆成两个 lambda 就拿不到。
+                     */
+                    var startOffset = androidx.compose.ui.geometry.Offset.Zero
+
+                    // 双击快进：和拖动共用这一层，避免两层手势互相抢事件
+                    detectTapGestures(
+                        onDoubleTap = { offset ->
+                            gestureState.onDoubleTap(offset, size)?.let {
+                                seekFeedback = it
+                                Log.d(
+                                    "PlayerScreen",
+                                    "doubleTap delta=${it.deltaMs} target=${it.targetMs}",
+                                )
+                            }
+                        },
+                    )
+                }
+                .pointerInput(Unit) {
+                    var startOffset = androidx.compose.ui.geometry.Offset.Zero
+
+                    detectDragGestures(
+                        onDragStart = { offset ->
+                            startOffset = offset
+                            // 按主轴方向判断：横向偏移大就当快进，否则当音量/亮度
+                            dragAxis = null
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+
+                            /*
+                             * 第一次移动时锁定主轴。
+                             *
+                             * 不锁的话，手指稍微斜一点就会在「调音量」和
+                             * 「快进」之间来回切换，表现是画面乱跳。
+                             */
+                            if (dragAxis == null) {
+                                dragAxis = if (kotlin.math.abs(dragAmount.x) >
+                                    kotlin.math.abs(dragAmount.y)
+                                ) DragAxis.HORIZONTAL else DragAxis.VERTICAL
+
+                                when (dragAxis) {
+                                    DragAxis.HORIZONTAL ->
+                                        gestureState.onHorizontalDragStart(startOffset)
+                                    DragAxis.VERTICAL ->
+                                        gestureState.onVerticalDragStart(startOffset, size)
+                                    else -> Unit
+                                }
+                            }
+
+                            when (dragAxis) {
+                                DragAxis.HORIZONTAL -> gestureState.onHorizontalDrag(
+                                    currentX = change.position.x,
+                                    screenWidth = size.width,
+                                )
+                                DragAxis.VERTICAL -> gestureState.onVerticalDrag(
+                                    currentY = change.position.y,
+                                    screenHeight = size.height,
+                                )
+                                else -> Unit
+                            }
+
+                            // 手势是盲操作，日志是唯一能确认它真的跑起来的证据
+                            Log.d(
+                                "PlayerScreen",
+                                "drag axis=$dragAxis " +
+                                    "vol=${gestureState.volumeLevel}/${gestureState.volumeMaxLevel} " +
+                                    "bright=${gestureState.brightnessPercent}% " +
+                                    "seek=${gestureState.seekPositionMs}/${gestureState.seekDurationMs}",
+                            )
+                        },
+                        onDragEnd = {
+                            when (dragAxis) {
+                                DragAxis.HORIZONTAL -> gestureState.onHorizontalDragEnd()
+                                DragAxis.VERTICAL -> gestureState.onVerticalDragEnd()
+                                else -> Unit
+                            }
+                            dragAxis = null
+                        },
+                        onDragCancel = {
+                            gestureState.onHorizontalDragEnd()
+                            gestureState.onVerticalDragEnd()
+                            dragAxis = null
+                        },
+                    )
+                },
+        )
+
+        // 手势反馈
+        GestureOverlay(gestureState, seekFeedback)
+
         if (menuOpen) {
             SubtitleMenu(
                 groups = subtitleGroups,
@@ -510,6 +662,134 @@ private fun SubtitleRow(label: String, selected: Boolean, onClick: () -> Unit) {
             .clickable(onClick = onClick)
             .padding(horizontal = 24.dp, vertical = 14.dp),
     )
+}
+
+/** 手势主轴的两种可能。第一次拖动方向决定，中途不再改变。 */
+private enum class DragAxis { HORIZONTAL, VERTICAL }
+
+/**
+ * 手势视觉反馈。
+ *
+ * ## 为什么必须有反馈
+ *
+ * 手势是「盲操作」：手指在屏幕上滑，眼睛看着画面。没有反馈的话，
+ * 用户不知道音量调到多少了、快进了多久 —— 体感是「滑了但没反应」。
+ *
+ * ## 位置
+ *
+ * 竖滑在对应半边居中显示百分比（左边亮度、右边音量），
+ * 横滑在画面正中显示「+00:30 / 12:34」。
+ * 这样眼睛不用离开画面中心就能读到信息。
+ */
+@Composable
+private fun GestureOverlay(state: PlayerGestureState, feedback: SeekFeedback?) {
+    // 竖滑反馈：哪边滑就在哪边显示，且显示**真实值**
+    state.verticalGesture?.let { gesture ->
+        val valueText = when (gesture) {
+            VerticalGesture.VOLUME -> "${state.volumeLevel}/${state.volumeMaxLevel}"
+            VerticalGesture.BRIGHTNESS -> "${state.brightnessPercent}%"
+        }
+        val label = when (gesture) {
+            VerticalGesture.VOLUME -> "音量"
+            VerticalGesture.BRIGHTNESS -> "亮度"
+        }
+        val progress = when (gesture) {
+            VerticalGesture.VOLUME ->
+                if (state.volumeMaxLevel > 0) {
+                    state.volumeLevel.toFloat() / state.volumeMaxLevel
+                } else 0f
+            VerticalGesture.BRIGHTNESS -> state.brightnessPercent / 100f
+        }
+
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = if (gesture == VerticalGesture.VOLUME) {
+                Alignment.CenterEnd
+            } else {
+                Alignment.CenterStart
+            },
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(horizontal = 40.dp)
+                    .background(Color(0xCC000000), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(label, color = Color(0xFF8A93A6), fontSize = 11.sp)
+                Spacer(Modifier.height(4.dp))
+                Text(valueText, color = Color.White, fontSize = 18.sp)
+                Spacer(Modifier.height(8.dp))
+                // 进度条让数值变化在余光里也能感知
+                LinearProgressIndicator(
+                    progress = { progress.coerceIn(0f, 1f) },
+                    modifier = Modifier.width(70.dp).height(3.dp),
+                    color = Color.White,
+                    trackColor = Color(0x33FFFFFF),
+                )
+            }
+        }
+    }
+
+    // 横滑反馈：显示真实的当前进度位置与总时长
+    if (state.isSeeking && state.seekDurationMs > 0) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(
+                modifier = Modifier
+                    .background(Color(0xCC000000), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    text = "${formatTime(state.seekPositionMs)} / ${formatTime(state.seekDurationMs)}",
+                    color = Color.White,
+                    fontSize = 18.sp,
+                )
+                Spacer(Modifier.height(6.dp))
+                LinearProgressIndicator(
+                    progress = {
+                        (state.seekPositionMs.toFloat() / state.seekDurationMs)
+                            .coerceIn(0f, 1f)
+                    },
+                    modifier = Modifier.width(160.dp).height(3.dp),
+                    color = Color.White,
+                    trackColor = Color(0x33FFFFFF),
+                )
+            }
+        }
+    }
+
+    // 双击反馈
+    feedback?.let { fb ->
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(
+                text = formatSeekDelta(fb.deltaMs),
+                color = Color.White,
+                fontSize = 20.sp,
+                modifier = Modifier
+                    .background(Color(0xCC000000), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 18.dp, vertical = 8.dp),
+            )
+        }
+    }
+}
+
+/** 把毫秒格式化成 `12:34`（超过一小时则 `1:02:34`）。 */
+private fun formatTime(ms: Long): String {
+    val totalSeconds = (ms / 1000).coerceAtLeast(0)
+    val h = totalSeconds / 3600
+    val m = (totalSeconds % 3600) / 60
+    val s = totalSeconds % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
+}
+
+/** 把毫秒增量格式化成 `+00:30` 这种好读的形式。 */
+private fun formatSeekDelta(ms: Long): String {
+    val totalSeconds = kotlin.math.abs(ms) / 1000
+    val sign = if (ms < 0) "-" else "+"
+    val m = totalSeconds / 60
+    val s = totalSeconds % 60
+    return "%s%02d:%02d".format(sign, m, s)
 }
 
 /**

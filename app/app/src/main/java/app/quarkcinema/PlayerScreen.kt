@@ -44,6 +44,7 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
 
@@ -94,6 +95,14 @@ fun PlayerScreen(
 
     /** 字幕选择浮层是否打开。 */
     var menuOpen by remember { mutableStateOf(false) }
+
+    /**
+     * 播放器控制栏是否可见。
+     *
+     * 字幕按钮放到底部跟控制栏同一区域，所以必须跟着控制栏一起
+     * 显隐 —— 否则控制栏收起后按钮还孤零零飘着，挡画面。
+     */
+    var controllerVisible by remember { mutableStateOf(true) }
 
     val player = remember {
         ExoPlayer.Builder(context).build()
@@ -257,21 +266,78 @@ fun PlayerScreen(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
                     )
+
+                    /**
+                     * 字幕样式：透明背景 + 白字黑描边。
+                     *
+                     * ## 为什么必须显式设置
+                     *
+                     * Media3 默认给字幕加**不透明黑色背景块**，在画面上是
+                     * 一大条黑底挡住画面（用户实测反馈）。那不是片源自带，
+                     * 是播放器的默认渲染样式。
+                     *
+                     * 这里改成影视播放器通行的做法：
+                     *   · background 全透明 —— 只有字，不挡画面
+                     *   · EDGE_TYPE_OUTLINE 描边 —— 亮场景下白字才看得清
+                     *
+                     * 描边是被迫的取舍：去掉背景色后，纯白字幕在雪景/
+                     * 白墙镜头会糊成一片，描边是代价最小的解法。
+                     */
+                    subtitleView?.setStyle(
+                        CaptionStyleCompat(
+                            // 这里必须用 android.graphics.Color 的 int 常量，
+                            // 不是 Compose 的 Color 对象 —— 两者类型不同。
+                            android.graphics.Color.WHITE,        // 前景：白字
+                            android.graphics.Color.TRANSPARENT,  // 背景：透明（关键）
+                            android.graphics.Color.TRANSPARENT,  // 窗口：透明
+                            CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                            android.graphics.Color.BLACK,        // 描边：黑
+                            null,
+                        )
+                    )
+
+                    /**
+                     * 不套用字幕文件自带的样式。
+                     *
+                     * ASS 常自带上色和背景块，套用后会盖掉上面的透明设置，
+                     * 黑底又回来了。SRT 本身没有样式信息，关掉无副作用。
+                     */
+                    subtitleView?.setApplyEmbeddedStyles(false)
+
+                    // 字幕离底边留一点距离，别贴着进度条
+                    subtitleView?.setBottomPaddingFraction(0.08f)
+
+                    // 控制栏显隐 -> Compose 状态，让字幕按钮跟着一起动
+                    setControllerVisibilityListener(
+                        PlayerView.ControllerVisibilityListener { visibility ->
+                            controllerVisible = visibility == android.view.View.VISIBLE
+                        }
+                    )
                 }
             },
             modifier = Modifier.fillMaxSize(),
         )
 
         /**
-         * 字幕入口。只在这个片子真有字幕轨道时才出现，
-         * 没字幕时不占屏幕 —— 空按钮比没有按钮更让人困惑。
+         * 字幕入口。
+         *
+         * ## 为什么放底部、且跟控制栏联动
+         *
+         * 放右上角是错的位置 —— 用户的原话是"字幕 UI 在画面边上，
+         * 而不是下方的控制栏"。影视播放器的操作区在底部，这是肌肉记忆。
+         *
+         * 位置：BottomEnd 上移 72dp，正好落在控制栏那一条上方，
+         * 不跟进度条打架，也不压住中间的播放/暂停按钮。
+         *
+         * 显隐：控制栏收起时一起隐藏。否则画面干净了还挂个文字按钮，
+         * 沉浸观看时很碍眼。
          */
-        if (subtitleGroups.isNotEmpty()) {
+        if (subtitleGroups.isNotEmpty() && controllerVisible) {
             TextButton(
                 onClick = { menuOpen = !menuOpen },
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 32.dp, end = 8.dp),
+                    .align(Alignment.BottomEnd)
+                    .padding(bottom = 72.dp, end = 12.dp),
             ) {
                 Text("字幕", color = Color.White, fontSize = 13.sp)
             }

@@ -280,9 +280,17 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                          */
                         busyText = "正在加载字幕…"
                         val subtitles = quark.findSubtitlesFor(
-                            cookie = store.cookie,
+                            /*
+                             * 用 session.cookie 而不是 store.cookie。
+                             *
+                             * session.cookie 是 createPlaySession 合并过
+                             * set-cookie 的版本，含 `__puus` —— OSS 下载
+                             * 地址的 cookie 校验需要它。
+                             */
+                            cookie = session.cookie,
                             videoName = entry.name,
                             siblings = siblings,
+                            cacheDir = context.cacheDir,
                         )
 
                         val ready = session.copy(subtitles = subtitles)

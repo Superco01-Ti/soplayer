@@ -208,7 +208,7 @@ class QuarkApi(
         }
 
     /**
-     * 从目录条目里挑出和视频匹配的字幕，并换成下载直链。
+     * 从目录条目里挑出和视频匹配的字幕，**转成 UTF-8 落地**后返回。
      *
      * ## 匹配规则为什么这么严
      *
@@ -223,11 +223,19 @@ class QuarkApi(
      *
      * 同一部片常有多语言字幕（chs/cht/eng），自动猜错不如让用户选。
      * 最多给 3 条，再多菜单就没法看了。
+     *
+     * ## 为什么在这里转码而不是交给 Media3
+     *
+     * Media3 一律按 UTF-8 解析字幕，而中文 SRT 大量是 GBK。
+     * 必须在喂给它之前把编码归一化，详见 [SubtitleTranscoder]。
+     *
+     * @param cacheDir 通常传 `context.cacheDir`
      */
     suspend fun findSubtitlesFor(
         cookie: String,
         videoName: String,
         siblings: List<DriveEntry>,
+        cacheDir: java.io.File,
     ): List<SubtitleTrack> = withContext(Dispatchers.IO) {
         val videoBase = videoName.substringBeforeLast('.', videoName)
 
@@ -236,15 +244,62 @@ class QuarkApi(
             .take(3)
 
         matched.mapNotNull { sub ->
+            val mime = sub.subtitleMime() ?: return@mapNotNull null
             val url = fetchDownloadUrl(cookie, sub.fid) ?: return@mapNotNull null
+
+            /*
+             * 下载原始字节并转成 UTF-8。
+             *
+             * 任何一步失败就跳过这条字幕 —— 字幕是锦上添花，
+             * 不能因为它下载失败让整个播放流程挂掉。
+             */
+            val raw = downloadBytes(url, cookie) ?: return@mapNotNull null
+            val file = try {
+                SubtitleTranscoder.toUtf8File(cacheDir, raw, sub.fid)
+            } catch (e: Exception) {
+                return@mapNotNull null
+            }
+
+            android.util.Log.d(
+                "QuarkApi",
+                "字幕就绪 ${sub.name} ${raw.size}B -> ${file.length()}B (UTF-8)",
+            )
+
             SubtitleTrack(
                 name = sub.name,
-                url = url,
-                mimeType = sub.subtitleMime() ?: return@mapNotNull null,
+                // 改成本地文件：Media3 的 DefaultDataSource 支持 file://
+                url = "file://" + file.absolutePath,
+                mimeType = mime,
                 language = guessLanguage(sub.name),
             )
         }
     }
+
+    /**
+     * 下载一个 URL 的原始字节。
+     *
+     * OSS 的预签名地址本身带鉴权参数，但服务端还有一层 cookie 校验
+     * （`require login [auth miss]`），所以必须带 cookie。
+     * 传进来的是**已含 `__puus`** 的合并 cookie（PlaySession.cookie）。
+     */
+    private suspend fun downloadBytes(url: String, cookie: String): ByteArray? =
+        withContext(Dispatchers.IO) {
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .header("user-agent", USER_AGENT)
+                    .header("referer", "https://pan.quark.cn/")
+                    .header("cookie", cookie)
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@withContext null
+                    response.body?.bytes()
+                }
+            } catch (e: Exception) {
+                null
+            }
+        }
 
     /** 判断一条字幕是不是某个视频的。规则见 [findSubtitlesFor] 的注释。 */
     private fun isSubtitleFor(videoBase: String, subBase: String): Boolean {

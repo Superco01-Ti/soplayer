@@ -134,7 +134,9 @@ data class PlaySession(
     val cookie: String,
     val isHls: Boolean,
     val durationMs: Long,
+    /** 实际会播出的宽（来自 video_list，可能小于原文件）。 */
     val width: Int,
+    /** 实际会播出的高。 */
     val height: Int,
     /**
      * 这个播放会话对应的文件 fid。
@@ -150,7 +152,40 @@ data class PlaySession(
      * 走 `player.currentTracks` 读，不需要 URL。
      */
     val subtitles: List<SubtitleTrack> = emptyList(),
-)
+
+    // ---------------------------------------------------------------- 画质信息
+
+    /** 实际流的码率 kbps。 */
+    val actualBitrate: Int = 0,
+    /** 原文件的宽。用来和实际值对比，判断有没有被降质。 */
+    val originalWidth: Int = 0,
+    val originalHeight: Int = 0,
+    val originalBitrate: Int = 0,
+    /** 原文件字节数。和流的 size 比对是判断转码最可靠的依据。 */
+    val originalSizeBytes: Long = 0L,
+    /**
+     * 夸克给的是不是原文件。
+     *
+     * `false` 表示夸克返回了**预生成的转码流**（分辨率/码率都低于原文件）。
+     * 这是服务端行为，客户端无法改变 —— 只能在 UI 上如实告知用户，
+     * 免得他以为是播放器的问题。
+     */
+    val isOriginal: Boolean = true,
+    /** 请求时用的画质档位：`raw` 或 `low`。 */
+    val resolution: String = "raw",
+) {
+    /** 画质摘要，直接显示给用户，例如 `1920×1080 · 2024kbps · 原画`。 */
+    val qualityLabel: String
+        get() = buildString {
+            if (width > 0 && height > 0) append("${width}×$height")
+            if (actualBitrate > 0) {
+                if (isNotEmpty()) append(" · ")
+                append("${actualBitrate}kbps")
+            }
+            if (isNotEmpty()) append(" · ")
+            append(if (isOriginal) "原画" else "转码")
+        }
+}
 
 /** 搜索结果页要展示的状态。 */
 sealed interface SearchState {

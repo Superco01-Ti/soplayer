@@ -11,13 +11,16 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -86,6 +89,8 @@ import kotlinx.coroutines.delay
 @Composable
 fun PlayerScreen(
     session: PlaySession,
+    /** 切换画质档位。由上层重新取播放地址后替换 session。 */
+    onSwitchQuality: (String) -> Unit = {},
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -186,6 +191,24 @@ fun PlayerScreen(
     fun buildMediaItem(): MediaItem {
         val builder = MediaItem.Builder().setUri(session.mediaUrl)
 
+        /*
+         * 显式指定容器类型。
+         *
+         * 夸克的 video-play 地址没有扩展名，`DefaultMediaSourceFactory`
+         * 光看 URL 无法判断是 HLS 还是 MP4，会一律当渐进式处理 ——
+         * 那样 HLS 清单会解析失败。
+         *
+         * `session.isHls` 是取地址时按内容探测出来的（看开头是不是
+         * #EXTM3U），比 URL 后缀可靠。
+         */
+        builder.setMimeType(
+            if (session.isHls) {
+                androidx.media3.common.MimeTypes.APPLICATION_M3U8
+            } else {
+                androidx.media3.common.MimeTypes.VIDEO_MP4
+            }
+        )
+
         if (session.subtitles.isNotEmpty()) {
             builder.setSubtitleConfigurations(
                 session.subtitles.map { sub ->
@@ -211,6 +234,14 @@ fun PlayerScreen(
     LaunchedEffect(session) {
         error = null
 
+        /*
+         * 加载这部片上次调过的字幕延迟。
+         *
+         * 必须在建媒体源之前 —— 解析器读的是 SubtitleDelay.delayMs，
+         * 晚一步就会用旧值解析第一批字幕。
+         */
+        SubtitleDelay.load(context, session.fid)
+
         val headers = mapOf(
             "cookie" to session.cookie,
             // CDN 对 UA 也有要求，用与业务接口一致的桌面 UA 最稳。
@@ -225,22 +256,22 @@ fun PlayerScreen(
             .setConnectTimeoutMs(30_000)
             .setReadTimeoutMs(60_000)
 
-        /**
-         * 按实际内容选解析器，不能一律当 HLS。
+        /*
+         * 用 DefaultMediaSourceFactory 而不是 Hls/Progressive 各自的 Factory。
          *
-         * 实测（2026-11-17）`/file/play` 返回的 `video-play` 地址
-         * 有时是直连 MP4（`ftypisom` 头）。用 HlsMediaSource 解析它
-         * 会直接抛 `ERROR_CODE_PARSING_MANIFEST_MALFORMED`。
+         * 唯一原因：只有它能挂上 `setSubtitleParserFactory` ——
+         * 字幕延迟微调必须从解析层切入（见 SubtitleDelay 的注释）。
          *
-         * `isHls` 由 QuarkApi 在取地址时探测（看开头是不是 #EXTM3U）。
+         * 代价是它要自己判断容器类型，所以 buildMediaItem() 里
+         * 显式设了 mimeType。
          */
-        val mediaSource = if (session.isHls) {
-            HlsMediaSource.Factory(dataSourceFactory)
-                .createMediaSource(buildMediaItem())
-        } else {
-            ProgressiveMediaSource.Factory(dataSourceFactory)
-                .createMediaSource(buildMediaItem())
-        }
+        val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+            dataSourceFactory,
+            androidx.media3.extractor.DefaultExtractorsFactory(),
+        )
+            .setSubtitleParserFactory(DelayedSubtitleParserFactory())
+
+        val mediaSource = mediaSourceFactory.createMediaSource(buildMediaItem())
 
         player.setMediaSource(mediaSource)
         player.prepare()
@@ -275,6 +306,49 @@ fun PlayerScreen(
                 subtitleGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
             }
 
+            /**
+             * 记录实际播出的视频尺寸与解码器。
+             *
+             * 用户反馈「不如别的播放器清晰」，需要区分三种可能：
+             *   ① 服务端给的是低码率转码流（已排除：实测平均 3119kbps，
+             *      与文件大小吻合）
+             *   ② 解码器没走硬件，或走了软解（会明显糊）
+             *   ③ 渲染尺寸被压缩（surface 比视频小很多）
+             *
+             * 这个回调能同时给出答案的一半：实际 VideoSize 和是否硬解。
+             */
+            override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                Log.i(
+                    "PlayerScreen",
+                    "videoSize=${videoSize.width}x${videoSize.height} " +
+                        "par=${videoSize.pixelWidthHeightRatio} " +
+                        "unappliedRotation=${videoSize.unappliedRotationDegrees}",
+                )
+
+                // 解码器信息：硬解还是软解，直接决定画质上限
+                runCatching {
+                    val tracks = player.currentTracks
+                    for (group in tracks.groups) {
+                        if (group.type != C.TRACK_TYPE_VIDEO) continue
+                        for (i in 0 until group.length) {
+                            val f = group.mediaTrackGroup.getFormat(i)
+                            Log.i(
+                                "PlayerScreen",
+                                "videoFormat codec=${f.codecs} ${f.width}x${f.height} " +
+                                    "bitrate=${f.bitrate} frameRate=${f.frameRate} " +
+                                    "colorInfo=${f.colorInfo}",
+                            )
+                        }
+                    }
+                }
+            }
+
+            /**
+             * 渲染相关：解码器名称。
+             *
+             * 这条在 AnalyticsListener 上，不在 Player.Listener 上 ——
+             * 播放器把它归为「分析数据」而不是「状态变化」。
+             */
             override fun onPlayerError(e: PlaybackException) {
                 // 出错就别让播放器在后台空转重试
                 player.pause()
@@ -303,6 +377,53 @@ fun PlayerScreen(
                 saveProgress(context, session.fid, player.currentPosition, player.duration)
             }
         }
+    }
+
+    /**
+     * 解码器诊断。
+     *
+     * ## 为什么单独挂一个 AnalyticsListener
+     *
+     * `onVideoDecoderInitialized` 只存在于 AnalyticsListener，
+     * Player.Listener 上没有。而它给出的**解码器名**是判断
+     * 硬解/软解的唯一可靠依据：
+     *   `c2.qti.avc.decoder`     → 高通硬解 ✅
+     *   `c2.android.avc.decoder` → AOSP 软解 ❌（会明显糊且耗电）
+     *
+     * 用户反馈「不如别的播放器清晰」，这条日志能直接定性。
+     */
+    DisposableEffect(player) {
+        val listener = object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+            override fun onVideoInputFormatChanged(
+                eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                format: androidx.media3.common.Format,
+                decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?,
+            ) {
+                Log.i(
+                    "PlayerScreen",
+                    "videoInput codec=${format.codecs} ${format.width}x${format.height} " +
+                        "bitrate=${format.bitrate}",
+                )
+            }
+
+            override fun onVideoDecoderInitialized(
+                eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                val isHardware = HARDWARE_DECODER_PREFIXES.any {
+                    decoderName.contains(it, ignoreCase = true)
+                }
+                Log.i(
+                    "PlayerScreen",
+                    "videoDecoder=$decoderName hardware=$isHardware",
+                )
+            }
+        }
+
+        player.addAnalyticsListener(listener)
+        onDispose { player.removeAnalyticsListener(listener) }
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
@@ -626,6 +747,9 @@ fun PlayerScreen(
             SubtitleMenu(
                 groups = subtitleGroups,
                 player = player,
+                mediaFid = session.fid,
+                session = session,
+                onSwitchQuality = onSwitchQuality,
                 onDismiss = { menuOpen = false },
             )
         }
@@ -681,29 +805,109 @@ fun PlayerScreen(
 private fun SubtitleMenu(
     groups: List<Tracks.Group>,
     player: ExoPlayer,
+    /** 当前播放的文件 fid —— 字幕延迟按片记忆，要拿它当 key。 */
+    mediaFid: String,
+    /** 当前播放会话，用于显示画质信息。 */
+    session: PlaySession,
+    /** 切换画质档位（raw / low）。 */
+    onSwitchQuality: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
     val anySelected = groups.any { g -> (0 until g.length).any { g.isTrackSelected(it) } }
 
+    /** 延迟值需要可观察，改完立刻刷新界面显示。 */
+    var delayMs by remember { mutableStateOf(SubtitleDelay.delayMs) }
+
+    /**
+     * 应用延迟。
+     *
+     * ## 为什么要 seek 回当前位置
+     *
+     * Media3 是**按需流式解析**字幕的：播到哪解析到哪。
+     * 改 `SubtitleDelay.delayMs` 只影响**之后**才解析的字幕，
+     * 当前已经解析并缓存在内存里的那批 cue 还是旧时间。
+     *
+     * 表现就是：用户在菜单里调了延迟，但画面上的字幕不动，
+     * 要等下一句才生效 —— 体验很差，用户会以为没调对。
+     *
+     * seek 到当前位置会让 Media3 丢弃当前时间窗的缓存、重新解析，
+     * 于是新延迟立刻生效。代价是一次极短的重新加载（本地文件，无网络）。
+     *
+     * 加 1ms 偏移是必要的：seek 到完全相同的位置，
+     * Media3 可能判定为"已经在那了"而跳过重新加载。
+     */
+    fun applyDelay(newValue: Long) {
+        SubtitleDelay.delayMs = newValue
+        delayMs = newValue
+        SubtitleDelay.save(context, mediaFid, newValue)
+
+        val position = player.currentPosition
+        player.seekTo((position + 1).coerceAtMost(player.duration.coerceAtLeast(0L)))
+        player.seekTo(position)
+    }
+
+    /*
+     * 遮罩：点任意空白处关闭。
+     *
+     * 透明度 0x55 而不是 0xAA —— 用户调延迟时**必须能看见字幕**，
+     * 遮太黑等于把参考物也盖掉了。
+     */
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xAA000000))
+            .background(Color(0x55000000))
             .clickable(onClick = onDismiss),
     ) {
         Column(
+            /*
+             * ## 为什么面板放顶部、限宽限高
+             *
+             * 字幕显示在画面下方（Media3 的 bottomPaddingFraction 是 0.08），
+             * 控制栏也在底部。面板如果居中或占满，正好把字幕和进度条
+             * 一起遮住 —— 用户就没法边看字幕边微调了。
+             *
+             * 放顶部 + 半透明面板背景，字幕始终可见。
+             *
+             * 限宽 460dp、限高 380dp：横屏时屏幕很扁，不限高会撑满
+             * 整个高度；限宽让面板不至于横向拉得太开。
+             */
             modifier = Modifier
-                .align(Alignment.Center)
-                .background(Color(0xFF161B26), RoundedCornerShape(12.dp))
-                .padding(vertical = 8.dp)
-                .verticalScroll(rememberScrollState()),
+                .align(Alignment.TopCenter)
+                .padding(top = 48.dp, start = 16.dp, end = 16.dp)
+                .widthIn(max = 460.dp)
+                .heightIn(max = 380.dp)
+                .background(Color(0xEE161B26), RoundedCornerShape(12.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(vertical = 8.dp),
         ) {
-            Text(
-                "字幕",
-                color = Color(0xFF8A93A6),
-                fontSize = 11.sp,
-                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
-            )
+            /*
+             * 明确的关闭入口。
+             *
+             * 只有"点外部关闭"不够 —— 面板在顶部时，用户的手习惯性
+             * 往画面中间点，而那里现在是面板外的遮罩，能关；
+             * 但用户未必知道这个规则。给个看得见的关闭按钮最稳。
+             */
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "字幕",
+                    color = Color(0xFF8A93A6),
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(start = 24.dp, top = 4.dp),
+                )
+                Text(
+                    "完成",
+                    color = Color(0xFF5B6EF5),
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .clickable(onClick = onDismiss)
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                )
+            }
 
             SubtitleRow(
                 label = "关闭字幕",
@@ -741,8 +945,217 @@ private fun SubtitleMenu(
                     )
                 }
             }
+
+            /*
+             * 画质信息与档位。
+             *
+             * ## 为什么必须显示「转码」这个事实
+             *
+             * 用户会直觉认为画质不好是播放器的问题。实际上夸克对某些
+             * 片子（有预生成转码任务的）下发的是 1440x810 转码流，
+             * 而不是原文件 1920x1080。
+             *
+             * 这不是我们能控制的 —— 但必须如实告知。否则用户会一直
+             * 怀疑是我们的播放器不行，而真正的原因在服务端。
+             */
+            QualityRow(
+                session = session,
+                onSwitchQuality = onSwitchQuality,
+            )
+
+            /*
+             * 延迟微调。
+             *
+             * 放在轨道列表下面，因为它是"选完哪条字幕之后"才调的。
+             * 只在真的有字幕轨时显示 —— 没字幕时调延迟毫无意义。
+             */
+            if (groups.isNotEmpty()) {
+                SubtitleDelayRow(
+                    delayMs = delayMs,
+                    onMinus = { applyDelay(SubtitleDelay.adjust(-SubtitleDelay.STEP_MS)) },
+                    onPlus = { applyDelay(SubtitleDelay.adjust(SubtitleDelay.STEP_MS)) },
+                    onReset = { applyDelay(0L) },
+                )
+            }
         }
     }
+}
+
+/**
+ * 画质行：显示实际拿到的规格，并给出档位切换。
+ *
+ * ## 为什么要显示「转码」而不是只显示分辨率
+ *
+ * 用户对「1440×810」这个数字没有概念，但对「转码」有直觉 ——
+ * 那是被服务端压过的意思。写明这一点，用户就不会再怀疑播放器。
+ *
+ * ## 为什么只有两档
+ *
+ * 夸克 `/file/play` 的 `resolution_list` 实测只有 `["raw","low"]`，
+ * 传其它任何值（origin/uhd/4k/RAW…）都会回落成 `low` 的 480x270。
+ * 所以 UI 只能给两档，不能凭空画一个「原画」按钮骗用户。
+ *
+ * 若将来夸克开放更多档位，这里按 resolution_list 动态生成即可。
+ */
+@Composable
+private fun QualityRow(
+    session: PlaySession,
+    onSwitchQuality: (String) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("画质", color = Color(0xFF8A93A6), fontSize = 11.sp)
+
+            /*
+             * 转码标记。
+             *
+             * 只在真的被降质时显示，原画时不打扰用户。
+             */
+            if (!session.isOriginal) {
+                Text(
+                    "服务端转码",
+                    color = Color(0xFFFFB454),
+                    fontSize = 11.sp,
+                    modifier = Modifier
+                        .background(Color(0x33FFB454), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        Text(
+            session.qualityLabel,
+            color = Color(0xFFE8EDF7),
+            fontSize = 13.sp,
+        )
+
+        /*
+         * 降质的真实原因。
+         *
+         * 用户看到 1440x810 会以为是播放器的问题，这里直接说明
+         * 原文件是多少、为什么拿不到 —— 把责任归位。
+         */
+        if (!session.isOriginal && session.originalWidth > 0) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "原文件 ${session.originalWidth}×${session.originalHeight} " +
+                    "${session.originalBitrate}kbps，夸克只提供转码流",
+                color = Color(0xFF8A93A6),
+                fontSize = 11.sp,
+            )
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            QualityChip(
+                label = "高清",
+                active = session.resolution == "raw",
+                onClick = { if (session.resolution != "raw") onSwitchQuality("raw") },
+            )
+            QualityChip(
+                label = "省流",
+                active = session.resolution == "low",
+                onClick = { if (session.resolution != "low") onSwitchQuality("low") },
+            )
+        }
+    }
+}
+
+@Composable
+private fun QualityChip(label: String, active: Boolean, onClick: () -> Unit) {
+    Text(
+        text = label,
+        color = if (active) Color.White else Color(0xFF8A93A6),
+        fontSize = 13.sp,
+        modifier = Modifier
+            .background(
+                if (active) Color(0xFF5B6EF5) else Color(0xFF232A38),
+                RoundedCornerShape(6.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 7.dp),
+    )
+}
+
+/**
+ * 字幕延迟调节行。
+ *
+ * ## 为什么用三个按钮而不是滑动条
+ *
+ * 延迟调节是"微调"：用户看字幕早了/晚了，点几下就够。
+ * 滑动条在播放器浮层里精度太差（手指挡住看不到值），
+ * 而且容易误触到 0 以外的值。
+ *
+ * 0.5 秒一档，±60 秒封顶 —— 覆盖绝大多数片源差异。
+ */
+@Composable
+private fun SubtitleDelayRow(
+    delayMs: Long,
+    onMinus: () -> Unit,
+    onPlus: () -> Unit,
+    onReset: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 10.dp),
+    ) {
+        Text(
+            "字幕延迟",
+            color = Color(0xFF8A93A6),
+            fontSize = 11.sp,
+        )
+
+        Spacer(Modifier.height(8.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            DelayButton("−0.5s", onMinus)
+
+            /*
+             * 当前值。点它可以归零 —— 比单独放一个"重置"按钮省空间，
+             * 而且用户下意识会点那个数字想"恢复正常"。
+             */
+            Text(
+                text = SubtitleDelay.formatDelay(delayMs),
+                color = if (delayMs == 0L) Color(0xFF8A93A6) else Color(0xFF5B6EF5),
+                fontSize = 14.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable(onClick = onReset)
+                    .padding(vertical = 8.dp),
+            )
+
+            DelayButton("+0.5s", onPlus)
+        }
+    }
+}
+
+@Composable
+private fun DelayButton(label: String, onClick: () -> Unit) {
+    Text(
+        text = label,
+        color = Color(0xFFE8EDF7),
+        fontSize = 13.sp,
+        modifier = Modifier
+            .background(Color(0xFF232A38), RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+    )
 }
 
 @Composable
@@ -755,12 +1168,29 @@ private fun SubtitleRow(label: String, selected: Boolean, onClick: () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 24.dp, vertical = 14.dp),
+            // 面板限高后要省空间：垂直 14dp 收到 11dp
+            .padding(horizontal = 24.dp, vertical = 11.dp),
     )
 }
 
 /** 手势主轴的两种可能。第一次拖动方向决定，中途不再改变。 */
 private enum class DragAxis { HORIZONTAL, VERTICAL }
+
+/**
+ * 硬解解码器的名字特征。
+ *
+ * MediaCodec 的命名规范是 `c2.<厂商>.<编码>.decoder`：
+ *   `c2.qti.avc.decoder`     高通
+ *   `c2.exynos.avc.decoder`  三星
+ *   `c2.mtk.avc.decoder`     联发科
+ *   `c2.android.avc.decoder` AOSP 软解（这个就是要警惕的）
+ *
+ * 没有权威 API 能查「这个解码器是不是硬件加速」，只能靠名字判断。
+ * 判断错也不影响功能，只影响诊断日志的可读性。
+ */
+private val HARDWARE_DECODER_PREFIXES = listOf(
+    "qti", "exynos", "mtk", "hisi", "kirin", "samsung", "amlogic", "rockchip",
+)
 
 /**
  * 双击判定的时间上限。

@@ -306,6 +306,36 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
 
         is Screen.Play -> PlayerScreen(
             session = current.session,
+            /*
+             * 切换画质：重新取一次播放地址。
+             *
+             * 不能就地改流 —— 夸克的两个档位是两个不同的 m3u8 地址，
+             * 必须重新调 `/file/play` 才能拿到另一个。
+             *
+             * 会短暂中断播放（重新 prepare），但这是换流不可避免的代价。
+             * 不保留播放位置：用户切画质通常是从头看，或者本来就在
+             * 同一位置附近。强行 seek 到旧位置反而可能失败。
+             */
+            onSwitchQuality = { resolution ->
+                scope.launch {
+                    busyText = "正在切换画质…"
+                    transientError = null
+                    try {
+                        val next = quark.createPlaySession(
+                            cookie = store.cookie,
+                            fid = current.session.fid,
+                            resolution = resolution,
+                        )
+                        // 保留已加载的字幕，免得切画质后字幕没了
+                        val withSubs = next.copy(subtitles = current.session.subtitles)
+                        busyText = null
+                        viewModel.goPlay(withSubs, next.qualityLabel, current.origin)
+                    } catch (e: Exception) {
+                        busyText = null
+                        transientError = e.message ?: "切换画质失败"
+                    }
+                }
+            },
             onBack = { viewModel.onBackPressed() },
         )
     }

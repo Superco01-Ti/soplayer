@@ -597,14 +597,57 @@ class QuarkApi(
              */
             val isHls = probeIsHls(manifest, mergedCookie)
 
+            /*
+             * 解析 video_list 拿到**实际会播出的画质**。
+             *
+             * meta 是原文件的参数，video_list 才是真正下发的流。
+             * 两者不一致时说明夸克给的是转码流 —— 实测证据：
+             *
+             *   1819MB 的片子：video_list 1920x1080 / 2024kbps /
+             *     format="mov,mp4,..." / size=1907205681（= 原文件大小）
+             *     -> 直接给原文件 ✅
+             *
+             *   3109MB 的片子：video_list 1440x810 / 1123kbps /
+             *     format="m3u8" / size=1374703526（原文件 3260445630）
+             *     -> 给了预生成的转码流 ⚠️
+             *
+             * 判据用 size 比对而不是分辨率：有些片子原文件本身就是
+             * 1440x810，只看分辨率会误报。
+             */
+            val stream = data.optJSONArray("video_list")?.optJSONObject(0)
+            val streamSize = stream?.optLong("size") ?: 0L
+            val fileSize = data.optLong("size")
+            val isM3u8 = stream?.optString("format")?.contains("m3u8") == true
+
+            /*
+             * 是不是原文件。
+             *
+             * 三个条件同时成立才算：
+             *   ① 流大小 == 文件大小（转码必然改变大小）
+             *   ② 不是 m3u8 转码格式
+             *   ③ 尺寸与 meta 一致（兜底）
+             */
+            val isOriginal = !isM3u8 &&
+                streamSize > 0L &&
+                fileSize > 0L &&
+                streamSize == fileSize &&
+                stream?.optInt("width") == meta?.optInt("width")
+
             PlaySession(
                 mediaUrl = manifest,
                 cookie = mergedCookie,
                 isHls = isHls,
                 durationMs = meta?.optLong("duration") ?: 0L,
-                width = meta?.optInt("width") ?: 0,
-                height = meta?.optInt("height") ?: 0,
+                width = stream?.optInt("width") ?: meta?.optInt("width") ?: 0,
+                height = stream?.optInt("height") ?: meta?.optInt("height") ?: 0,
                 fid = fid,
+                actualBitrate = stream?.optInt("bitrate") ?: (meta?.optInt("bitrate") ?: 0),
+                originalWidth = meta?.optInt("width") ?: 0,
+                originalHeight = meta?.optInt("height") ?: 0,
+                originalBitrate = meta?.optInt("bitrate") ?: 0,
+                originalSizeBytes = fileSize,
+                isOriginal = isOriginal,
+                resolution = resolution,
             )
         }
     }

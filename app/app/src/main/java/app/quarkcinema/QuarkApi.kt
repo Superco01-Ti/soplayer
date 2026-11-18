@@ -173,6 +173,152 @@ class QuarkApi(
             compareByDescending<DriveEntry> { it.isDir }.thenBy { it.name }
         )
 
+    /**
+     * 取一个文件（非视频）的下载直链。
+     *
+     * 字幕文件没法像视频那样走 `/file/play`，得用 `/file/download`：
+     * 它能拿到一个 OSS 签名地址（`download_url`），有时效、可直连。
+     *
+     * 实测（2026-11-18）：字幕 `.srt` 调这个接口返回 200，
+     * `download_url` 里带 `Expires` 和 `Signature`，属于标准 OSS 预签名。
+     *
+     * 不是所有条目都有 `download_url`。目录、超大文件、或服务端判定
+     * 需要走打包下载的，这个字段可能缺 —— 返回 null 让上层跳过，
+     * 不要当成错误把整个播放打断。
+     */
+    suspend fun fetchDownloadUrl(cookie: String, fid: String): String? =
+        withContext(Dispatchers.IO) {
+            try {
+                val payload = driveJson(
+                    cookie = cookie,
+                    path = "/file/download",
+                    method = "POST",
+                    body = JSONObject().put("fids", JSONArray().put(fid)),
+                )
+
+                if (payload.optInt("status") != 200) return@withContext null
+
+                val list = payload.optJSONArray("data") ?: return@withContext null
+                val first = list.optJSONObject(0) ?: return@withContext null
+                first.optString("download_url").takeIf { it.isNotEmpty() }
+            } catch (e: Exception) {
+                // 字幕取不到不该阻断播放
+                null
+            }
+        }
+
+    /**
+     * 从目录条目里挑出和视频匹配的字幕，并换成下载直链。
+     *
+     * ## 匹配规则为什么这么严
+     *
+     * 只看「前缀相同」会误配：视频 `A.mkv` 和字幕 `A1.chs.srt`
+     * 前缀都含 A，但它们不是一对。一个目录里几十集的时候，
+     * 误配的字幕比没有字幕更糟 —— 用户看到的是别的片子的台词。
+     *
+     * 所以要求前缀之后紧跟分隔符（`. _ -` 空格），或者完全同名。
+     * 这是字幕命名的主流形态（`片名.chs.srt`），也足够排掉 A / A1。
+     *
+     * ## 为什么要全部候选而不是只取一个
+     *
+     * 同一部片常有多语言字幕（chs/cht/eng），自动猜错不如让用户选。
+     * 最多给 3 条，再多菜单就没法看了。
+     */
+    suspend fun findSubtitlesFor(
+        cookie: String,
+        videoName: String,
+        siblings: List<DriveEntry>,
+    ): List<SubtitleTrack> = withContext(Dispatchers.IO) {
+        val videoBase = videoName.substringBeforeLast('.', videoName)
+
+        val matched = siblings
+            .filter { it.isSubtitle && isSubtitleFor(videoBase, it.baseName) }
+            .take(3)
+
+        matched.mapNotNull { sub ->
+            val url = fetchDownloadUrl(cookie, sub.fid) ?: return@mapNotNull null
+            SubtitleTrack(
+                name = sub.name,
+                url = url,
+                mimeType = sub.subtitleMime() ?: return@mapNotNull null,
+                language = guessLanguage(sub.name),
+            )
+        }
+    }
+
+    /** 判断一条字幕是不是某个视频的。规则见 [findSubtitlesFor] 的注释。 */
+    private fun isSubtitleFor(videoBase: String, subBase: String): Boolean {
+        if (strictMatch(videoBase, subBase)) return true
+
+        /**
+         * 字幕标了集数时，视频必须标同一个集数。
+         *
+         * 拦住这个误配：
+         *   视频 `蜘蛛侠.S01.mkv`（整季） + 字幕 `蜘蛛侠.S01E01.srt`（单集）
+         * 否则看整季却只显示第一集的台词。
+         *
+         * 也拦住「整部电影配上某一集字幕」这种更糟的情况。
+         */
+        val subEpisode = EPISODE_MARK.find(subBase)?.value
+        if (subEpisode != null) {
+            return videoBase.contains(subEpisode, ignoreCase = true)
+        }
+
+        /**
+         * 宽松规则：片名主体相同，且视频名里**没有集数标记**。
+         *
+         * 覆盖这个常见形态：
+         *   视频 `蜘蛛侠.2026.1080p.mkv` + 字幕 `蜘蛛侠.chs.srt`
+         * 视频带品质信息、字幕只带语言，严格规则匹配不上。
+         *
+         * 但为什么要求「视频无集数标记」：
+         *   `蜘蛛侠.S01E01` 和 `蜘蛛侠.S01E02` 主体都是「蜘蛛侠」，
+         *   不拦就会被配成一对，用户看第 1 集却显示第 2 集的台词。
+         *   有集数标记时只信严格规则。
+         */
+        val videoTitle = videoBase.substringBefore('.').substringBefore(' ')
+        val subTitle = subBase.substringBefore('.').substringBefore(' ')
+        if (videoTitle.isEmpty() || subTitle.isEmpty()) return false
+        if (!videoTitle.equals(subTitle, ignoreCase = true)) return false
+
+        return !EPISODE_MARK.containsMatchIn(videoBase)
+    }
+
+    /** 严格匹配：完全同名，或前缀之后紧跟分隔符。 */
+    private fun strictMatch(videoBase: String, subBase: String): Boolean {
+        if (subBase.equals(videoBase, ignoreCase = true)) return true
+
+        if (subBase.length > videoBase.length &&
+            subBase.startsWith(videoBase, ignoreCase = true) &&
+            subBase[videoBase.length] in NAME_SEPARATORS
+        ) {
+            return true
+        }
+
+        if (videoBase.length > subBase.length &&
+            videoBase.startsWith(subBase, ignoreCase = true) &&
+            videoBase[subBase.length] in NAME_SEPARATORS
+        ) {
+            return true
+        }
+
+        return false
+    }
+
+    /** 从文件名猜语言标签，只为在选择菜单里显示得好看些。 */
+    private fun guessLanguage(name: String): String? {
+        val lower = name.lowercase()
+        return when {
+            lower.contains("chs") || lower.contains("zh-cn") ||
+                lower.contains("简体") || lower.contains("sc") -> "中文"
+            lower.contains("cht") || lower.contains("zh-tw") ||
+                lower.contains("繁體") || lower.contains("繁体") -> "繁體"
+            lower.contains("eng") || lower.contains(".en.") -> "English"
+            lower.contains("jpn") || lower.contains("jp") -> "日本語"
+            else -> null
+        }
+    }
+
     // ---------------------------------------------------------------- 转存
 
     /**
@@ -503,6 +649,17 @@ class QuarkApi(
          * 最该关心的问题了 —— 用户该先整理网盘。
          */
         private const val MAX_LIST_PAGES = 20
+
+        /** 文件名里常见的分隔符，用于字幕匹配。 */
+        private const val NAME_SEPARATORS = "._- "
+
+        /**
+         * 集数标记。出现这些就说明是剧集，不能靠"片名相同"宽松匹配。
+         *
+         * 覆盖：S01E01 / e01 / 第 3 集 / 第3话 / EP02
+         */
+        private val EPISODE_MARK =
+            Regex("""(?i)(S\d{1,2}E\d{1,3}|EP?\d{1,3}|第\s*\d+\s*[集话期])""")
 
         /** 从分享链接里取 pwd_id。 */
         fun shareIdOf(shareUrl: String): String? {

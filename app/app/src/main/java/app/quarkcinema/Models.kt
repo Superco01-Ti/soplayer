@@ -32,6 +32,30 @@ data class DriveEntry(
     val isVideo: Boolean
         get() = !isDir && VIDEO_EXT.containsMatchIn(name)
 
+    /** 是不是外挂字幕文件。 */
+    val isSubtitle: Boolean
+        get() = !isDir && subtitleMime() != null
+
+    /**
+     * 字幕对应的 MIME。不是字幕返回 null。
+     *
+     * Media3 认这三类：
+     *   · `application/x-subrip`   → .srt
+     *   · `text/x-ssa`             → .ass / .ssa
+     *   · `text/vtt`               → .vtt
+     */
+    fun subtitleMime(): String? = when {
+        name.endsWith(".srt", ignoreCase = true) -> "application/x-subrip"
+        name.endsWith(".ass", ignoreCase = true) ||
+            name.endsWith(".ssa", ignoreCase = true) -> "text/x-ssa"
+        name.endsWith(".vtt", ignoreCase = true) -> "text/vtt"
+        else -> null
+    }
+
+    /** 去掉扩展名的基名，用来匹配"同名字幕"。 */
+    val baseName: String
+        get() = name.substringBeforeLast('.', name)
+
     val readableSize: String
         get() = when {
             isDir || size <= 0L -> ""
@@ -68,6 +92,26 @@ data class DirListing(
 }
 
 /**
+ * 一条外挂字幕。
+ *
+ * ## 为什么要有 mimeType
+ *
+ * Media3 的 `SubtitleConfiguration` 必须知道格式才能选对解析器。
+ * `.srt` 和 `.ass` 走完全不同的解码器，给错了字幕就完全不显示。
+ *
+ * ## 为什么不直接给 fid 而给 URL
+ *
+ * 字幕要被 Media3 的 DataSource 当普通 HTTP 资源拉取，
+ * 它不认识夸克的 fid 协议。所以播放前必须换成下载地址。
+ */
+data class SubtitleTrack(
+    val name: String,
+    val url: String,
+    val mimeType: String,
+    val language: String?,
+)
+
+/**
  * 播放会话：媒体地址 + 能过 CDN 校验的完整 cookie。
  *
  * ## `isHls` 为什么必须探测出来
@@ -99,6 +143,13 @@ data class PlaySession(
      * 文件名也可能被规范化过，只有 fid 是稳定的。
      */
     val fid: String,
+    /**
+     * 同目录里匹配到的外挂字幕。
+     *
+     * 内封字幕不在这里 —— 那些由 Media3 从容器里自动识别，
+     * 走 `player.currentTracks` 读，不需要 URL。
+     */
+    val subtitles: List<SubtitleTrack> = emptyList(),
 )
 
 /** 搜索结果页要展示的状态。 */

@@ -3,15 +3,21 @@ package app.quarkcinema
 import android.util.Log
 import android.view.ViewGroup
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -30,6 +36,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.C
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -80,6 +89,12 @@ fun PlayerScreen(
      */
     var restored by remember { mutableStateOf(false) }
 
+    /** 当前可用的字幕轨道，来自 Media3 的 tracks 回调。 */
+    var subtitleGroups by remember { mutableStateOf<List<Tracks.Group>>(emptyList()) }
+
+    /** 字幕选择浮层是否打开。 */
+    var menuOpen by remember { mutableStateOf(false) }
+
     val player = remember {
         ExoPlayer.Builder(context).build()
     }
@@ -95,6 +110,44 @@ fun PlayerScreen(
             saveProgress(context, session.fid, player.currentPosition, player.duration)
             player.release()
         }
+    }
+
+    /**
+     * 构造 MediaItem，把外挂字幕挂进去。
+     *
+     * ## 为什么字幕走 SubtitleConfiguration 而不是手动解析
+     *
+     * Media3 会按 `mimeType` 选对应的解析器（SRT / SSA / VTT），
+     * 并且自动处理时间轴同步、渲染样式。自己解析等于重写一遍还容易错。
+     *
+     * ## 编码坑
+     *
+     * 中文 SRT 大量是 GBK 编码，Media3 默认按 UTF-8 解会把中文变乱码。
+     * 这里没做编码转换 —— 属于已知局限，后续可在下载后转码。
+     */
+    fun buildMediaItem(): MediaItem {
+        val builder = MediaItem.Builder().setUri(session.mediaUrl)
+
+        if (session.subtitles.isNotEmpty()) {
+            builder.setSubtitleConfigurations(
+                session.subtitles.map { sub ->
+                    MediaItem.SubtitleConfiguration.Builder(android.net.Uri.parse(sub.url))
+                        .setMimeType(sub.mimeType)
+                        .setLabel(sub.name)
+                        .apply { sub.language?.let { setLanguage(it) } }
+                        /*
+                         * DEFAULT 让这条字幕默认被选中。
+                         *
+                         * 用户既然把字幕文件跟视频一起存了，就是要看字幕，
+                         * 打开播放器还得再点一次菜单是多余的操作。
+                         */
+                        .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                        .build()
+                }
+            )
+        }
+
+        return builder.build()
     }
 
     LaunchedEffect(session) {
@@ -125,10 +178,10 @@ fun PlayerScreen(
          */
         val mediaSource = if (session.isHls) {
             HlsMediaSource.Factory(dataSourceFactory)
-                .createMediaSource(MediaItem.fromUri(session.mediaUrl))
+                .createMediaSource(buildMediaItem())
         } else {
             ProgressiveMediaSource.Factory(dataSourceFactory)
-                .createMediaSource(MediaItem.fromUri(session.mediaUrl))
+                .createMediaSource(buildMediaItem())
         }
 
         player.setMediaSource(mediaSource)
@@ -151,6 +204,17 @@ fun PlayerScreen(
                 if (saved > 0L) {
                     player.seekTo(saved)
                 }
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                /*
+                 * 只留文本轨道。
+                 *
+                 * 内封和外挂字幕在这里都会出现 —— Media3 把
+                 * `SubtitleConfiguration` 加载的字幕也归入同一个 TEXT 组，
+                 * 所以这一个列表就能覆盖两种来源，UI 不用分开做。
+                 */
+                subtitleGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
             }
 
             override fun onPlayerError(e: PlaybackException) {
@@ -198,6 +262,29 @@ fun PlayerScreen(
             modifier = Modifier.fillMaxSize(),
         )
 
+        /**
+         * 字幕入口。只在这个片子真有字幕轨道时才出现，
+         * 没字幕时不占屏幕 —— 空按钮比没有按钮更让人困惑。
+         */
+        if (subtitleGroups.isNotEmpty()) {
+            TextButton(
+                onClick = { menuOpen = !menuOpen },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 32.dp, end = 8.dp),
+            ) {
+                Text("字幕", color = Color.White, fontSize = 13.sp)
+            }
+        }
+
+        if (menuOpen) {
+            SubtitleMenu(
+                groups = subtitleGroups,
+                player = player,
+                onDismiss = { menuOpen = false },
+            )
+        }
+
         error?.let { e ->
             Column(
                 modifier = Modifier
@@ -229,6 +316,102 @@ fun PlayerScreen(
             }
         }
     }
+}
+
+/**
+ * 字幕选择浮层。
+ *
+ * ## 为什么两条来源能放进同一个列表
+ *
+ * 内封字幕（MKV/MP4 里的字幕轨）和外挂字幕（我们通过
+ * `SubtitleConfiguration` 加载的）在 Media3 里都归入 `TRACK_TYPE_TEXT`，
+ * 所以 `player.currentTracks` 一次就能拿到全部，不需要分别展示。
+ *
+ * ## 为什么用 `TrackSelectionOverride`
+ *
+ * 这是 Media3 唯一的官方换轨方式。直接操作 `TrackSelector` 也能做，
+ * 但那是内部 API，版本升级容易碎。
+ */
+@Composable
+private fun SubtitleMenu(
+    groups: List<Tracks.Group>,
+    player: ExoPlayer,
+    onDismiss: () -> Unit,
+) {
+    val anySelected = groups.any { g -> (0 until g.length).any { g.isTrackSelected(it) } }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xAA000000))
+            .clickable(onClick = onDismiss),
+    ) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .background(Color(0xFF161B26), RoundedCornerShape(12.dp))
+                .padding(vertical = 8.dp)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Text(
+                "字幕",
+                color = Color(0xFF8A93A6),
+                fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+            )
+
+            SubtitleRow(
+                label = "关闭字幕",
+                selected = !anySelected,
+                onClick = {
+                    player.trackSelectionParameters = player.trackSelectionParameters
+                        .buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                        .build()
+                    onDismiss()
+                },
+            )
+
+            groups.forEach { group ->
+                for (i in 0 until group.length) {
+                    val format = group.mediaTrackGroup.getFormat(i)
+                    val label = format.label
+                        ?: format.language
+                        ?: "字幕 ${i + 1}"
+
+                    SubtitleRow(
+                        label = label,
+                        selected = group.isTrackSelected(i),
+                        onClick = {
+                            player.trackSelectionParameters = player.trackSelectionParameters
+                                .buildUpon()
+                                // 先解禁文本轨道，否则 override 不会生效
+                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                .setOverrideForType(
+                                    TrackSelectionOverride(group.mediaTrackGroup, i)
+                                )
+                                .build()
+                            onDismiss()
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubtitleRow(label: String, selected: Boolean, onClick: () -> Unit) {
+    Text(
+        text = if (selected) "✓  $label" else "     $label",
+        color = if (selected) Color(0xFF5B6EF5) else Color(0xFFE8EDF7),
+        fontSize = 14.sp,
+        maxLines = 2,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 24.dp, vertical = 14.dp),
+    )
 }
 
 /**

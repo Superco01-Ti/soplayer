@@ -77,7 +77,14 @@ fun DrivePage(
     store: CookieStore,
     viewModel: AppViewModel,
     onBack: () -> Unit,
-    onPlay: (DriveEntry) -> Unit,
+    /**
+     * 第二个参数是**同目录的所有条目**。
+     *
+     * 字幕文件和视频放在同一个文件夹里，只有拿到同级列表才能匹配。
+     * 让上层去查而不是在这里查，是因为取下载地址要发网络请求，
+     * 属于播放流程的一部分，不该混进列表渲染。
+     */
+    onPlay: (DriveEntry, List<DriveEntry>) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
 
@@ -202,7 +209,7 @@ fun DrivePage(
                                 DriveEntryRow(
                                     entry = entry,
                                     onOpenDir = { viewModel.enterDir(entry.fid, entry.name) },
-                                    onPlay = { onPlay(entry) },
+                                    onPlay = { onPlay(entry, current.entries) },
                                 )
                             }
                         }

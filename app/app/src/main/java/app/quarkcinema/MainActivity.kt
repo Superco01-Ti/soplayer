@@ -261,14 +261,30 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
             store = store,
             viewModel = viewModel,
             onBack = { viewModel.goSearch() },
-            onPlay = { entry ->
+            onPlay = { entry, siblings ->
                 scope.launch {
                     busyText = "正在获取播放地址…"
                     transientError = null
                     try {
                         val session = quark.createPlaySession(store.cookie, entry.fid)
+
+                        /**
+                         * 顺手找同目录字幕。
+                         *
+                         * 取字幕要额外发 1~3 次请求（每个文件一次下载地址），
+                         * 失败不该阻断播放 —— findSubtitlesFor 内部已经
+                         * 把异常吞成空列表。
+                         */
+                        busyText = "正在加载字幕…"
+                        val subtitles = quark.findSubtitlesFor(
+                            cookie = store.cookie,
+                            videoName = entry.name,
+                            siblings = siblings,
+                        )
+
+                        val ready = session.copy(subtitles = subtitles)
                         busyText = null
-                        viewModel.goPlay(session, entry.name, PlayOrigin.FromDrive)
+                        viewModel.goPlay(ready, entry.name, PlayOrigin.FromDrive)
                     } catch (e: Exception) {
                         busyText = null
                         transientError = e.message ?: "播放失败"

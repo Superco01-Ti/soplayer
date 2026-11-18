@@ -235,6 +235,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
         is Screen.Drive -> DrivePage(
             quark = quark,
             store = store,
+            viewModel = viewModel,
             onBack = { viewModel.goSearch() },
             onPlay = { entry ->
                 scope.launch {

@@ -75,12 +75,14 @@ private sealed interface DriveState {
 fun DrivePage(
     quark: QuarkApi,
     store: CookieStore,
+    viewModel: AppViewModel,
     onBack: () -> Unit,
     onPlay: (DriveEntry) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
 
-    val crumbs = remember { mutableStateListOf<Pair<String, String>>() }
+    // 目录栈在 ViewModel 里 —— 返回键必须能看见它才能逐级返回
+    val crumbs = viewModel.driveCrumbs
     var state by remember { mutableStateOf<DriveState>(DriveState.Loading) }
     // 刷新计数：转存完回来点一下能重拉
     var reloadTick by remember { mutableStateOf(0) }
@@ -106,9 +108,8 @@ fun DrivePage(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(
-                onClick = {
-                    if (crumbs.isEmpty()) onBack() else crumbs.removeAt(crumbs.size - 1)
-                },
+                // 统一走 ViewModel：它会先退目录、再退页面
+                onClick = { viewModel.onBackPressed() },
             ) {
                 Icon(
                     Icons.AutoMirrored.Filled.ArrowBack,
@@ -135,7 +136,7 @@ fun DrivePage(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = { while (crumbs.size > 0) crumbs.removeAt(crumbs.size - 1) }) {
+                TextButton(onClick = { viewModel.exitToRoot() }) {
                     Text("我的网盘", color = DpAccent, fontSize = 11.sp)
                 }
                 Text("/", color = DpTextDim, fontSize = 11.sp)
@@ -200,7 +201,7 @@ fun DrivePage(
                             items(current.entries, key = { it.fid }) { entry ->
                                 DriveEntryRow(
                                     entry = entry,
-                                    onOpenDir = { crumbs.add(entry.fid to entry.name) },
+                                    onOpenDir = { viewModel.enterDir(entry.fid, entry.name) },
                                     onPlay = { onPlay(entry) },
                                 )
                             }

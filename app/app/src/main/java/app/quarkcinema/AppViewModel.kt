@@ -37,17 +37,45 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var screen by mutableStateOf<Screen>(Screen.Search)
         private set
 
+    /**
+     * 目录栈，每一层是 `fid to 显示名`。栈空表示在根目录。
+     *
+     * ## 为什么必须放在 ViewModel
+     *
+     * 之前它建在 Composable 的 `remember` 里，后果是：系统返回键只经过
+     * [onBackPressed]，那里只能看见 [screen]，完全不知道"用户正停在第 3
+     * 层文件夹" —— 于是无论在哪一层，一次返回就直接跳回搜索页。
+     *
+     * 提升到这里之后，返回键能先逐层退出目录，退到根目录才切页面。
+     *
+     * 分享浏览（[FilesPage]）和我的网盘（[DrivePage]）各用一个栈：
+     * 两边目录不通用，混在一起会导致从网盘返回时退到分享的某个文件夹。
+     */
+    val shareCrumbs = mutableStateListOf<Pair<String, String>>()
+    val driveCrumbs = mutableStateListOf<Pair<String, String>>()
+
+    /** 当前页面对应的目录栈。 */
+    private fun crumbsOf(current: Screen): MutableList<Pair<String, String>>? =
+        when (current) {
+            is Screen.Files -> shareCrumbs
+            is Screen.Drive -> driveCrumbs
+            else -> null
+        }
+
     fun goSearch() {
+        clearCrumbs()
         screen = Screen.Search
         persistRoute()
     }
 
     fun goFiles(hit: SearchHit) {
+        clearCrumbs()
         screen = Screen.Files(hit)
         persistRoute()
     }
 
     fun goDrive() {
+        clearCrumbs()
         screen = Screen.Drive
         persistRoute()
     }
@@ -55,6 +83,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun goPlay(session: PlaySession, title: String, origin: PlayOrigin) {
         screen = Screen.Play(session, title, origin)
         persistRoute()
+    }
+
+    /** 进下一层目录。 */
+    fun enterDir(fid: String, name: String) {
+        crumbsOf(screen)?.add(fid to name)
+    }
+
+    /** 退到本页根目录（面包屑上的"根目录"按钮）。 */
+    fun exitToRoot() {
+        crumbsOf(screen)?.clear()
+    }
+
+    private fun clearCrumbs() {
+        shareCrumbs.clear()
+        driveCrumbs.clear()
     }
 
     /**
@@ -76,19 +119,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return value
     }
 
-    /** 系统返回键的统一处理。返回 true 表示"我消费了这次返回"。 */
-    fun onBackPressed(): Boolean = when (val current = screen) {
-        is Screen.Search -> false              // 让系统退出 App
-        is Screen.Files -> { screen = Screen.Search; persistRoute(); true }
-        is Screen.Drive -> { screen = Screen.Search; persistRoute(); true }
-        is Screen.Play -> {
-            // 回到来源页：从网盘来的回网盘，从分享来的回文件列表
-            screen = when (val origin = current.origin) {
-                is PlayOrigin.FromShare -> Screen.Files(origin.hit)
-                is PlayOrigin.FromDrive -> Screen.Drive
+    /**
+     * 系统返回键的统一处理。返回 true 表示"我消费了这次返回"。
+     *
+     * 判断顺序是**由细到粗**：
+     *   1. 还在子目录里 → 退一层目录
+     *   2. 已在本页根目录 → 退回搜索页
+     *   3. 在搜索页      → 返回 false，交给系统退出 App
+     */
+    fun onBackPressed(): Boolean {
+        val current = screen
+
+        // ① 先退目录层级
+        val crumbs = crumbsOf(current)
+        if (crumbs != null && crumbs.isNotEmpty()) {
+            crumbs.removeAt(crumbs.size - 1)
+            return true
+        }
+
+        // ② 再退页面
+        return when (current) {
+            is Screen.Search -> false
+            is Screen.Files -> { goSearch(); true }
+            is Screen.Drive -> { goSearch(); true }
+            is Screen.Play -> {
+                screen = when (val origin = current.origin) {
+                    is PlayOrigin.FromShare -> Screen.Files(origin.hit)
+                    is PlayOrigin.FromDrive -> Screen.Drive
+                }
+                persistRoute()
+                true
             }
-            persistRoute()
-            true
         }
     }
 

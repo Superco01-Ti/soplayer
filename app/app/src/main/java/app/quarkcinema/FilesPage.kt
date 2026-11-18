@@ -85,8 +85,8 @@ fun FilesPage(
 ) {
     val scope = rememberCoroutineScope()
 
-    // 面包屑：空表示还在分享根目录
-    val crumbs = remember { mutableStateListOf<Pair<String, String>>() } // fid to name
+    // 目录栈在 ViewModel 里 —— 返回键必须能看见它才能逐级返回
+    val crumbs = viewModel.shareCrumbs
     var state by remember { mutableStateOf<LayerState>(LayerState.Loading) }
 
     val currentFid = crumbs.lastOrNull()?.first ?: "0"
@@ -166,7 +166,7 @@ fun FilesPage(
         ) {
             IconButton(
                 onClick = {
-                    if (crumbs.isEmpty()) onBack() else crumbs.removeAt(crumbs.size - 1)
+                    if (crumbs.isEmpty()) onBack() else viewModel.onBackPressed()
                 },
             ) {
                 Icon(
@@ -192,7 +192,7 @@ fun FilesPage(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = { while (crumbs.size > 0) crumbs.removeAt(crumbs.size - 1) }) {
+                TextButton(onClick = { viewModel.exitToRoot() }) {
                     Text("根目录", color = FpAccent, fontSize = 11.sp)
                 }
                 Text("/", color = FpTextDim, fontSize = 11.sp)
@@ -239,7 +239,7 @@ fun FilesPage(
                                 EntryRow(
                                     entry = entry,
                                     isSaved = viewModel.savedNames.contains(entry.name),
-                                    onOpenDir = { crumbs.add(entry.fid to entry.name) },
+                                    onOpenDir = { viewModel.enterDir(entry.fid, entry.name) },
                                     onSave = { save(current.listing, entry) },
                                 )
                             }

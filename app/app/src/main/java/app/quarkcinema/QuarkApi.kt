@@ -403,6 +403,7 @@ class QuarkApi(
                 durationMs = meta?.optLong("duration") ?: 0L,
                 width = meta?.optInt("width") ?: 0,
                 height = meta?.optInt("height") ?: 0,
+                fid = fid,
             )
         }
     }

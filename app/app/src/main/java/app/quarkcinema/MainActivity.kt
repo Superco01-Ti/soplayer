@@ -1,5 +1,6 @@
 package app.quarkcinema
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -105,6 +106,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * App 已在运行时又收到新 intent（深链二次触发）。
+     *
+     * 不加这个的话，`am start` 一句 "intent has been delivered to currently
+     * running top-most instance" 就把深链吞了 —— 表现是"点了没反应"，
+     * 排查时极易误判成代码没生效。
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+
+        intent.getStringExtra(EXTRA_PLAY_FID)?.takeIf { it.isNotBlank() }?.let {
+            viewModel.requestDirectPlay(it)
+        }
+    }
+
     companion object {
         const val EXTRA_KEYWORD = "keyword"
         const val EXTRA_PLAY_FID = "playFid"
@@ -171,8 +188,15 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
         }
     }
 
-    /** 处理深链直接播放。 */
-    LaunchedEffect(Unit) {
+    /**
+     * 处理深链直接播放。
+     *
+     * key 用 `viewModel.directPlayFid` 而不是 Unit —— 这样 App 已在运行时
+     * 再次收到深链（onNewIntent）也能重新触发。用 Unit 的话只在首次组合
+     * 跑一次，第二次深链会被静默吞掉。
+     */
+    LaunchedEffect(viewModel.directPlayTick) {
+        if (viewModel.directPlayTick == 0) return@LaunchedEffect
         val fid = viewModel.consumeDirectPlay() ?: return@LaunchedEffect
         if (!store.hasCookie) {
             transientError = "请先登录夸克网盘"

@@ -92,6 +92,13 @@ data class PlaySession(
     val durationMs: Long,
     val width: Int,
     val height: Int,
+    /**
+     * 这个播放会话对应的文件 fid。
+     *
+     * 进度记忆拿它当主键 —— 片名会重复（不同清晰度、不同季集），
+     * 文件名也可能被规范化过，只有 fid 是稳定的。
+     */
+    val fid: String,
 )
 
 /** 搜索结果页要展示的状态。 */

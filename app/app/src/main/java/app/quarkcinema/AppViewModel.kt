@@ -109,8 +109,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var directPlayFid by mutableStateOf<String?>(null)
         private set
 
+    /**
+     * 深链请求序号。每次请求 +1。
+     *
+     * 为什么需要它：`directPlayFid` 被消费后会变回 null，如果 UI 用
+     * `LaunchedEffect(directPlayFid)` 监听，清空会再触发一次重组，
+     * 造成一次无意义的空跑。用序号当 key 就能保证「一次请求跑一次」，
+     * 且第二次深链（fid 相同）也能被识别成新请求。
+     */
+    var directPlayTick by mutableStateOf(0)
+        private set
+
     fun requestDirectPlay(fid: String) {
         directPlayFid = fid
+        directPlayTick += 1
     }
 
     fun consumeDirectPlay(): String? {

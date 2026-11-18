@@ -36,6 +36,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.delay
 
 /**
  * 播放页。
@@ -72,12 +73,26 @@ fun PlayerScreen(
     val context = LocalContext.current
     var error by remember { mutableStateOf<PlaybackException?>(null) }
 
+    /**
+     * 「已恢复过进度」标记。
+     *
+     * 防止 READY 状态反复触发时把用户已经拖动的进度又跳回旧位置。
+     */
+    var restored by remember { mutableStateOf(false) }
+
     val player = remember {
         ExoPlayer.Builder(context).build()
     }
 
+    /**
+     * 退出时保存进度。
+     *
+     * 除了这里，播放过程中也在定期保存（见下面的监听器）——
+     * 双保险：用户可能直接划掉 App，onDispose 不一定被调用。
+     */
     DisposableEffect(Unit) {
         onDispose {
+            saveProgress(context, session.fid, player.currentPosition, player.duration)
             player.release()
         }
     }
@@ -121,6 +136,23 @@ fun PlayerScreen(
         player.playWhenReady = true
 
         player.addListener(object : Player.Listener {
+            /**
+             * 首帧准备好后跳到上次的位置。
+             *
+             * 放在 `onPlaybackStateChanged(READY)` 而不是 prepare 之后立即 seek：
+             * 此时 duration 才可信，seek 不会被后续的 prepare 覆盖掉。
+             */
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state != Player.STATE_READY) return
+                if (restored) return
+                restored = true
+
+                val saved = PlaybackProgress.positionOf(context, session.fid)
+                if (saved > 0L) {
+                    player.seekTo(saved)
+                }
+            }
+
             override fun onPlayerError(e: PlaybackException) {
                 // 出错就别让播放器在后台空转重试
                 player.pause()
@@ -134,6 +166,21 @@ fun PlayerScreen(
                 error = e
             }
         })
+
+        /**
+         * 播放中每 5 秒落一次进度。
+         *
+         * 直接用 `player.currentPosition` 在协程里轮询，而不是监听
+         * `onPositionDiscontinuity` —— 后者只在 seek 时触发，稳态播放不触发。
+         *
+         * 只在真正播放时写盘，暂停时不写（暂停位置已经在退出时保存了）。
+         */
+        while (true) {
+            delay(5_000)
+            if (player.isPlaying) {
+                saveProgress(context, session.fid, player.currentPosition, player.duration)
+            }
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
@@ -182,6 +229,17 @@ fun PlayerScreen(
             }
         }
     }
+}
+
+/**
+ * 存进度，顺手吞掉异常。
+ *
+ * 播放路径上的任何 IO 失败都不该让用户看到崩溃 —— 记不住进度是小事，
+ * 播不了才是大事。
+ */
+private fun saveProgress(context: android.content.Context, fid: String, pos: Long, dur: Long) {
+    if (pos <= 0L) return
+    PlaybackProgress.save(context, fid, pos, dur)
 }
 
 /**

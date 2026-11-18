@@ -313,35 +313,67 @@ fun PlayerScreen(
                             controllerVisible = visibility == android.view.View.VISIBLE
                         }
                     )
+
+                    /**
+                     * 接管 Media3 内置字幕按钮。
+                     *
+                     * ## 为什么必须用内置的那个
+                     *
+                     * 之前用 Compose 在 PlayerView 上层叠了个 TextButton，
+                     * 它永远浮在控制栏**上方**，视觉上「在画面边上」——
+                     * 因为 Compose 的图层和 Media3 的 View 树是两个世界，
+                     * 叠上去的东西不可能真的进到控制栏内部。
+                     *
+                     * 内置按钮是控制栏布局里的真实子 View，位置天然正确。
+                     *
+                     * ## 为什么用反射（两级）
+                     *
+                     * `PlayerControlView` 只暴露 `setShowSubtitleButton()`，
+                     * 没有任何点击回调 —— 默认点击后打开**系统**字幕设置。
+                     * 我们要接自己的菜单，只能拿到那个 ImageView 换监听。
+                     *
+                     * 而 `PlayerView.controller` 也是私有的，所以两级都反射：
+                     *   PlayerView.controller  ->  PlayerControlView.subtitleButton
+                     *
+                     * 反射失败不影响播放，只是退回「没有字幕菜单」。
+                     */
+                    val subtitleButton = runCatching {
+                        val controllerField = PlayerView::class.java
+                            .getDeclaredField("controller")
+                            .apply { isAccessible = true }
+                        val controlView = controllerField.get(this)
+
+                        val buttonField = androidx.media3.ui.PlayerControlView::class.java
+                            .getDeclaredField("subtitleButton")
+                            .apply { isAccessible = true }
+                        buttonField.get(controlView) as? android.widget.ImageView
+                    }.getOrNull()
+
+                    if (subtitleButton != null) {
+                        setShowSubtitleButton(true)
+                        subtitleButton.setOnClickListener {
+                            menuOpen = !menuOpen
+                        }
+                        Log.i("PlayerScreen", "字幕按钮已接管，位置由 Media3 控制栏布局决定")
+                    } else {
+                        Log.w("PlayerScreen", "拿不到内置字幕按钮，字幕菜单将不可用（反射失败）")
+                    }
                 }
             },
             modifier = Modifier.fillMaxSize(),
         )
 
-        /**
-         * 字幕入口。
+        /*
+         * 字幕入口不在这里画。
          *
-         * ## 为什么放底部、且跟控制栏联动
+         * 之前用 Compose 在 PlayerView 上层叠 TextButton，试过 TopEnd、
+         * 试过 BottomEnd + 72dp，都只能是「浮在画面边上」——
+         * 因为 Compose 的绘制层在 Media3 的 View 树之上，
+         * 无论怎么调 padding 都进不了控制栏内部。
          *
-         * 放右上角是错的位置 —— 用户的原话是"字幕 UI 在画面边上，
-         * 而不是下方的控制栏"。影视播放器的操作区在底部，这是肌肉记忆。
-         *
-         * 位置：BottomEnd 上移 72dp，正好落在控制栏那一条上方，
-         * 不跟进度条打架，也不压住中间的播放/暂停按钮。
-         *
-         * 显隐：控制栏收起时一起隐藏。否则画面干净了还挂个文字按钮，
-         * 沉浸观看时很碍眼。
+         * 现在改为接管 Media3 内置的字幕按钮（见 AndroidView factory 里
+         * 的反射部分），位置由它自己的布局管理，天然在控制栏上。
          */
-        if (subtitleGroups.isNotEmpty() && controllerVisible) {
-            TextButton(
-                onClick = { menuOpen = !menuOpen },
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(bottom = 72.dp, end = 12.dp),
-            ) {
-                Text("字幕", color = Color.White, fontSize = 13.sp)
-            }
-        }
 
         if (menuOpen) {
             SubtitleMenu(

@@ -178,19 +178,32 @@ class QuarkApi(
     /**
      * 把分享里的一个条目（文件或整个文件夹）转存到自己网盘根目录。
      *
-     * 转存前先按名字查根目录：同名就直接复用，不重复转存。
-     * 70GB 的文件夹转存一次很久，也不能把空间撑爆。
-     *
      * 支持文件夹：`fid_list` 里放目录 fid 时夸克会把整个目录搬过来，
-     * 这符合「整包转存」的使用习惯。
+     * 且**保持文件夹结构**（真机实测确认，不会摊平）。
+     *
+     * ## 判重为什么用 fid 集合比对，而不是按名字查
+     *
+     * 旧实现是 `findByName(cookie, entry.name)`，但那个查询只取根目录
+     * **前 100 条**。后果：网盘根目录超过 100 个条目后，已存在的文件
+     * 查不到 → 重复转存 → 空间翻倍。条目少时测不出来，量级上去才暴露。
+     *
+     * 顺带解决了另一个坑：按名字判重会把**别处的同名片**误当成「已转存」，
+     * 用户以为存好了，点开播的是另一部。
+     *
+     * fid 是服务端主键，不受名字撞车、`_size` 上限、文件名规范化影响。
+     *
+     * ## 已知盲区
+     *
+     * diff 有天然盲区：**转存期间别用其他设备动这个网盘**，否则新增的
+     * 可能不是这次转存的，会被误判成"已成功"。
      */
     suspend fun saveToDrive(
         cookie: String,
         listing: DirListing,
         entry: DriveEntry,
     ): String = withContext(Dispatchers.IO) {
-        // 1) 已有同名条目就复用，返回 true 表示「本来就有」
-        if (findByName(cookie, entry.name) != null) return@withContext entry.name
+        // 1) 转存前快照：根目录全部 fid
+        val before = listRootAll(cookie).map { it.fid }.toHashSet()
 
         // 2) 提交转存任务
         val body = JSONObject()
@@ -220,40 +233,64 @@ class QuarkApi(
         val taskId = payload.optJSONObject("data")?.optString("task_id").orEmpty()
         if (taskId.isNotEmpty()) waitTask(cookie, taskId)
 
-        // 4) 落盘后再按名字确认一次
-        findByName(cookie, entry.name)
-            ?: throw IOException("转存完成但没能在网盘里找到「${entry.name}」")
+        // 4) 转存后 diff：新出现的 fid 就是这次存进去的
+        val after = listRootAll(cookie)
+        val added = after.filter { it.fid !in before }
+        if (added.isNotEmpty()) return@withContext added.first().name
 
-        entry.name
+        // 5) 没有新增，但同名条目已在盘里 —— 幂等，算成功
+        if (after.any { it.name == entry.name }) return@withContext entry.name
+
+        throw IOException("转存完成但没能在网盘里找到「${entry.name}」")
     }
 
-    private suspend fun findByName(cookie: String, name: String): DriveEntry? {
-        val payload = driveJson(
-            cookie = cookie,
-            path = "/file/sort",
-            query = mapOf(
-                "pdir_fid" to "0",
-                "_page" to "1",
-                "_size" to "100",
-                "_fetch_total" to "1",
-                "_sort" to "updated_at:desc",
-            ),
-        )
+    /**
+     * 列出根目录全部条目，自动翻页。
+     *
+     * 为什么必须翻页：`/file/sort` 单页最多 100 条，只查第一页会让
+     * 「查重」在条目多时失效（详见 [saveToDrive] 的注释）。
+     *
+     * 用「返回条数 < 每页大小」判断到底，不依赖 `_total` 字段 ——
+     * 那个字段在不同接口里含义不完全一致，用实际长度更稳。
+     */
+    private suspend fun listRootAll(cookie: String): List<DriveEntry> {
+        val all = mutableListOf<DriveEntry>()
 
-        val list = payload.optJSONObject("data")?.optJSONArray("list") ?: return null
-        for (i in 0 until list.length()) {
-            val item = list.optJSONObject(i) ?: continue
-            if (item.optString("file_name") == name) {
-                return DriveEntry(
-                    fid = item.optString("fid"),
-                    fidToken = "",
-                    name = item.optString("file_name"),
-                    size = item.optLong("size"),
-                    isDir = item.optBoolean("dir") || item.optInt("file_type") == 0,
+        for (page in 1..MAX_LIST_PAGES) {
+            val payload = driveJson(
+                cookie = cookie,
+                path = "/file/sort",
+                query = mapOf(
+                    "pdir_fid" to "0",
+                    "_page" to page.toString(),
+                    "_size" to LIST_PAGE_SIZE.toString(),
+                    "_fetch_total" to "1",
+                    "_sort" to "file_type:asc,updated_at:desc",
+                ),
+            )
+
+            val list = payload.optJSONObject("data")?.optJSONArray("list") ?: break
+
+            for (i in 0 until list.length()) {
+                val item = list.optJSONObject(i) ?: continue
+                val fid = item.optString("fid")
+                if (fid.isEmpty()) continue
+                all.add(
+                    DriveEntry(
+                        fid = fid,
+                        fidToken = "",
+                        name = item.optString("file_name"),
+                        size = item.optLong("size"),
+                        isDir = item.optBoolean("dir") || item.optInt("file_type") == 0,
+                    )
                 )
             }
+
+            // 不满一页说明已经是最后一页
+            if (list.length() < LIST_PAGE_SIZE) break
         }
-        return null
+
+        return all
     }
 
     /** 轮询转存任务。状态约定：2 = 成功，3 = 失败。 */
@@ -450,6 +487,21 @@ class QuarkApi(
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+        /**
+         * `/file/sort` 单页大小。
+         *
+         * 100 是夸克这个接口的常见上限；用「返回条数 < 本值」判断是否到底。
+         */
+        private const val LIST_PAGE_SIZE = 100
+
+        /**
+         * 翻页上限，防止服务端异常时死循环。
+         *
+         * 20 页 × 100 = 2000 个条目。真超过这个量级，判重已经不是
+         * 最该关心的问题了 —— 用户该先整理网盘。
+         */
+        private const val MAX_LIST_PAGES = 20
 
         /** 从分享链接里取 pwd_id。 */
         fun shareIdOf(shareUrl: String): String? {

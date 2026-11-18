@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -97,6 +98,18 @@ fun PlayerScreen(
     var error by remember { mutableStateOf<PlaybackException?>(null) }
 
     /**
+     * prepare 阶段的异常。
+     *
+     * 和 [error] 分开是因为类型不同：那是 PlaybackException（异步回调），
+     * 这是同步抛出的普通异常。但界面要一起显示 —— 对用户来说都是
+     * 「播不了」，没必要区分。
+     */
+    var prepareError by remember { mutableStateOf<String?>(null) }
+
+    /** 是否正在缓冲。用于在画面上显示加载指示。 */
+    var isBuffering by remember { mutableStateOf(true) }
+
+    /**
      * 「已恢复过进度」标记。
      *
      * 防止 READY 状态反复触发时把用户已经拖动的进度又跳回旧位置。
@@ -147,7 +160,58 @@ fun PlayerScreen(
     }
 
     val player = remember {
-        ExoPlayer.Builder(context).build()
+        /*
+         * 播放器调优。
+         *
+         * ## 为什么不能纯默认
+         *
+         * `ExoPlayer.Builder(context).build()` 的默认 LoadControl 是
+         * 「省内存优先」的保守配置，面向本地文件和短视频：
+         *   minBufferMs = 50s, maxBufferMs = 50s
+         *   bufferForPlaybackMs = 2500ms（起播前要缓冲 2.5 秒）
+         *   bufferForPlaybackAfterRebufferMs = 5000ms（卡顿后等 5 秒）
+         *
+         * 我们播的是网盘上的高码率原文件（实测 2728kbps，3GB 单文件），
+         * 默认值导致两个体验问题：
+         *   ① 起播慢 —— 要等 2.5 秒的数据
+         *   ② 轻微网络波动就卡 —— 恢复阈值 5 秒太高，用户感知为「卡住」
+         *
+         * ## 调优思路
+         *
+         * 起播阈值调低（更快出画面），缓冲上限调高（多预读抗抖动），
+         * 恢复阈值调低（卡一下马上续上）。用时长而非字节约束，
+         * 避免高码率视频把内存撑爆 —— 见 prioritizeTimeOverSize。
+         */
+        val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                30_000,   // 最小缓冲 30 秒（低于此值开始加载）
+                120_000,  // 最大缓冲 120 秒（够抗一次网络抖动）
+                1_500,    // 起播只需 1.5 秒数据（默认 2500 太保守）
+                2_000,    // 卡顿后缓冲 2 秒即恢复（默认 5000 感知明显）
+            )
+            /*
+             * 按时长而非字节判断缓冲是否够。
+             *
+             * 高码率视频（4K 可能 20Mbps+）按字节算 120 秒会要几百 MB，
+             * 直接 OOM。按时长算，内存由 maxBufferMs 和实际码率共同决定，
+             * 播放器内部还有字节上限兜底。
+             */
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
+        ExoPlayer.Builder(context)
+            .setLoadControl(loadControl)
+            /*
+             * 解码器回退：某个硬解不支持时自动换下一个，而不是直接失败。
+             *
+             * 原文件可能是各种编码（H.264/H.265/AV1/Dolby Vision），
+             * 设备支持度参差不齐。开启回退能少一批「播不了」。
+             */
+            .setRenderersFactory(
+                androidx.media3.exoplayer.DefaultRenderersFactory(context)
+                    .setEnableDecoderFallback(true)
+            )
+            .build()
     }
 
     /** 手势状态：音量/亮度/快进的计算都在这里面。 */
@@ -233,6 +297,7 @@ fun PlayerScreen(
 
     LaunchedEffect(session) {
         error = null
+        prepareError = null
 
         /*
          * 加载这部片上次调过的字幕延迟。
@@ -244,8 +309,14 @@ fun PlayerScreen(
 
         val headers = mapOf(
             "cookie" to session.cookie,
-            // CDN 对 UA 也有要求，用与业务接口一致的桌面 UA 最稳。
-            "user-agent" to QuarkApi.USER_AGENT,
+            /*
+             * UA 由会话决定，不写死。
+             *
+             * 原文件（PDS 直链）必须用客户端 UA —— 和取下载地址时
+             * 保持一致，否则可能被 CDN 判成异常客户端。
+             * 转码流用普通浏览器 UA 即可。
+             */
+            "user-agent" to session.userAgent,
             "referer" to "https://pan.quark.cn/",
             "origin" to "https://pan.quark.cn",
         )
@@ -253,8 +324,45 @@ fun PlayerScreen(
         val dataSourceFactory = DefaultHttpDataSource.Factory()
             .setDefaultRequestProperties(headers)
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(30_000)
-            .setReadTimeoutMs(60_000)
+            /*
+             * 超时要「短连接、长读取」。
+             *
+             * connectTimeout 15s：连不上就该赶紧失败重试，不要傻等 30 秒。
+             * 用户的感知是「点了没反应」，而 30 秒足够让他以为卡死了。
+             *
+             * readTimeout 30s：这个不是整个下载的时限，而是**两次数据
+             * 到达之间的最大间隔**。CDN 中段回源时（实测冷缓存 0.4MB/s）
+             * 会出现几秒的停顿，30s 留足了余量；设太小会在慢节点上
+             * 频繁误判失败。
+             */
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(30_000)
+            /*
+             * 允许 gzip —— 虽然视频本身不压缩，但错误响应和
+             * 部分元数据会被压缩，省一点是一点。
+             */
+            .setUserAgent(session.userAgent)
+
+        /*
+         * 原文件走并行拉流，转码流走单连接。
+         *
+         * ## 为什么只对原文件并行
+         *
+         * 夸克按**连接**限速，所以并行对 PDS 直链有效（实测 1 连接
+         * 1.56 MB/s → 4 连接 3.66 MB/s）。
+         *
+         * 但 HLS 转码流是**分片**的：每个 .ts 是小文件，ExoPlayer 会
+         * 自己并发请求多个分片，再叠加一层并行没有收益，反而
+         * 因为每个分片再切成 16 块而浪费建连。
+         *
+         * 转码流本身码率只有 1Mbps，单连接绰绰有余。
+         */
+        val effectiveFactory: androidx.media3.datasource.DataSource.Factory =
+            if (session.isOriginal && session.totalBytes > 0L) {
+                ParallelDataSource.Factory(dataSourceFactory, session.totalBytes)
+            } else {
+                dataSourceFactory
+            }
 
         /*
          * 用 DefaultMediaSourceFactory 而不是 Hls/Progressive 各自的 Factory。
@@ -266,16 +374,39 @@ fun PlayerScreen(
          * 显式设了 mimeType。
          */
         val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
-            dataSourceFactory,
+            effectiveFactory,
             androidx.media3.extractor.DefaultExtractorsFactory(),
         )
             .setSubtitleParserFactory(DelayedSubtitleParserFactory())
 
+        Log.i(
+            "PlayerScreen",
+            "buildMediaItem url=${session.mediaUrl.take(60)} " +
+                "isHls=${session.isHls} isOriginal=${session.isOriginal} " +
+                "totalBytes=${session.totalBytes} duration=${session.durationMs}",
+        )
+
         val mediaSource = mediaSourceFactory.createMediaSource(buildMediaItem())
 
-        player.setMediaSource(mediaSource)
-        player.prepare()
+        Log.i("PlayerScreen", "mediaSource 建成，准备 setMediaSource")
+
+        try {
+            player.setMediaSource(mediaSource)
+            Log.i("PlayerScreen", "setMediaSource 成功，开始 prepare")
+            player.prepare()
+            Log.i("PlayerScreen", "prepare 调用完成")
+        } catch (e: Exception) {
+            /*
+             * prepare 抛异常不能静默 —— 否则界面就是一个黑屏，
+             * 用户完全不知道发生了什么。
+             */
+            Log.e("PlayerScreen", "prepare 抛异常", e)
+            prepareError = "准备播放失败：${e.message}"
+            return@LaunchedEffect
+        }
+
         player.playWhenReady = true
+        Log.i("PlayerScreen", "playWhenReady 已设为 true")
 
         player.addListener(object : Player.Listener {
             /**
@@ -285,6 +416,16 @@ fun PlayerScreen(
              * 此时 duration 才可信，seek 不会被后续的 prepare 覆盖掉。
              */
             override fun onPlaybackStateChanged(state: Int) {
+                /*
+                 * 缓冲状态要反映到 UI。
+                 *
+                 * 网盘原文件起播和拖动都需要缓冲，期间画面是黑的。
+                 * 不给提示的话用户分不清「在加载」和「卡死了」——
+                 * 尤其大文件冷缓存时中段读取实测只有 0.4MB/s，
+                 * 那几秒没有反馈会让人以为崩了。
+                 */
+                isBuffering = state == Player.STATE_BUFFERING
+
                 if (state != Player.STATE_READY) return
                 if (restored) return
                 restored = true
@@ -743,6 +884,28 @@ fun PlayerScreen(
         // 手势反馈
         GestureOverlay(gestureState, seekFeedback)
 
+        /*
+         * 缓冲指示。
+         *
+         * 网盘原文件在起播和 seek 后都要等数据，期间画面全黑。
+         * 放一个转圈，用户就知道「在加载」而不是「卡死了」。
+         *
+         * 只在缓冲且没有错误时显示 —— 出错时下面是错误页，
+         * 两个一起出现会让人不知道该看哪个。
+         */
+        if (isBuffering && error == null && prepareError == null) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
+                androidx.compose.material3.CircularProgressIndicator(
+                    color = Color.White,
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(40.dp),
+                )
+            }
+        }
+
         if (menuOpen) {
             SubtitleMenu(
                 groups = subtitleGroups,
@@ -752,6 +915,35 @@ fun PlayerScreen(
                 onSwitchQuality = onSwitchQuality,
                 onDismiss = { menuOpen = false },
             )
+        }
+
+        /*
+         * prepare 阶段的异常。
+         *
+         * 单独一段，因为类型不同（String 而非 PlaybackException）。
+         * 没有这个，prepare 失败就是一个纯黑屏 —— 用户不知道发生了什么，
+         * 我们排查也只能靠 logcat。
+         */
+        prepareError?.let { msg ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xEE000000))
+                    .padding(32.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text("无法开始播放", color = Color(0xFFFF6B6B), fontSize = 16.sp)
+                Spacer(Modifier.height(20.dp))
+                Text(
+                    msg,
+                    color = Color(0xFFE8EDF7),
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(24.dp))
+                Button(onClick = onBack) { Text("返回") }
+            }
         }
 
         error?.let { e ->

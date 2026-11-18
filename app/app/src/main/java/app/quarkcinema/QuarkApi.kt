@@ -1,5 +1,6 @@
 package app.quarkcinema
 
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -518,15 +519,151 @@ class QuarkApi(
     // ---------------------------------------------------------------- 播放
 
     /**
-     * 建播放会话：HLS 清单地址 + 含 `__puus` 的完整 cookie。
+     * 建播放会话。
      *
-     * 这个函数是整个播放链路的关键。它一次性把「清单地址」和
-     * 「能过 CDN 校验的 cookie」都拿到，后续每个分片请求都要带同一份。
+     * ## 优先原文件，拿不到才回退转码流
+     *
+     * 这是画质的关键分叉。夸克有两条完全不同的取流路径：
+     *
+     * ### ① `/file/download` → 原文件（首选）
+     *
+     * 返回 `dl-*.pds.quark.cn` 的直链，`Content-Type: video/mp4`，
+     * 总字节数与原文件**完全相等**。实测 3.04GB 的片子拿到
+     * `Content-Range: bytes 0-4095/3260445630`，正是原文件。
+     *
+     * **但必须用客户端 UA** —— 这是踩过的坑：
+     *   浏览器 UA  → `code=23018 download file size limit`（20MB 以上全拒）
+     *   客户端 UA  → 直接给直链，无大小限制
+     *
+     * 夸克用 UA 区分「网页用户」和「客户端用户」，网页端被故意限制，
+     * 逼你装客户端。用 `quark-cloud-drive/2.5.20 ... Electron` 这个 UA
+     * 就等同于是客户端在请求。OpenList / AList 用的也是同一个 UA，
+     * 所以 NextPlayer 那条链路能播原画。
+     *
+     * ### ② `/file/play` → 转码流（回退）
+     *
+     * 返回 m3u8，可能是预生成的转码版本。实测有些片子
+     * `video_list` 给 1440x810 / 1123kbps，而原文件是 1920x1080 / 2728kbps。
+     * 只在 ① 失败时用。
+     *
+     * ## 什么时候 ① 会失败
+     *
+     * - 非会员账号可能被限
+     * - 极少数文件类型夸克不允许直出
+     * 失败不抛异常，静默回退 —— 能播比高画质重要。
      */
     suspend fun createPlaySession(
         cookie: String,
         fid: String,
         resolution: String = "raw",
+    ): PlaySession = withContext(Dispatchers.IO) {
+        Log.i(TAG, "createPlaySession fid=$fid 先试原文件")
+        // 先试原文件
+        fetchOriginalSession(cookie, fid)?.let {
+            Log.i(TAG, "✅ 原文件路径成功：${it.totalBytes} 字节")
+            return@withContext it
+        }
+
+        Log.w(TAG, "原文件路径失败，回退转码流")
+        // 回退：转码流
+        fetchTranscodedSession(cookie, fid, resolution).also {
+            Log.i(TAG, "转码流路径：${it.width}x${it.height} isOriginal=${it.isOriginal}")
+        }
+    }
+
+    /**
+     * 尝试直接拿原文件。
+     *
+     * 成功返回 PlaySession（isOriginal=true），失败返回 null。
+     *
+     * ## 为什么用客户端 UA
+     *
+     * 见 [createPlaySession] 的注释 —— 浏览器 UA 会被 20MB 大小限制挡住。
+     */
+    private suspend fun fetchOriginalSession(
+        cookie: String,
+        fid: String,
+    ): PlaySession? = withContext(Dispatchers.IO) {
+        try {
+            val request = Request.Builder()
+                .url("$API_BASE/file/download?pr=ucpro&fr=pc")
+                .headers(downloadHeaders(cookie))
+                .post(
+                    JSONObject().put("fids", JSONArray().put(fid)).toString()
+                        .toRequestBody(JSON_MEDIA)
+                )
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@withContext null
+
+                val text = response.body?.string() ?: return@withContext null
+                val payload = try {
+                    JSONObject(text)
+                } catch (e: Exception) {
+                    return@withContext null
+                }
+                if (payload.optInt("status") != 200) return@withContext null
+
+                val item = payload.optJSONArray("data")?.optJSONObject(0)
+                    ?: return@withContext null
+                val downloadUrl = item.optString("download_url").takeIf { it.isNotEmpty() }
+                    ?: return@withContext null
+
+                // 合并 set-cookie：媒体请求需要 __puus
+                val mergedCookie = mergeCookies(cookie, response)
+
+                /*
+                 * 探测确实能播。
+                 *
+                 * 不做这一步就直接交给播放器，可能拿到一个 403 页面
+                 * 或者过期的地址 —— 那时报错已经离真因很远了。
+                 */
+                val probe = probeMedia(downloadUrl, mergedCookie)
+                if (!probe.usable) {
+                    Log.w(TAG, "原文件探测失败（HTTP ${probe.status}），回退转码流")
+                    return@withContext null
+                }
+
+                /*
+                 * 顺带取元信息（时长、分辨率）。
+                 *
+                 * 原文件路径没有 `/file/play` 那套 meta，但我们的 UI
+                 * 依赖时长做进度条和续播。从 `/file/play` 单独取一次
+                 * meta 很浪费（多一次请求），改用文件列表里已有的 size
+                 * 加上 player 自己解析出的 duration。
+                 *
+                 * 这里只填能确定的：总字节数。时长交给播放器。
+                 */
+                PlaySession(
+                    mediaUrl = downloadUrl,
+                    cookie = mergedCookie,
+                    isHls = false,
+                    durationMs = 0L,
+                    width = 0,
+                    height = 0,
+                    fid = fid,
+                    isOriginal = true,
+                    resolution = "raw",
+                    userAgent = DOWNLOAD_USER_AGENT,
+                    totalBytes = probe.totalBytes,
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "取原文件失败：${e.message}")
+            null
+        }
+    }
+
+    /**
+     * 回退路径：走 `/file/play` 拿转码流。
+     *
+     * 这是最初的实现，保留作为兼容兜底。
+     */
+    private suspend fun fetchTranscodedSession(
+        cookie: String,
+        fid: String,
+        resolution: String,
     ): PlaySession = withContext(Dispatchers.IO) {
         val url = buildString {
             append(API_BASE).append("/file/play")
@@ -566,23 +703,8 @@ class QuarkApi(
                 ?: throw IOException("播放接口没有返回清单地址")
 
             // 把响应下发的 cookie（关键是 __puus）并进现有 cookie。
-            val merged = linkedMapOf<String, String>()
-            cookie.split(";").forEach { pair ->
-                val index = pair.indexOf('=')
-                if (index > 0) {
-                    merged[pair.substring(0, index).trim()] = pair.substring(index + 1).trim()
-                }
-            }
-            response.headers("set-cookie").forEach { raw ->
-                val first = raw.substringBefore(';')
-                val index = first.indexOf('=')
-                if (index > 0) {
-                    merged[first.substring(0, index).trim()] = first.substring(index + 1).trim()
-                }
-            }
-
             val meta = data.optJSONObject("meta")
-            val mergedCookie = merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            val mergedCookie = mergeCookies(cookie, response)
 
             /**
              * 探测这个地址到底是 HLS 清单还是直连媒体文件。
@@ -691,6 +813,107 @@ class QuarkApi(
         .add("cookie", cookie)
         .build()
 
+    /**
+     * 下载类接口的请求头 —— 用客户端 UA。
+     *
+     * `/file/download` 对浏览器 UA 有大小限制（code=23018），
+     * 换成客户端 UA 才放行。详见 [DOWNLOAD_USER_AGENT]。
+     */
+    private fun downloadHeaders(cookie: String): Headers = Headers.Builder()
+        .add("user-agent", DOWNLOAD_USER_AGENT)
+        .add("origin", "https://pan.quark.cn")
+        .add("referer", "https://pan.quark.cn/")
+        .add("accept", "application/json, text/plain, */*")
+        .add("cookie", cookie)
+        .build()
+
+    /**
+     * 把响应下发的 set-cookie 并进现有 cookie。
+     *
+     * 关键是 `__puus` —— CDN 和 PDS 都认它，缺了会 403。
+     */
+    private fun mergeCookies(cookie: String, response: okhttp3.Response): String {
+        val merged = linkedMapOf<String, String>()
+        cookie.split(";").forEach { pair ->
+            val index = pair.indexOf('=')
+            if (index > 0) {
+                merged[pair.substring(0, index).trim()] = pair.substring(index + 1).trim()
+            }
+        }
+        response.headers("set-cookie").forEach { raw ->
+            val first = raw.substringBefore(';')
+            val index = first.indexOf('=')
+            if (index > 0) {
+                merged[first.substring(0, index).trim()] = first.substring(index + 1).trim()
+            }
+        }
+        return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    /** 探测结果。 */
+    private data class MediaProbe(
+        val usable: Boolean,
+        val status: Int,
+        val totalBytes: Long,
+    )
+
+    /**
+     * 探测一个媒体地址是否真的能播。
+     *
+     * 只取前 1KB。判据：
+     *   ① HTTP 200 或 206
+     *   ② 拿到 total size（原文件才有，转码清单是 chunked）
+     *   ③ 不是 HTML/XML 错误页（403 页面常常 200 回来）
+     *
+     * 不做这一步就把地址交给播放器，出错时离真因太远 ——
+     * 用户只会看到「播放失败」，不知道是地址过期还是权限问题。
+     */
+    private suspend fun probeMedia(url: String, cookie: String): MediaProbe =
+        withContext(Dispatchers.IO) {
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .header("user-agent", DOWNLOAD_USER_AGENT)
+                    .header("referer", "https://pan.quark.cn/")
+                    .header("cookie", cookie)
+                    .header("range", "bytes=0-1023")
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful && response.code != 206) {
+                        return@withContext MediaProbe(false, response.code, 0L)
+                    }
+                    val bytes = response.body?.bytes() ?: return@withContext MediaProbe(
+                        false, response.code, 0L,
+                    )
+
+                    // 取总大小：Content-Range 形如 "bytes 0-1023/3260445630"
+                    val range = response.header("Content-Range").orEmpty()
+                    val total = range.substringAfterLast('/', "0").toLongOrNull() ?: 0L
+
+                    /*
+                     * 错误页识别。
+                     *
+                     * PDS 在鉴权失败时会返回 200 + 一个 XML/HTML 错误体，
+                     * 不检查就会被当成媒体文件，播放器报看不懂的解码错误。
+                     */
+                    val head = String(bytes, Charsets.ISO_8859_1).trimStart()
+                    val looksLikeError = head.startsWith("<?xml") ||
+                        head.startsWith("<!DOCTYPE") ||
+                        head.startsWith("<html") ||
+                        head.startsWith("{")
+
+                    MediaProbe(
+                        usable = !looksLikeError && total > 0L,
+                        status = response.code,
+                        totalBytes = total,
+                    )
+                }
+            } catch (e: Exception) {
+                MediaProbe(false, 0, 0L)
+            }
+        }
+
     private suspend fun driveJson(
         cookie: String,
         path: String,
@@ -730,6 +953,39 @@ class QuarkApi(
         const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+        /**
+         * 客户端 UA —— 拿原文件的关键。
+         *
+         * ## 为什么必须用这个
+         *
+         * 夸克用 UA 区分「网页用户」和「客户端用户」，并且**故意限制网页端**：
+         *
+         *   `/file/download` + 浏览器 UA
+         *     → `code=23018 download file size limit`（实测 20MB 以上全拒）
+         *
+         *   `/file/download` + 这个客户端 UA
+         *     → 直接返回 `dl-*.pds.quark.cn` 直链，无大小限制
+         *
+         * 挡住网页端是商业策略（逼装客户端），不是技术限制。
+         * 用一个声明自己是客户端 Electron 外壳的 UA 就绕过了。
+         *
+         * OpenList / AList 用的就是这串（见其 quark 驱动 meta.go），
+         * 所以 NextPlayer 那条链路能播原画 —— 我们之前一直用浏览器 UA，
+         * 才误判成「夸克只给转码流」。
+         *
+         * ## 会被封吗
+         *
+         * 它声明的是夸克自己的官方客户端身份，不是伪装第三方。
+         * 但这是对服务端策略的规避，万一夸克改了判定规则会失效 ——
+         * 届时自动回退到 `/file/play` 的转码流，功能不受影响，只是画质降级。
+         */
+        const val DOWNLOAD_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 " +
+                "Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch"
+
+        private const val TAG = "QuarkApi"
 
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 

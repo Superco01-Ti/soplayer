@@ -173,6 +173,15 @@ data class PlaySession(
     val isOriginal: Boolean = true,
     /** 请求时用的画质档位：`raw` 或 `low`。 */
     val resolution: String = "raw",
+    /**
+     * 播放这个流要用的 UA。
+     *
+     * 原文件（PDS 直链）必须用客户端 UA；转码流用普通浏览器 UA 即可。
+     * 每个 Range 请求都要带同一个，否则 CDN 可能判成异常客户端。
+     */
+    val userAgent: String = QuarkApi.USER_AGENT,
+    /** 原文件总字节数，0 表示未知（转码清单不报告）。 */
+    val totalBytes: Long = 0L,
 ) {
     /** 画质摘要，直接显示给用户，例如 `1920×1080 · 2024kbps · 原画`。 */
     val qualityLabel: String

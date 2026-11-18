@@ -122,6 +122,62 @@ fun PlayerScreen(
     /** 字幕选择浮层是否打开。 */
     var menuOpen by remember { mutableStateOf(false) }
 
+    /*
+     * 播放页沉浸式：隐藏状态栏和导航栏。
+     *
+     * ## 为什么必须做
+     *
+     * MainActivity 里只调了 `enableEdgeToEdge()` —— 那是「绘制到系统栏
+     * 下面」，系统栏**依然可见**。对视频来说这是错的：
+     *   · 状态栏那条黑色横条压着画面顶部
+     *   · 导航栏的小白条压着控制栏底部，正好和进度条抢位置
+     *
+     * 用户在播放界面看不到真正的全屏电影，观感直接掉一档。
+     *
+     * ## 用 BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+     *
+     * 不能一劳永逸地锁死 —— 那样用户想拉通知栏、想切个歌都做不到，
+     * 只能退出去。这个模式允许从边缘滑动临时唤出，几秒后自动隐藏，
+     * 是所有视频 App 的通行做法。
+     *
+     * ## 为什么在 onDispose 恢复
+     *
+     * 沉浸式是窗口级状态，不属于某个 Composable。退出播放页不恢复，
+     * 网盘列表页也会没有状态栏 —— 时间、电量、信号全看不见，
+     * 用户会以为系统出问题了。
+     */
+    DisposableEffect(Unit) {
+        val activity = context as? android.app.Activity
+        val window = activity?.window
+
+        if (window != null) {
+            val controller = androidx.core.view.WindowCompat
+                .getInsetsController(window, window.decorView)
+
+            val prevAppearance = window.decorView.systemUiVisibility
+            val prevBehavior = window.insetsController?.systemBarsBehavior
+
+            controller.systemBarsBehavior =
+                androidx.core.view.WindowInsetsControllerCompat
+                    .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+
+            onDispose {
+                controller.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                // 还原：别的页面还要用状态栏
+                @Suppress("DEPRECATION")
+                run {
+                    window.decorView.systemUiVisibility = prevAppearance
+                }
+                if (prevBehavior != null) {
+                    window.insetsController?.systemBarsBehavior = prevBehavior
+                }
+            }
+        } else {
+            onDispose { }
+        }
+    }
+
     /**
      * 播放器控制栏是否可见。
      *
@@ -357,11 +413,54 @@ fun PlayerScreen(
          *
          * 转码流本身码率只有 1Mbps，单连接绰绰有余。
          */
-        val effectiveFactory: androidx.media3.datasource.DataSource.Factory =
+        val upstreamFactory: androidx.media3.datasource.DataSource.Factory =
             if (session.isOriginal && session.totalBytes > 0L) {
                 ParallelDataSource.Factory(dataSourceFactory, session.totalBytes)
             } else {
                 dataSourceFactory
+            }
+
+        /*
+         * 套一层缓存：命中本地就直接读，未命中才走 upstream 并写盘。
+         *
+         * ## 为什么缓存放在并行层外面
+         *
+         * 数据流是 缓存 → 并行 → 网络。看过的片段完全不走网络，
+         * 所以并行层在缓存命中时根本没被调用 —— 这是对的，
+         * 本地读不需要 16 路连接。
+         *
+         * ## 什么情况下不缓存
+         *
+         * 文件比缓存上限还大时不缓存。否则 Media3 的 LRU 淘汰器
+         * （整段淘汰）会陷入「写入→超限→删掉→再写」的恶性循环：
+         * 一边播一边无效读写，耗电伤闪存，命中率还是 0。
+         *
+         * 见 PlayCache.shouldCache 的注释。
+         *
+         * ## FLAG_IGNORE_CACHE_ON_ERROR
+         *
+         * 缓存文件损坏时不要让播放失败 —— 忽略缓存直接回源。
+         * 磁盘写满、缓存被系统清了一半，都会让 CacheDataSource
+         * 在打开缓存时抛错；这个标志让它降级成普通网络播放。
+         */
+        val cacheable = PlayCache.shouldCache(context, session.totalBytes)
+        if (!cacheable && session.totalBytes > 0L) {
+            Log.i(
+                "PlayerScreen",
+                "文件 ${session.totalBytes / 1024 / 1024 / 1024}GB 超过缓存预算，本次不缓存",
+            )
+        }
+
+        val effectiveFactory: androidx.media3.datasource.DataSource.Factory =
+            if (cacheable) {
+                androidx.media3.datasource.cache.CacheDataSource.Factory()
+                    .setCache(PlayCache.get(context))
+                    .setUpstreamDataSourceFactory(upstreamFactory)
+                    .setFlags(
+                        androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR
+                    )
+            } else {
+                upstreamFactory
             }
 
         /*

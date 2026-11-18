@@ -47,7 +47,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val Bg = Color(0xFF0B0E14)
 private val Card = Color(0xFF161B26)
@@ -141,7 +143,26 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
 
     var busyText by remember { mutableStateOf<String?>(null) }
     var transientError by remember { mutableStateOf<String?>(null) }
-    // 登录态变化要能触发重组，所以单独用一个版本号
+
+    /*
+     * 播放缓存占用。
+     *
+     * 进入首页时量一次、清理后再量一次。不做定时刷新 ——
+     * 播放过程中这个数字一直在变，实时显示反而让人盯着看它跳动，
+     * 而用户真正需要的只是「占了多少、要不要清」。
+     */
+    var cacheBytes by remember { mutableStateOf(0L) }
+
+    LaunchedEffect(Unit) {
+        cacheBytes = withContext(Dispatchers.IO) { PlayCache.usedBytes(context) }
+    }
+
+    val cacheInfo = if (cacheBytes > 0) {
+        "已用 ${PlayCache.formatSize(cacheBytes)} · 上限 " +
+            PlayCache.formatSize(PlayCache.capacityBytes(context))
+    } else {
+        "看过的片段会缓存到本地，重看秒开"
+    }    // 登录态变化要能触发重组，所以单独用一个版本号
     var sessionVersion by remember { mutableStateOf(0) }
 
     /**
@@ -246,6 +267,30 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     launchLogin()
                 } else {
                     viewModel.goDrive()
+                }
+            },
+            cacheBytes = cacheBytes,
+            cacheInfo = cacheInfo,
+            onClearCache = {
+                scope.launch {
+                    busyText = "正在清理播放缓存…"
+                    try {
+                        /*
+                         * 在 IO 线程做 —— deleteRecursively 可能几 GB，
+                         * 主线程做会卡住界面几百毫秒到几秒。
+                         */
+                        val freed = withContext(Dispatchers.IO) { PlayCache.clear(context) }
+                        cacheBytes = PlayCache.usedBytes(context)
+                        busyText = null
+                        transientError = if (freed > 0) {
+                            "已清理 ${PlayCache.formatSize(freed)} 播放缓存"
+                        } else {
+                            "播放缓存本来就是空的"
+                        }
+                    } catch (e: Exception) {
+                        busyText = null
+                        transientError = "清理失败：${e.message}"
+                    }
                 }
             },
         )
@@ -369,6 +414,12 @@ private fun SearchPage(
     transientError: String?,
     onOpenHit: (SearchHit) -> Unit,
     onOpenDrive: () -> Unit,
+    /** 播放缓存占用的字节数。0 表示没缓存过。 */
+    cacheBytes: Long,
+    /** 缓存占用的人话描述，例如 `已用 1.2 GB / 上限 8.0 GB`。 */
+    cacheInfo: String,
+    /** 清空播放缓存（只清视频分片，不动字幕和登录态）。 */
+    onClearCache: () -> Unit,
 ) {
     // sessionVersion 参与读取，保证登录态变化后这里会重组
     val loggedIn = remember(sessionVersion) { store.hasCookie }
@@ -487,6 +538,49 @@ private fun SearchPage(
                 Spacer(Modifier.width(6.dp))
                 Text("›", color = TextDim, fontSize = 16.sp)
             }
+
+            /*
+             * 播放缓存管理。
+             *
+             * ## 为什么单独做一行而不是塞进设置页
+             *
+             * 网盘播放会缓存看过的片段，占几百 MB 到几 GB。
+             * 用户需要能随时看到占了多少、随时清掉 —— 藏进二级菜单
+             * 的话，等他发现空间不够时已经找不到入口了。
+             *
+             * ## 清空范围（重要）
+             *
+             * 只清 `play-cache`（视频分片），不动字幕缓存、登录态、
+             * 搜索缓存。见 PlayCache.clear 里的 assertSafeTarget。
+             */
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Card, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("💾", fontSize = 15.sp)
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("播放缓存", color = TextMain, fontSize = 13.sp)
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        cacheInfo,
+                        color = TextDim,
+                        fontSize = 11.sp,
+                    )
+                }
+                Text(
+                    "清空",
+                    color = if (cacheBytes > 0) Accent else TextDim,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .clickable(enabled = cacheBytes > 0) { onClearCache() }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+            }
         }
 
         transientError?.let {
@@ -582,4 +676,6 @@ private fun CenterHint(text: String, color: Color = TextDim) {
         Text(text, color = color, fontSize = 13.sp)
     }
 }
+
+
 

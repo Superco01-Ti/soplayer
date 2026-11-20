@@ -147,11 +147,36 @@ object PlayCache {
         } catch (e: Exception) {
             0L
         }
-        if (usable <= 0L) return MIN_CAPACITY
+
+        /*
+         * 记下原始数字。
+         *
+         * 这个值决定「能不能缓存」，出问题时日志是唯一线索 ——
+         * 之前没有它，只能从「文件 XGB 超过缓存预算」反推，
+         * 完全看不出到底是空间不够还是读错了。
+         */
+        android.util.Log.i(
+            TAG,
+            "容量计算：dir=${dir.absolutePath} 存在=${dir.exists()} " +
+                "可用=${usable / 1024 / 1024}MB",
+        )
+
+        if (usable <= 0L) {
+            android.util.Log.w(TAG, "可用空间读不到，退回下限 ${MIN_CAPACITY / 1024 / 1024}MB")
+            return MIN_CAPACITY
+        }
 
         val disposable = (usable - RESERVED_SPACE).coerceAtLeast(0L)
         val byRatio = (disposable * CAPACITY_RATIO).toLong()
-        return byRatio.coerceIn(MIN_CAPACITY, MAX_CAPACITY)
+        val result = byRatio.coerceIn(MIN_CAPACITY, MAX_CAPACITY)
+
+        android.util.Log.i(
+            TAG,
+            "容量计算：可用=${usable / 1024 / 1024}MB " +
+                "可支配=${disposable / 1024 / 1024}MB " +
+                "按比例=${byRatio / 1024 / 1024}MB → 最终=${result / 1024 / 1024}MB",
+        )
+        return result
     }
 
     /**
@@ -192,8 +217,23 @@ object PlayCache {
     }
 
     /** 缓存上限，不初始化缓存。 */
-    fun capacityBytes(context: Context): Long =
-        computeCapacity(File(context.cacheDir, DIR_NAME))
+    fun capacityBytes(context: Context): Long {
+        val dir = File(context.cacheDir, DIR_NAME)
+        /*
+         * 目录不存在时 `usableSpace` 可能返回 0。
+         *
+         * 真机踩过：`cache/play-cache` 从没建过（用户第一次播放、
+         * 或刚清过缓存），`File.usableSpace` 读成 0，于是容量退回
+         * 下限 2GB，`shouldCache` 算出 1.6GB —— 任何 4GB 的电影
+         * 都会被判定「超过缓存预算」而不缓存，速度直接掉到单连接。
+         *
+         * 建一下目录（不写任何东西）就能拿到真实可用空间。
+         */
+        if (!dir.exists()) {
+            runCatching { dir.mkdirs() }
+        }
+        return computeCapacity(dir)
+    }
 
     /**
      * 这个文件值不值得缓存。

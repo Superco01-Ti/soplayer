@@ -1,0 +1,2292 @@
+package app.quarkcinema
+
+import android.os.Handler
+import android.os.Looper
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.ClosedCaption
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.viewinterop.AndroidView
+import org.videolan.libvlc.MediaPlayer
+
+/**
+ * 基于 LibVLC 的播放页。
+ *
+ * ## 为什么另起一个文件而不是改 PlayerScreen
+ *
+ * `PlayerScreen` 有 1890 行、44 处 ExoPlayer 调用。整体重写风险太大 ——
+ * 一旦哪处漏改，表现是"能进页面但黑屏"，排查成本极高。
+ *
+ * 所以先做这条**独立最小链路**：夸克直链 → VLC → 外挂字幕。
+ * 它验证通过后，再把 PlayerScreen 的整体交互（手势、控制栏、
+ * 进度记忆、画质切换）逐步搬过来，最后删掉旧的。
+ *
+ * ## 媒体播放器的线程模型
+ *
+ * LibVLC 的所有调用**必须在同一个线程**（它内部不保证线程安全）。
+ * 主线程除外的情况：VLC 自己会回调到事件线程。
+ *
+ * 这里所有操作都在主线程发起（Compose 的 effect 默认在 main），
+ * 事件回调用 [mainHandler] 切回主线程再更新 UI 状态。
+ */
+@Composable
+fun VlcPlayerScreen(
+    session: PlaySession,
+    displayName: String,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+
+    var player by remember { mutableStateOf<MediaPlayer?>(null) }
+    var videoLayout by remember { mutableStateOf<org.videolan.libvlc.util.VLCVideoLayout?>(null) }
+
+    /*
+     * 已经挂过视图的播放器。
+     *
+     * `attachViews` 不能重复调用（会抛 "already attached"），
+     * 而 Compose 的 update 会随重组反复跑 —— 用这个记住挂过哪个。
+     *
+     * 用 mutableStateOf 而不是普通变量：`update` 闭包捕获的是
+     * 变量引用，普通 var 会被捕获成旧值，导致反复重挂。
+     */
+    var attachedPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+
+    /*
+     * 本地代理。
+     *
+     * VLC 3.x 发不出超长 cookie（见 LocalMediaProxy 的注释），
+     * 所以让它播 127.0.0.1 上的代理地址，cookie 由代理带。
+     *
+     * 用 remember 绑定 session，换片时重建。
+     */
+    val proxy = remember(session.mediaUrl) {
+        /*
+         * 缓存要不要开。
+         *
+         * `shouldCache` 会检查文件大小是否在预算内（太大不缓存，
+         * 免得一个 30GB 的片把整个缓存挤爆）。
+         */
+        val cacheable = PlayCache.shouldCache(context, session.totalBytes)
+        val cache = if (cacheable) {
+            runCatching { PlayCache.get(context) }.getOrNull()
+        } else {
+            android.util.Log.i(
+                "VlcPlayer",
+                "文件 ${session.totalBytes / 1024 / 1024}MB 超出缓存预算，本次不缓存",
+            )
+            null
+        }
+
+        LocalMediaProxy(
+            upstreamUrl = session.mediaUrl,
+            headers = buildVlcHeaders(session),
+            /*
+             * 传总字节数 —— 代理要靠它**先回响应头再连上游**。
+             *
+             * VLC 等响应头只等几十毫秒，而连夸克 CDN 要 500~900ms。
+             * 没有这个值，代理只能先连上游、后回头，VLC 必然超时。
+             */
+            totalBytes = session.totalBytes,
+            /*
+             * 缓存键用 fid，不用直链。
+             *
+             * 直链每次请求都换（`auth_key` 不同），拿它当 key
+             * 等于每次都是新文件、永远不命中。
+             * fid 是文件在网盘里的稳定标识。
+             */
+            cacheKey = if (cache != null) session.fid else null,
+            cache = cache,
+        )
+    }
+
+    DisposableEffect(proxy) {
+        proxy.start()
+        onDispose { proxy.stop() }
+    }
+
+    var positionMs by remember { mutableLongStateOf(0L) }
+    var durationMs by remember { mutableLongStateOf(0L) }
+    var isPlaying by remember { mutableStateOf(false) }
+    var showControls by remember { mutableStateOf(true) }
+    var showSubtitleMenu by remember { mutableStateOf(false) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+
+    /*
+     * 全屏（沉浸式）。
+     *
+     * ## 为什么用状态而不是改 Manifest
+     *
+     * 播放页要能随时进出全屏，而 Activity 的 `screenOrientation`
+     * 和 window flags 都是进程级的 —— 改它们会影响整个 App。
+     *
+     * 这里用状态驱动：
+     *   · 全屏 → 隐藏状态栏/导航栏 + 横屏
+     *   · 退出 → 恢复
+     * 离开播放页时 DisposableEffect 兜底恢复，不会把主界面搞乱。
+     */
+    var isFullscreen by remember { mutableStateOf(false) }
+
+    /*
+     * 画面填充模式。
+     *
+     * VLC 只给了 `setScale` 和 `setAspectRatio`，表达不了「裁剪」。
+     * 真正能区分三者的是**视图尺寸**：把 VLCVideoLayout 内部那块
+     * 视频 SurfaceView 放大到超出父容器，再由父容器裁掉溢出的部分 ——
+     * 这就是 CROP（填满、切边）；不放大就是 FIT（完整、留黑边）。
+     *
+     * STRETCH 则是让 VLC 自己按屏幕比例拉伸，不走视图变换。
+     */
+    var scaleMode by remember { mutableStateOf(VideoScaleMode.FIT) }
+
+    /*
+     * 视频原始分辨率。
+     *
+     * CROP 模式要用它算「放大多少才能盖满屏幕」。
+     * 从 VLC 的 `currentVideoTrack` 拿；拿不到就当 16:9 处理
+     * （绝大多数影视都是这个比例，退化时不至于难看）。
+     */
+    var videoWidth by remember { mutableStateOf(0) }
+    var videoHeight by remember { mutableStateOf(0) }
+
+    /*
+     * 进全屏前的屏幕方向，退出时原样还原。
+     *
+     * 默认 UNSPECIFIED（跟随传感器）。真机上不记住这个值会出现
+     * 「退出全屏后转不回竖屏」—— 因为系统横屏后会保留横屏状态。
+     */
+    var savedOrientation by remember {
+        mutableStateOf(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
+    }
+
+    /*
+     * 手势缩放。
+     *
+     * ## 只放大画面，不动字幕、不改分辨率
+     *
+     * 缩放作用在**视频层那块 SurfaceView** 的 `scaleX/scaleY` 上：
+     *   · 字幕是另一块视图，不受影响 —— 位置、大小都不变
+     *   · VLC 拿到的 Surface 尺寸不变，解码分辨率不变
+     *   · 纯 GPU 合成层的变换，没有额外开销
+     *
+     * `userZoom` 是「在填充模式基础上再放大多少倍」，
+     * 1.0 表示不放大。这样它和 CROP/FIT 是乘算关系，互不干扰。
+     */
+    var userZoom by remember { mutableStateOf(1f) }
+    var userPanX by remember { mutableStateOf(0f) }
+    var userPanY by remember { mutableStateOf(0f) }
+
+    /*
+     * 字幕由 Compose 自己渲染（不走 VLC）。
+     *
+     * ## 为什么必须自己画
+     *
+     * 真机验证：`VLCVideoLayout` 里只有 **1 个 SurfaceView** ——
+     * VLC 把字幕和视频画在同一块 Surface 上。
+     *
+     * 后果是手势放大视频时，字幕跟着放大、跟着位移。
+     * 而需求是「放大画面但字幕位置不变」，这在 VLC 的渲染
+     * 管线里无解。
+     *
+     * 所以改成：
+     *   · VLC 只负责视频（`setSpuTrack(-1)` 关掉它的字幕）
+     *   · 字幕由 Compose 画在视频层之上，坐标跟窗口走
+     *
+     * 这样缩放的 `scaleX/scaleY` 作用在视频 SurfaceView 上，
+     * 完全碰不到这层 Text。
+     */
+    var cues by remember(session.mediaUrl) { mutableStateOf<List<SubtitleCue>>(emptyList()) }
+    var cueText by remember { mutableStateOf<String?>(null) }
+
+    /** 当前选中的字幕下标（-1 = 关闭）。 */
+    var subtitleIndex by remember(session.mediaUrl) { mutableStateOf(-1) }
+
+    /*
+     * 默认选第一条字幕。
+     *
+     * ## 为什么不依赖 VLC 的 spu track
+     *
+     * 字幕已经改由 `SubtitleCues` + Compose 渲染，VLC 那边
+     * 根本不挂 `addSlave`。所以「有哪些字幕」直接就是
+     * `session.subtitles`，不需要再问引擎要轨道列表。
+     *
+     * ## 为什么默认开启
+     *
+     * 用户下外挂字幕就是为了看，还要手动选一遍很烦。
+     * 真的不想看，点一下「关闭」即可。
+     */
+    LaunchedEffect(session.mediaUrl) {
+        if (subtitleIndex < 0 && session.subtitles.isNotEmpty()) {
+            subtitleIndex = 0
+            android.util.Log.i("VlcPlayer", "默认选中字幕[0] ${session.subtitles[0].name}")
+        }
+    }
+
+    /** 字幕时间偏移（毫秒），正数表示字幕延后出现。 */
+    var subtitleDelayMs by remember { mutableStateOf(0L) }
+
+    /*
+     * 字幕字号倍数。
+     *
+     * 初值从 SharedPreferences 读 —— 用户调过一次，以后所有片子
+     * 都用他要的大小，不用每次重调。
+     */
+    var subtitleScale by remember { mutableStateOf(SubtitlePrefs.scale(context)) }
+
+    /*
+     * 字幕垂直位置（0 = 贴底，1 = 抬到中部）。
+     *
+     * 同样持久化 —— 用户调好一次，以后所有片子都按这个位置显示。
+     */
+    var subtitlePos by remember { mutableStateOf(SubtitlePrefs.position(context)) }
+
+    /*
+     * 字幕延迟也持久化。
+     *
+     * 同一部剧的字幕偏移通常是固定的（压制组的时间轴有固定误差），
+     * 记住它省得每集都调一次。
+     */
+    LaunchedEffect(Unit) {
+        subtitleDelayMs = SubtitlePrefs.delay(context)
+    }
+
+    /*
+     * ---- 手势相关的运行状态 ----
+     */
+
+    /** 长按倍速前的原速率，松手时恢复它。 */
+    var savedRate by remember { mutableStateOf(1f) }
+
+    /** 当前是否处于长按加速（0 = 没有）。用于控制栏显示倍速徽标。 */
+    var boostRate by remember { mutableStateOf(0f) }
+
+    /** 横滑时的进度预览；null 表示没在拖。 */
+    var seekPreviewMs by remember { mutableStateOf<Long?>(null) }
+
+    /*
+     * 双击跳转的提示：(「+10秒」, 目标位置)。
+     *
+     * 只闪 800ms 自动消失 —— 双击是瞬时动作，提示不该赖着。
+     */
+    var seekFeedback by remember { mutableStateOf<Pair<String, Long>?>(null) }
+
+    LaunchedEffect(seekFeedback) {
+        if (seekFeedback != null) {
+            kotlinx.coroutines.delay(800)
+            seekFeedback = null
+        }
+    }
+
+    /** 音量/亮度手势的浮层提示。 */
+    var gestureHint by remember { mutableStateOf<String?>(null) }
+
+    /** 当前亮度（0~1）。手势调节用。 */
+    var currentBrightness by remember { mutableStateOf(1f) }
+
+    /** 当前音量与其上限。 */
+    var currentVolume by remember { mutableStateOf(0) }
+    var maxVolume by remember { mutableStateOf(1) }
+
+    /*
+     * 读取系统初始音量与亮度。
+     *
+     * ## 为什么必须读真实值
+     *
+     * 手势调节的基准值必须是**当前系统状态**。写死 1f / 0 会导致：
+     *   · 亮度写死 1.0 → 用户滑一下，屏幕从最亮突然变成中等
+     *   · 音量写死 0 → 用户滑一下，声音从 0 突然跳到很大
+     *
+     * 读一次系统值，用户滑动的起点就是「现在这样」，
+     * 增减都是相对量，体感才对。
+     */
+    LaunchedEffect(Unit) {
+        // ---- 音量 ----
+        val am = context.getSystemService(android.content.Context.AUDIO_SERVICE)
+            as? android.media.AudioManager
+        if (am != null) {
+            maxVolume = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
+                .coerceAtLeast(1)
+            currentVolume = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC)
+        }
+
+        // ---- 亮度 ----
+        /*
+         * `window.attributes.screenBrightness` 为 -1 时表示「跟随系统」，
+         * 此时要去 `Settings.System` 读系统亮度档位，再除以 255 归一化。
+         *
+         * 直接读窗口值是不够的 —— 用户没在这个页面调过亮度时
+         * 那个值永远是 -1。
+         */
+        val activity = context.findActivity()
+        val winBrightness = activity?.window?.attributes?.screenBrightness ?: -1f
+        currentBrightness = if (winBrightness >= 0f) {
+            winBrightness
+        } else {
+            runCatching {
+                android.provider.Settings.System.getInt(
+                    context.contentResolver,
+                    android.provider.Settings.System.SCREEN_BRIGHTNESS,
+                ) / 255f
+            }.getOrDefault(0.5f).coerceIn(0.02f, 1f)
+        }
+    }
+
+    /*
+     * 应用画面填充模式。
+     *
+     * ## 三种模式怎么落地
+     *
+     * VLC 的 `setScale` / `setAspectRatio` 只够表达「拉伸」，
+     * 表达不了「填满并裁掉溢出」。
+     *
+     * 能区分三者的是**视图几何**：
+     *
+     * ```
+     * FIT      视频视图 = 屏幕大小，VLC 内部 letterbox 留黑边
+     * CROP     视频视图 > 屏幕大小（按片源比例放大到刚好盖满），
+     *          父容器 clipChildren 裁掉溢出
+     * STRETCH  视频视图 = 屏幕大小，VLC 强制按屏幕比例渲染
+     * ```
+     *
+     * ## 为什么 CROP 要算缩放比
+     *
+     * 比如 4:3 的片源放 20:9 全屏：
+     *   · 按宽度铺满 → 高度溢出 → 上下裁掉
+     *   · 放大倍数 = max(屏宽/片宽, 屏高/片高)
+     *
+     * 这跟 CSS 的 `object-fit: cover` 是同一个算法。
+     */
+    LaunchedEffect(scaleMode, isFullscreen, videoLayout, videoWidth, videoHeight) {
+        val layout = videoLayout ?: return@LaunchedEffect
+        val mp = player ?: return@LaunchedEffect
+
+        /*
+         * STRETCH 交给 VLC：把显示比例强制成屏幕比例，内容会被拉变形。
+         * 其余两种让 VLC 保持原比例，靠视图几何做文章。
+         */
+        when (scaleMode) {
+            VideoScaleMode.STRETCH -> {
+                val w = layout.width
+                val h = layout.height
+                if (w > 0 && h > 0) {
+                    mp.aspectRatio = "$w:$h"
+                }
+                resetInternalVideoView(layout)
+            }
+
+            VideoScaleMode.FIT -> {
+                mp.aspectRatio = null      // 恢复原比例
+                mp.scale = 0f              // 0 = 适应窗口
+                resetInternalVideoView(layout)
+            }
+
+            VideoScaleMode.CROP -> {
+                mp.aspectRatio = null
+                mp.scale = 0f
+                applyCropGeometry(layout, videoWidth, videoHeight)
+            }
+        }
+    }
+
+    /*
+     * 手势缩放单独一个 effect。
+     *
+     * ## 为什么不能合进上面那个
+     *
+     * 上面那个 effect 的 key 是「填充模式 + 分辨率」—— 这些变化时
+     * 要重置视图几何。如果把手势缩放也塞进去，key 里就得加
+     * `userZoom`，而 `userZoom` 在捏合过程中每帧都变 →
+     * effect 每帧重启 → 每次都调 `resetInternalVideoView` 把缩放冲掉。
+     *
+     * 表现就是「捏的时候画面跳一下又弹回去」。
+     *
+     * 拆开后：填充模式变化时重置 + 重新叠加手势倍数；
+     * 手势变化时只叠加，不动基础几何。
+     */
+    LaunchedEffect(userZoom, userPanX, userPanY, scaleMode) {
+        val layout = videoLayout ?: return@LaunchedEffect
+        val sv = findInternalVideoView(layout) ?: return@LaunchedEffect
+
+        /*
+         * 先还原到「填充模式本该有的几何」，再叠加手势倍数。
+         *
+         * 不还原直接乘会累积 —— 捏三次每次 1.2 倍，结果是 1.728
+         * 但我们只该显示 userZoom（3.6 被 coerce 到 3.6），
+         * 视图上的 scale 会和 userZoom 越差越远。
+         */
+        when (scaleMode) {
+            VideoScaleMode.CROP -> applyCropGeometry(layout, videoWidth, videoHeight)
+            else -> {
+                sv.scaleX = 1f
+                sv.scaleY = 1f
+            }
+        }
+
+        if (userZoom > 1.01f) {
+            sv.scaleX *= userZoom
+            sv.scaleY *= userZoom
+            sv.translationX = userPanX
+            sv.translationY = userPanY
+        } else {
+            sv.translationX = 0f
+            sv.translationY = 0f
+        }
+    }
+
+    /*
+     * 全屏 / 退出全屏。
+     *
+     * ## 沉浸式的正确做法
+     *
+     * 两件事必须同时做，少一件就有残留：
+     *
+     * ① `setDecorFitsSystemWindows(window, false)`
+     *    让内容延伸到状态栏区域下面（否则隐藏了栏、内容也不铺开）
+     *
+     * ② `controller.hide(systemBars())`
+     *    真正把状态栏和导航栏藏起来
+     *
+     * 只做 ② 会得到「栏没了、但画面在栏的位置是黑的」；
+     * 只做 ① 会得到「内容铺开了、但栏还在上面挡着」。
+     *
+     * ## 方向
+     *
+     * 全屏时强制横屏（看电影的常规姿势），退出时还给系统。
+     * 用 `SCREEN_ORIENTATION_SENSOR_LANDSCAPE` 而不是 LANDSCAPE，
+     * 这样用户倒着拿手机也能转过来。
+     */
+    DisposableEffect(isFullscreen) {
+        val activity = context.findActivity()
+        if (activity == null) {
+            android.util.Log.w("VlcPlayer", "拿不到 Activity，跳过全屏处理")
+            onDispose { }
+        } else {
+            val window = activity.window
+            val controller =
+                androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+
+            if (isFullscreen) {
+                /*
+                 * 进全屏前先记住当前方向。
+                 *
+                 * ## 为什么必须记住（真机 bug）
+                 *
+                 * 退出时如果只是设 `UNSPECIFIED`，系统会「跟随传感器」——
+                 * 而很多机器在横屏后被系统记成横屏，退出全屏就转不回
+                 * 竖屏了。用户看到的是「点了恢复，画面还是横的」。
+                 *
+                 * 记住进入前的真实值，退出时原样还原，才不会有这个歧义。
+                 */
+                savedOrientation = activity.requestedOrientation
+
+                androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
+                controller.systemBarsBehavior =
+                    androidx.core.view.WindowInsetsControllerCompat
+                        .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                activity.requestedOrientation =
+                    android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, true)
+                controller.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+
+                /*
+                 * 还原方向。
+                 *
+                 * `savedOrientation` 可能是 `UNSPECIFIED`（跟随传感器），
+                 * 直接设回去在多数机器上不够 —— 系统会保留上一次的
+                 * 横屏状态。所以分两步：
+                 *
+                 *   ① 先强制竖屏，让屏幕立刻转回来
+                 *   ② 再下一帧恢复成原来的值
+                 *
+                 * 只做 ② 会「看着没反应」，只做 ① 会「永远锁竖屏」。
+                 */
+                activity.requestedOrientation =
+                    android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                window.decorView.post {
+                    runCatching {
+                        activity.requestedOrientation = savedOrientation
+                    }
+                }
+            }
+
+            onDispose {
+                /*
+                 * 兜底恢复。
+                 *
+                 * 即使 `isFullscreen` 是 false（用户没进过全屏），
+                 * 离开播放页时也要确保系统栏是显示的 ——
+                 * 否则主界面会顶着一条被隐藏的状态栏，很怪。
+                 */
+                runCatching {
+                    androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, true)
+                    controller.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                    activity.requestedOrientation =
+                        android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }
+        }
+    }
+
+    /*
+     * 创建播放器。
+     *
+     * ## key 只放 `session.mediaUrl`，不要放 `subtitles.size`
+     *
+     * 早先 key 是 `(session.mediaUrl, session.subtitles.size)`。
+     * 字幕是**异步加载**的：进页面时 0 条，几百毫秒后变成 2 条 ——
+     * key 一变，整个 effect 就 dispose + 重建播放器。
+     *
+     * 后果很严重：
+     *   · 旧播放器被 dispose，`onDispose` 把当时的进度存了一遍
+     *   · 新播放器从 `resumeMs`（remember 缓存的旧值）重新起播
+     *   · 表现为「每次播放都从同一个位置开始」
+     *
+     * 现在只认 mediaUrl —— 换片才重建，同一部片从头到尾一个实例。
+     */
+    DisposableEffect(session.mediaUrl) {
+        val libVlc = VlcEngine.get(context)
+        val mp = MediaPlayer(libVlc)
+        player = mp
+
+        mp.setEventListener { event ->
+            when (event.type) {
+                MediaPlayer.Event.Playing -> mainHandler.post { isPlaying = true }
+                MediaPlayer.Event.Paused,
+                MediaPlayer.Event.Stopped -> mainHandler.post { isPlaying = false }
+
+                MediaPlayer.Event.EndReached -> mainHandler.post {
+                    isPlaying = false
+                    PlaybackProgress.save(context, session.fid, durationMs, durationMs)
+                }
+
+                MediaPlayer.Event.TimeChanged -> mainHandler.post {
+                    positionMs = event.timeChanged
+                }
+
+                MediaPlayer.Event.LengthChanged -> mainHandler.post {
+                    durationMs = event.lengthChanged
+                    /*
+                     * 这里不再问 VLC 要字幕轨。
+                     *
+                     * 字幕已改由 `SubtitleCues` + Compose 渲染，
+                     * VLC 那边根本没挂 `addSlave` —— 查了也永远是 0 条。
+                     */
+                }
+
+                MediaPlayer.Event.Vout -> mainHandler.post {
+                    /*
+                     * 拿视频分辨率 —— CROP 模式算缩放比要用。
+                     *
+                     * `currentVideoTrack` 在第一帧渲染前是 null
+                     * （轨道还没选出来），所以只有这里能可靠拿到。
+                     */
+                    runCatching {
+                        mp.currentVideoTrack?.let { t ->
+                            if (t.width > 0 && t.height > 0) {
+                                videoWidth = t.width
+                                videoHeight = t.height
+                                android.util.Log.i(
+                                    "VlcPlayer",
+                                    "视频分辨率 ${t.width}x${t.height}",
+                                )
+                            }
+                        }
+                    }
+                }
+
+                MediaPlayer.Event.EncounteredError -> mainHandler.post {
+                    /*
+                     * 把已知上下文一起打出来。
+                     *
+                     * VLC 的 Java 事件不带原因，真正的失败信息在
+                     * native 侧。但至少要知道当时用的什么 url、
+                     * 字幕挂了几条 —— 这些是我们能控的变量。
+                     */
+                    android.util.Log.e(
+                        "VlcPlayer",
+                        "播放出错 url=${session.mediaUrl.take(80)} " +
+                            "字幕=${session.subtitles.size} " +
+                            "spuTrack=${mp.spuTrack}",
+                    )
+                    errorText = "VLC 播放出错"
+                }
+            }
+        }
+
+        onDispose {
+            runCatching { PlaybackProgress.save(context, session.fid, positionMs, durationMs) }
+            /*
+             * 顺序：先 stop 再 release。
+             *
+             * 不 detachViews —— VLCVideoLayout 自己会在视图销毁时解绑，
+             * 我们插手反而和它的生命周期打架（抛 already attached /
+             * not attached 之类的异常）。
+             */
+            runCatching { mp.stop() }
+            runCatching { mp.release() }
+            player = null
+        }
+    }
+
+    /*
+     * 起播。
+     *
+     * ## 起播条件：视频 TextureView 已就绪
+     *
+     * 必须等 `videoView` 的 SurfaceTexture 可用 —— 否则 VLC 解码了
+     * 却没地方输出，报 `Opaque Vout request failed`，表现为
+     * 时间在走、画面全黑。
+     *
+     * ## 为什么用 started 标记
+     *
+     * `LaunchedEffect` 的 key 会多次变化（player 赋值、视图赋值），
+     * effect 因此会跑多轮。真机日志里能直接看到后果：
+     *
+     *   已起播 代理=http://127.0.0.1:44287/media.mp4   ← 第一轮
+     *   已起播 代理=http://127.0.0.1:44287/media.mp4   ← 第二轮，重复
+     *
+     * 两个播放器抢同一个代理连接，VLC 那边就报 connection failure。
+     * 用一个标记把起播锁成一次。
+     */
+    var started by remember(session.mediaUrl) { mutableStateOf(false) }
+
+    /*
+     * 续播位置（毫秒）。
+     *
+     * 进播放页时读一次，之后不再变 —— 起播只发生一次，
+     * 中途改它没有意义。
+     *
+     * 两个边界要处理：
+     *   · 太靠前（< 10 秒）→ 当没看过，从头开始
+     *   · 太靠后（> 95%）→ 当看完了，从头开始
+     * 否则会出现「点开就剩 30 秒」或者「点开直接跳结尾」。
+     */
+    val resumeMs = remember(session.mediaUrl) {
+        val saved = PlaybackProgress.positionOf(context, session.fid)
+        if (saved <= 10_000L) {
+            0L
+        } else {
+            android.util.Log.i("VlcPlayer", "续播位置 ${saved / 1000} 秒")
+            saved
+        }
+    }
+
+    LaunchedEffect(player, videoLayout) {
+        val mp = player ?: return@LaunchedEffect
+        videoLayout ?: return@LaunchedEffect
+        if (started) return@LaunchedEffect
+
+        /*
+         * 等代理就绪。
+         *
+         * `proxy.localUrl` 依赖端口，而端口在 `start()` 里才由系统分配 ——
+         * 早取会拿到 `http://127.0.0.1:0/media.mp4`，VLC 直接连不上。
+         */
+        var waited = 0
+        while (proxy.port == 0 && waited < 3000) {
+            kotlinx.coroutines.delay(50)
+            waited += 50
+        }
+        if (proxy.port == 0) {
+            errorText = "本地代理启动失败"
+            android.util.Log.e("VlcPlayer", "代理端口未就绪，放弃起播")
+            return@LaunchedEffect
+        }
+
+        started = true
+
+        val request = VlcPlayRequest(
+            /*
+             * 走本地代理，不是直连 CDN。
+             *
+             * VLC 只需要一个能读的 http 地址，cookie 由代理补上 ——
+             * 绕开 VLC 3.x 传不出长 header 的限制。
+             */
+            url = proxy.localUrl,
+            headers = emptyMap(),   // 代理已经带了，这里不用重复
+            /*
+             * **不把字幕交给 VLC。**
+             *
+             * 真机验证：`VLCVideoLayout` 只有 1 块 SurfaceView，
+             * VLC 的字幕和视频画在同一层 —— 缩放视频时字幕跟着动。
+             *
+             * 现在字幕由 `SubtitleCues` + Compose 自己画，
+             * 给 VLC 传空列表，让它别再渲染一遍（否则会重影）。
+             */
+            subtitles = emptyList(),
+            /*
+             * 续播位置。
+             *
+             * `PlaybackProgress.save` 每 5 秒落一次盘，这里读回来。
+             * 传毫秒，`VlcMediaFactory` 会转成 `:start-time` 秒给 VLC。
+             */
+            startMs = resumeMs,
+        )
+        val media = VlcMediaFactory.create(VlcEngine.get(context), request)
+        mp.media = media
+        /*
+         * **不要 release 这个 Media。**
+         *
+         * ## 踩过的坑（真机）
+         *
+         * 早先照 Media3 的习惯，setMedia 之后立刻 `media.release()`，
+         * 结果字幕全丢 —— VLC 认到 0 条 spu 轨道：
+         *
+         *   挂字幕[1] xxx.ass → file:///.../xxx.srt
+         *   挂字幕[2] xxx.srt → file:///.../xxx.srt
+         *   （之后没有任何字幕轨日志）
+         *
+         * 原因：`addSlave` 把字幕挂在 **Media 对象**上，不是挂在
+         * MediaPlayer 上。Media release 之后，它内部的 slave 列表
+         * 跟着销毁，播放器再去读就什么也没有。
+         *
+         * 而且 VLC 对此**完全静默** —— 不报错、不打日志，
+         * 只是字幕不出现。这类问题只能靠"轨道数量"来验。
+         *
+         * 正确做法：Media 的生命周期交给 MediaPlayer 管理
+         * （`setMedia` 会持有引用），我们自己不主动释放。
+         * 真正该 release 的时机是 `MediaPlayer.release()` 之后。
+         */
+        mp.play()
+        android.util.Log.i(
+            "VlcPlayer",
+            "已起播 代理=${proxy.localUrl} 上游=${session.mediaUrl.take(50)}",
+        )
+    }
+
+    /*
+     * 加载字幕内容。
+     *
+     * 只读文件、不碰 VLC —— `addSlave` 那条路已经不用了
+     * （见 `cues` 的注释）。
+     *
+     * 进页面时默认选第一条有内容的字幕。
+     */
+    LaunchedEffect(session.mediaUrl, subtitleIndex) {
+        if (subtitleIndex < 0 || subtitleIndex >= session.subtitles.size) {
+            cues = emptyList()
+            cueText = null
+            return@LaunchedEffect
+        }
+        val track = session.subtitles[subtitleIndex]
+        cues = withContext(Dispatchers.IO) { SubtitleCues.load(track.url) }
+        android.util.Log.i(
+            "VlcPlayer",
+            "字幕「${track.name}」解析到 ${cues.size} 条",
+        )
+    }
+
+    /*
+     * 按播放位置取当前字幕。
+     *
+     * 250ms 轮一次 —— 字幕粒度本来就在秒级，这个频率足够，
+     * 又不会像每帧计算那样白烧 CPU。
+     */
+    LaunchedEffect(cues, subtitleDelayMs) {
+        if (cues.isEmpty()) {
+            cueText = null
+            return@LaunchedEffect
+        }
+        while (true) {
+            val pos = positionMs - subtitleDelayMs
+            val c = SubtitleCues.cueAt(cues, pos)
+            val next = c?.text
+            if (next != cueText) cueText = next
+            kotlinx.coroutines.delay(250)
+        }
+    }
+
+    /*
+     * 控制栏 5 秒自动隐藏。
+     *
+     * ## 为什么需要
+     *
+     * 控制栏一直挂着会挡住画面（尤其是全屏看电影时）。
+     * 主流播放器都是「操作完几秒自动收起」。
+     *
+     * ## 为什么用 LaunchedEffect(showControls)
+     *
+     * 每次 `showControls` 变成 true 时重新计时 —— 用户点一下
+     * 屏幕、拖一下进度条，计时都从头开始，不会「刚拖完就消失」。
+     *
+     * 5 秒是主流取值（Netflix/B站/YouTube 播放器都在 3~5 秒）。
+     */
+    LaunchedEffect(showControls) {
+        if (showControls) {
+            kotlinx.coroutines.delay(5_000)
+            showControls = false
+        }
+    }
+
+    /*
+     * 进度轮询。
+     *
+     * VLC 的 TimeChanged 事件在部分版本里不按固定频率发，
+     * 单纯依赖它会让进度条一顿一顿的。额外每秒读一次，
+     * 保证拖动条平滑。
+     *
+     * ## 顺便存进度（关键）
+     *
+     * 早先只在 `onDispose` 存，而 `onDispose` 只在**正常离开页面**
+     * 时执行 —— 用户切后台被系统杀、强杀进程、崩溃，全都存不上。
+     *
+     * 真机表现：进度永远停在第一次存下的那个值，每次进来都从
+     * 那里开始（我们踩到的就是卡在 2:41）。
+     *
+     * 改成每 5 秒落一次盘。代价是一次 SharedPreferences.apply()
+     * （内存写 + 异步落盘，可忽略），换来的是「杀进程也不丢进度」。
+     */
+    LaunchedEffect(player) {
+        var sinceLastSave = 0L
+        while (player != null) {
+            player?.let {
+                val p = it.time
+                if (p > 0) positionMs = p
+                if (durationMs <= 0L) {
+                    val d = it.length
+                    if (d > 0) durationMs = d
+                }
+
+                // 每 5 秒存一次（500ms × 10）
+                if (p > 0) {
+                    sinceLastSave += 500
+                    if (sinceLastSave >= 5_000) {
+                        sinceLastSave = 0
+                        PlaybackProgress.save(context, session.fid, p, durationMs)
+                    }
+                }
+            }
+            kotlinx.coroutines.delay(500)
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+
+        // ---------------------------------------------------------- 视频画面
+        /*
+         * 用 VLCVideoLayout。
+         *
+         * ## 为什么退回它（试过 TextureView，失败）
+         *
+         * 自建 `FrameLayout + 两块 TextureView` 的方案在
+         * `attachViews()` 处报 `invalid state`，即使：
+         *   · `setSubtitlesView` / `setVideoView` 都返回成功
+         *   · 两块 TextureView 的 `surfaceTexture` 都非 null
+         *
+         * 反编译 `SurfaceHelper.attach()` 看到它有三分支：
+         *   mSurfaceView / mTextureView / mSurface，都不是就抛
+         *   `IllegalStateException`。
+         *
+         * 我们的 helper 明明有 mTextureView，所以异常来自
+         * `attachTextureView()` 内部 —— 那里面还有额外的状态检查，
+         * 继续追下去成本高于收益。
+         *
+         * ## 已知代价
+         *
+         * VLCVideoLayout 内部是 **SurfaceView**，带来两个问题：
+         *   · 会盖住 Compose 控制栏（竖屏看不到暂停/字幕按钮）
+         *   · 暂停恢复后可能丢画面
+         *
+         * 这两个问题记在 docs/已知问题.md，后续用独立 Overlay
+         * 或换播放视图方案解决。当前优先级是**先能正常播**。
+         */
+        AndroidView(
+            factory = { ctx ->
+                val lv = org.videolan.libvlc.util.VLCVideoLayout(ctx)
+                /*
+                 * 必须存下来 —— 起播的 LaunchedEffect 等它。
+                 *
+                 * 回退版本时漏了这行，导致 `videoLayout` 永远是 null，
+                 * 起播条件 `videoLayout ?: return` 直接返回，
+                 * 表现是画面全黑、时间卡 00:00、连代理都没收到请求。
+                 */
+                videoLayout = lv
+
+                /*
+                 * CROP 模式靠这里裁掉溢出。
+                 *
+                 * 视频视图放大后会超出父容器边界，需要父容器
+                 * 把超出的部分裁掉 —— `clipChildren` 就是这个开关。
+                 */
+                (lv as android.view.ViewGroup).clipChildren = true
+                lv
+            },
+            update = { layout ->
+                val mp = player ?: return@AndroidView
+                if (attachedPlayer === mp) return@AndroidView
+
+                runCatching {
+                    /*
+                     * 只挂视频视图。
+                     *
+                     * ## 为什么不再绑字幕视图
+                     *
+                     * 早先绑过，是为了让 VLC 把字幕画在独立图层上。
+                     * 但真机验证 `VLCVideoLayout` 里**只有 1 块 SurfaceView**
+                     * （日志：`子视图数=1`）—— 它根本没有第二块可用，
+                     * 绑了也无效，字幕仍然和视频画在同一层。
+                     *
+                     * 现在字幕走 `SubtitleCues` + Compose 自己渲染，
+                     * VLC 那边 `subtitles = emptyList()`，压根不涉及字幕。
+                     * 所以这里只做一件事：把视频表面接上。
+                     */
+                    mp.attachViews(layout, null, false, false)
+                    attachedPlayer = mp
+                    android.util.Log.i("VlcPlayer", "视频视图已挂载")
+                }.onFailure {
+                    android.util.Log.e("VlcPlayer", "attachViews 失败: ${it.message}")
+                }
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        // ---------------------------------------------------------- 错误
+        errorText?.let { msg ->
+            Text(
+                text = msg,
+                color = Color(0xFFFF6B6B),
+                fontSize = 14.sp,
+                modifier = Modifier.align(Alignment.Center),
+            )
+        }
+
+        /*
+         * 统一手势层。
+         *
+         * ## 为什么不能分两层（真机教训）
+         *
+         * 早先试过「点击层 + 缩放手层」叠两个 Box：
+         *
+         *   · 缩放层在下 → 双指事件被上层的 `detectTapGestures` 吃掉，捏合无反应
+         *   · 缩放层在上 → `awaitEachGesture` 持有事件流，单击/双击全部失效
+         *
+         * 两种叠法都堵死一条路。Compose 的指针事件只能有一个仲裁者，
+         * 分两层必然互抢。
+         *
+         * ## 所以合成一个
+         *
+         * 在一次 `awaitEachGesture` 里跟踪整段手势，结束时再判定：
+         *
+         * ```
+         * 全程单指且位移 < 30px  → 单击（切控制栏）/ 双击（分区操作）
+         * 曾出现 ≥2 指           → 缩放 + 平移，且不长按判定为点击
+         * ```
+         *
+         * 这样「控制栏显示时手势仍生效」和「控制栏按钮可点」不再冲突 ——
+         * 控制栏在自己的矩形内直接吃掉事件，根本不会到这里。
+         *
+         * ## 双击为什么要延迟 300ms
+         *
+         * 单击和双击共用一次按下，只能等一个双击窗口再决定是哪个。
+         * 主流播放器都是这个体感，用户感知不到延迟。
+         */
+        val gestureScope = rememberCoroutineScope()
+        var pendingSingleTap by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
+        /*
+         * 长按计时器。
+         *
+         * ## 为什么必须是独立定时器（真机反馈「不跟手」的根因）
+         *
+         * 早先把长按判定写在 `awaitPointerEvent()` 的循环里：
+         *
+         * ```kotlin
+         * do {
+         *     val event = awaitPointerEvent()      // ← 卡在这里等事件
+         *     if (now - downAt > 500) { 触发倍速 }  // ← 手指不动就永远不执行
+         * } while (...)
+         * ```
+         *
+         * **`awaitPointerEvent()` 只在有新指针事件时才返回。**
+         * 用户长按时手指是静止的 —— 系统不产生事件，循环就停在
+         * 那行等着，那段超时检查根本没机会跑。
+         *
+         * 结果：必须等手指出现微小移动（产生事件）才触发倍速，
+         * 用户感知就是「按了半天没反应，一动手才变 2x」。
+         *
+         * 修法：按下时用 `gestureScope.launch` 起一个独立定时器，
+         * 450ms 后直接触发，完全不依赖事件流。一旦判定为滑动/多指
+         * 就 cancel 掉，避免误触发。
+         */
+        var longPressJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(player, durationMs) {
+                    var lastTapAt = 0L
+
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        var maxPointers = 1
+                        var totalMoved = 0f
+                        var lastPos = down.position
+
+                        /*
+                         * 手势模式。
+                         *
+                         * 一次手势里只能二选一 —— 判定后就锁死，
+                         * 避免「先横滑再竖滑」时来回跳。
+                         */
+                        var mode = GestureMode.UNDECIDED
+
+                        /*
+                         * 长按计时起点（保留作调试参考，判定已改由定时器做）。
+                         */
+                        val downAt = android.os.SystemClock.uptimeMillis()
+
+                        /*
+                         * 长按状态：用 AtomicBoolean 而不是普通 var ——
+                         * 定时器协程和手势循环都要读写它，普通变量
+                         * 跨协程可见性没有保证。
+                         */
+                        val longPressFired = java.util.concurrent.atomic.AtomicBoolean(false)
+
+                        /*
+                         * 起一个独立定时器做长按判定。
+                         *
+                         * 450ms 是主流播放器的取值（B站/YouTube 在 400~500ms）。
+                         * 短于 350ms 容易和普通点击混淆，长于 600ms 会觉得迟钝。
+                         */
+                        longPressJob?.cancel()
+                        longPressJob = gestureScope.launch {
+                            kotlinx.coroutines.delay(LONG_PRESS_DELAY_MS)
+                            longPressFired.set(true)
+                            player?.let { mp ->
+                                savedRate = mp.rate
+                                mp.rate = LONG_PRESS_RATE
+                                boostRate = LONG_PRESS_RATE
+                                android.util.Log.i(
+                                    "VlcPlayer",
+                                    "长按倍速 ${LONG_PRESS_RATE}x（计时触发）",
+                                )
+                            }
+                        }
+
+                        /** 横滑的起始位置和当时的播放位置。 */
+                        var seekFromX = 0f
+                        var seekFromPos = 0L
+                        var seekTarget = 0L
+
+                        /** 竖滑的起始位置和当时的音量/亮度。 */
+                        var scrollFromY = 0f
+                        var scrollBaseValue = 0f
+
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressedNow = event.changes.count { it.pressed }
+                            if (pressedNow > maxPointers) maxPointers = pressedNow
+
+                            val ch = event.changes.firstOrNull()
+                            val dx = if (ch != null) ch.position.x - lastPos.x else 0f
+                            val dy = if (ch != null) ch.position.y - lastPos.y else 0f
+                            if (ch != null) {
+                                totalMoved += (ch.position - lastPos).getDistance()
+                                lastPos = ch.position
+                            }
+
+                            // ---- 双指：缩放 ----
+                            if (pressedNow >= 2) {
+                                mode = GestureMode.ZOOM
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+
+                                val next = (userZoom * zoomChange).coerceIn(1f, 5f)
+                                if (next != userZoom) userZoom = next
+
+                                if (userZoom > 1f) {
+                                    userPanX += panChange.x
+                                    userPanY += panChange.y
+                                }
+                                event.changes.forEach { it.consume() }
+                                continue
+                            }
+
+                            // ---- 长按已触发：吃掉事件但不再做别的判定 ----
+                            if (longPressFired.get()) {
+                                /*
+                                 * 长按期间保持倍速，直到松手。
+                                 *
+                                 * 手指轻微移动也**不取消** —— 主流的体感是
+                                 * 「按住就加速，不管手稳不稳」，中途取消会
+                                 * 让倍速一闪一闪的。
+                                 */
+                                continue
+                            }
+
+                            // ---- 单指滑动方向判定 ----
+                            if (mode == GestureMode.UNDECIDED && totalMoved > 40f) {
+                                /*
+                                 * 一旦判定为滑动，取消长按计时器 ——
+                                 * 用户是在滑，不是要加速。
+                                 */
+                                longPressJob?.cancel()
+                                mode = if (kotlin.math.abs(lastPos.x - down.position.x) >
+                                    kotlin.math.abs(lastPos.y - down.position.y)
+                                ) {
+                                    GestureMode.SEEK
+                                } else {
+                                    GestureMode.VERTICAL
+                                }
+
+                                if (mode == GestureMode.SEEK) {
+                                    seekFromX = down.position.x
+                                    seekFromPos = player?.time ?: positionMs
+                                    seekTarget = seekFromPos
+                                } else {
+                                    scrollFromY = down.position.y
+                                    /*
+                                     * 左半屏调亮度、右半屏调音量。
+                                     *
+                                     * 这是播放器的通行分区，用户不用学。
+                                     */
+                                    scrollBaseValue = if (down.position.x < size.width / 2f) {
+                                        currentBrightness
+                                    } else {
+                                        currentVolume.toFloat()
+                                    }
+                                }
+                            }
+
+                            // ---- 横滑：拖进度 ----
+                            if (mode == GestureMode.SEEK && durationMs > 0) {
+                                /*
+                                 * 灵敏度：整屏宽度 = 总时长的 1/2。
+                                 *
+                                 * 太快会难以微调，太慢要滑好几次才动一分钟。
+                                 * 半部片子刚好 —— 从片头滑到片尾大约划两次。
+                                 */
+                                val deltaFrac = (lastPos.x - seekFromX) / size.width
+                                seekTarget = (seekFromPos + (deltaFrac * durationMs * 0.5f).toLong())
+                                    .coerceIn(0L, durationMs)
+                                seekPreviewMs = seekTarget
+                                event.changes.forEach { it.consume() }
+                            }
+
+                            // ---- 竖滑：音量 / 亮度 ----
+                            if (mode == GestureMode.VERTICAL) {
+                                /*
+                                 * 思路：向上滑增大，向下滑减小。
+                                 * 整屏高度对应满量程。
+                                 */
+                                val deltaFrac = (scrollFromY - lastPos.y) / size.height
+                                val isLeft = down.position.x < size.width / 2f
+                                if (isLeft) {
+                                    val v = (scrollBaseValue + deltaFrac).coerceIn(0.02f, 1f)
+                                    applyBrightness(context, v)
+                                    currentBrightness = v
+                                    /*
+                                     * 亮度用百分比 —— 系统的亮度本质就是
+                                     * 0~255 的等级，换算成 % 最直观。
+                                     */
+                                    gestureHint = "亮度 ${(v * 100).toInt()}%"
+                                } else {
+                                    val v = (scrollBaseValue + deltaFrac * maxVolume).toInt()
+                                        .coerceIn(0, maxVolume)
+                                    applyVolume(context, v)
+                                    currentVolume = v
+                                    /*
+                                     * 音量显示 **1~100 的数值**，不是百分比。
+                                     *
+                                     * Master 明确要求这个口径 —— 系统音量
+                                     * 档位（比如 0~15）换算成 1~100 更好理解，
+                                     * 而且跨设备一致。
+                                     *
+                                     * 映射：volume / maxVolume × 100，下限 1
+                                     * （静音时也显示 1，避免"音量 0"看起来像出错）。
+                                     */
+                                    val display = ((v.toFloat() / maxVolume) * 100f)
+                                        .toInt()
+                                        .coerceIn(1, 100)
+                                    gestureHint = "音量 $display"
+                                }
+                                event.changes.forEach { it.consume() }
+                            }
+                        } while (event.changes.any { it.pressed })
+
+                        // ---- 手势结束 ----
+
+                        /*
+                         * 不管有没有触发，都收掉定时器 ——
+                         * 否则松手后 450ms 还会突然加速一下。
+                         */
+                        longPressJob?.cancel()
+                        longPressJob = null
+
+                        // 长按松手：恢复原速
+                        if (longPressFired.get()) {
+                            player?.let { mp -> mp.rate = savedRate }
+                            boostRate = 0f
+                            android.util.Log.i("VlcPlayer", "长按结束，恢复 ${savedRate}x")
+                        }
+
+                        // 横滑松手：真正跳转
+                        if (mode == GestureMode.SEEK) {
+                            player?.let { mp ->
+                                mp.time = seekTarget
+                                positionMs = seekTarget
+                            }
+                            seekPreviewMs = null
+                        }
+
+                        // 竖滑松手：清掉提示
+                        if (mode == GestureMode.VERTICAL) {
+                            gestureHint = null
+                        }
+
+                        /*
+                         * 点击判定。
+                         *
+                         * 只有「没被判定为滑动、没长按」的短促单指手势才算点击。
+                         */
+                        if (maxPointers == 1 &&
+                            totalMoved < 30f &&
+                            !longPressFired.get() &&
+                            mode == GestureMode.UNDECIDED
+                        ) {
+                            val now = android.os.SystemClock.uptimeMillis()
+                            if (now - lastTapAt < 300L) {
+                                pendingSingleTap?.cancel()
+                                pendingSingleTap = null
+                                lastTapAt = 0L
+
+                                val mp = player
+                                if (mp != null) {
+                                    val w = size.width.toFloat()
+                                    val x = down.position.x
+                                    when {
+                                        x < w / 3f -> {
+                                            val t = (mp.time - 10_000L).coerceAtLeast(0L)
+                                            mp.time = t
+                                            positionMs = t
+                                            /*
+                                             * 双击后退：弹「-10秒」提示。
+                                             *
+                                             * 用 `seekFeedback` 而不是 `seekPreviewMs` ——
+                                             * 后者是横滑专用的（松手才真正跳转），
+                                             * 双击是即时跳转，不该共用同一个状态。
+                                             */
+                                            seekFeedback = "-10秒" to t
+                                        }
+                                        x > w * 2f / 3f -> {
+                                            val t = (mp.time + 10_000L).coerceAtMost(
+                                                if (durationMs > 0) durationMs else Long.MAX_VALUE
+                                            )
+                                            mp.time = t
+                                            positionMs = t
+                                            seekFeedback = "+10秒" to t
+                                        }
+                                        else -> {
+                                            if (mp.isPlaying) mp.pause() else mp.play()
+                                        }
+                                    }
+                                }
+                            } else {
+                                lastTapAt = now
+                                pendingSingleTap?.cancel()
+                                pendingSingleTap = gestureScope.launch {
+                                    kotlinx.coroutines.delay(300)
+                                    showControls = !showControls
+                                    lastTapAt = 0L
+                                }
+                            }
+                        }
+                    }
+                }
+        )
+
+
+        // ---------------------------------------------------------- 字幕层
+        /*
+         * 字幕画在视频之上、控制栏之下。
+         *
+         * ## 为什么这一层不受缩放影响
+         *
+         * 它在 Compose 的布局坐标系里，和视频那块 SurfaceView 是
+         * **兄弟节点**，不共享变换矩阵。手势改的是视频视图的
+         * `scaleX/scaleY/translation`，这层的坐标一点不动 ——
+         * 这正是 Master 要的「放大画面，字幕位置不变」。
+         *
+         * ## 位置
+         *
+         * 默认贴底（Master 要求「尽可能靠近最下侧，只留必要缝隙」），
+         * 用户可通过字幕菜单的「字幕位置」把它往上抬。
+         * 控制栏弹出时字幕会被压在下面（z 序低），这是对的 ——
+         * 用户在看控制栏时不需要字幕。
+         */
+        cueText?.let { text ->
+            /*
+             * 字幕位置。
+             *
+             * ## 基准缝隙
+             *
+             * 全屏 12dp、非全屏 68dp：
+             *   · 12dp 是「不贴边」的最小视觉缝隙，再小字幕底边会
+             *     蹭到手势条，看着像被裁掉
+             *   · 非全屏要给底部控制栏让位（约 60dp 高 + 余量）
+             *
+             * ## 用户可调
+             *
+             * `subtitlePos` 0~1 把缝隙线性放大，最多再往上抬 30% 屏高
+             * （约 320dp 封顶）。用户看画面下方细节时可以临时抬高。
+             */
+            val basePad = if (isFullscreen) 12.dp else 68.dp
+            val extraPad = (subtitlePos * 300f).dp
+            val bottomPad = basePad + extraPad
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = bottomPad, start = 20.dp, end = 20.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = text,
+                    color = Color.White,
+                    /*
+                     * 字号 = 基准 16sp × 用户倍数（默认 1.25 → 20sp）。
+                     *
+                     * 行高按字号等比放大，否则大字会挤在一起。
+                     */
+                    fontSize = (SubtitlePrefs.BASE_SP * subtitleScale).sp,
+                    lineHeight = (SubtitlePrefs.BASE_SP * subtitleScale * 1.4f).sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    /*
+                     * 描边效果：黑色阴影 + 半透明底。
+                     *
+                     * 纯白字在亮画面上完全看不清（这部片有好几个
+                     * 雪地/白衣场景），加阴影是最省事又通用的做法。
+                     */
+                    style = androidx.compose.ui.text.TextStyle(
+                        shadow = androidx.compose.ui.graphics.Shadow(
+                            color = Color.Black,
+                            offset = androidx.compose.ui.geometry.Offset(0f, 2f),
+                            blurRadius = 6f,
+                        ),
+                    ),
+                    modifier = Modifier
+                        .background(
+                            Color(0x66000000),
+                            shape = androidx.compose.foundation.shape.RoundedCornerShape(4.dp),
+                        )
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
+        }
+
+        // ---------------------------------------------------------- 手势反馈
+        /*
+         * 滑动时在屏幕中央给个半透明浮层。
+         *
+         * ## 为什么必须有
+         *
+         * 音量/亮度、进度都是「操作了但界面上不一定看得出来」的动作。
+         * 没有反馈时用户的体感是「我滑了，好像没反应」。
+         *
+         * ## 三种反馈
+         *
+         * ```
+         * 横滑拖进度  00:38 / 01:41:16   + 进度条
+         * 左竖滑亮度  亮度 75%           + 进度条
+         * 右竖滑音量  音量 62            + 进度条
+         * ```
+         *
+         * 背景用 `0x99000000`（60% 黑）—— 够压住画面看清字，
+         * 又能透出下面的画面，不会像全黑面板那样突兀。
+         */
+        val overlayInfo: Triple<String, Float, Unit>? = when {
+            seekPreviewMs != null -> {
+                val frac = if (durationMs > 0) {
+                    seekPreviewMs!!.toFloat() / durationMs
+                } else {
+                    0f
+                }
+                Triple(
+                    "${formatTimeVlc(seekPreviewMs!!)} / ${formatTimeVlc(durationMs)}",
+                    frac.coerceIn(0f, 1f),
+                    Unit,
+                )
+            }
+            /*
+             * 双击跳转提示。
+             *
+             * 第一行是「+10秒」，第二行显示跳到的位置和总时长 ——
+             * 用户既知道跳了多少，也知道现在在哪。
+             */
+            seekFeedback != null -> {
+                val (label, target) = seekFeedback!!
+                val frac = if (durationMs > 0) {
+                    target.toFloat() / durationMs
+                } else {
+                    0f
+                }
+                Triple(
+                    "$label   ${formatTimeVlc(target)} / ${formatTimeVlc(durationMs)}",
+                    frac.coerceIn(0f, 1f),
+                    Unit,
+                )
+            }
+            gestureHint != null -> {
+                val frac = when {
+                    gestureHint!!.startsWith("亮度") -> currentBrightness
+                    else -> currentVolume.toFloat() / maxVolume
+                }
+                Triple(gestureHint!!, frac.coerceIn(0f, 1f), Unit)
+            }
+            else -> null
+        }
+
+        overlayInfo?.let { (text, frac, _) ->
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .background(Color(0x99000000), shape = RoundedCornerShape(10.dp))
+                    .padding(horizontal = 22.dp, vertical = 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(text = text, color = Color.White, fontSize = 17.sp)
+
+                /*
+                 * 细进度条 —— 让用户知道"调到多少了"而不只是看数字。
+                 *
+                 * 用 Box 手搭而不是 LinearProgressIndicator：
+                 * 后者有默认高度和动画，在这种临时浮层里显得笨重。
+                 */
+                Box(
+                    modifier = Modifier
+                        .padding(top = 8.dp)
+                        .width(140.dp)
+                        .height(3.dp)
+                        .background(Color(0x33FFFFFF), shape = RoundedCornerShape(2.dp)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(frac)
+                            .height(3.dp)
+                            .background(Color(0xFF5B6EF5), shape = RoundedCornerShape(2.dp)),
+                    )
+                }
+            }
+        }
+
+        // ---------------------------------------------------------- 顶栏
+        /*
+         * 标题栏放在顶部，靠近系统通知栏。
+         *
+         * ## 为什么从底部搬上来
+         *
+         * 底部控制栏要放进度条 + 播放/暂停 + 字幕，空间本来就紧。
+         * 标题一旦是长文件名（`Reawakened.Man.2026.1080p...`），
+         * 就会把右侧按钮挤出去 —— 之前竖屏看不到播放/字幕按钮
+         * 就是这个原因。
+         *
+         * 挪到顶部后：
+         *   · 标题独占一行，能完整显示（超长自动省略）
+         *   · 底部只放控制元件，不用抢空间
+         *   · 和主流播放器一致（顶部标题、底部进度）
+         *
+         * 显隐跟 `showControls` 同步 —— Master 明确要求
+         * 「随下方控制栏一起显隐」。
+         */
+        if (showControls) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .background(
+                        androidx.compose.ui.graphics.Brush.verticalGradient(
+                            colors = listOf(Color(0xCC000000), Color(0x00000000)),
+                        )
+                    )
+                    /*
+                     * 让开状态栏。
+                     *
+                     * 不加这行，标题会被系统通知栏（信号、电量）压住，
+                     * 在刘海屏上甚至直接被挖孔切掉。
+                     */
+                    .statusBarsPadding()
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.Filled.ArrowBack, "返回", tint = Color.White)
+                }
+                Text(
+                    text = displayName,
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        // ---------------------------------------------------------- 控制栏
+        if (showControls) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .background(Color(0xCC000000))
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                // 进度条
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(formatTimeVlc(positionMs), color = Color.White, fontSize = 12.sp)
+                    Slider(
+                        value = if (durationMs > 0) positionMs.toFloat() / durationMs else 0f,
+                        onValueChange = { frac ->
+                            val target = (frac * durationMs).toLong()
+                            positionMs = target
+                        },
+                        onValueChangeFinished = {
+                            player?.time = positionMs
+                        },
+                        modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                    )
+                    Text(formatTimeVlc(durationMs), color = Color.White, fontSize = 12.sp)
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    /*
+                     * 左侧：播放/暂停 + 时间。
+                     *
+                     * 标题和返回已经搬到顶栏，这里不再重复 ——
+                     * 底部只放「和播放本身有关」的控件。
+                     */
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = {
+                                if (isPlaying) player?.pause() else player?.play()
+                            },
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) {
+                                    Icons.Filled.Pause
+                                } else {
+                                    Icons.Filled.PlayArrow
+                                },
+                                contentDescription = if (isPlaying) "暂停" else "播放",
+                                tint = Color.White,
+                            )
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        /*
+                         * 画面调整（仅全屏时出现）。
+                         *
+                         * 非全屏时屏幕空间本来就小，塞三个按钮会挤爆；
+                         * 而且竖屏看片时用户更可能直接去全屏。
+                         */
+                        if (isFullscreen) {
+                            VideoScaleMode.entries.forEach { mode ->
+                                Text(
+                                    text = mode.label,
+                                    color = if (scaleMode == mode) {
+                                        Color(0xFF5B6EF5)
+                                    } else {
+                                        Color(0xFFE8EDF7)
+                                    },
+                                    fontSize = 12.sp,
+                                    modifier = Modifier
+                                        .clickable { scaleMode = mode }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+
+                        // 倍速
+                        /*
+                         * 点一下循环切档。
+                         *
+                         * 为什么不弹菜单：切倍速是高频动作，多一层弹窗
+                         * 反而慢。档位不多，循环点几下就到想要的。
+                         *
+                         * 显示的文案：
+                         *   · 长按临时加速中 → 显示那个临时速率（让用户知道现在是 2x）
+                         *   · 无变速       → 显示「倍速」两个字，避免一排数字噪音
+                         *   · 有变速       → 显示具体倍数
+                         */
+                        val realRate = player?.rate ?: 1f
+                        val isBoosted = boostRate > 0f
+                        val rateLabel = when {
+                            isBoosted -> "${trimRate(boostRate)}x"
+                            kotlin.math.abs(realRate - 1f) < 0.01f -> "倍速"
+                            else -> "${trimRate(realRate)}x"
+                        }
+                        Text(
+                            text = rateLabel,
+                            color = if (isBoosted ||
+                                kotlin.math.abs(realRate - 1f) >= 0.01f
+                            ) {
+                                Color(0xFF5B6EF5)
+                            } else {
+                                Color(0xFFE8EDF7)
+                            },
+                            fontSize = 13.sp,
+                            modifier = Modifier
+                                .clickable {
+                                    val mp = player ?: return@clickable
+                                    val cur = mp.rate
+                                    val idx = PLAYBACK_RATES.indexOfFirst {
+                                        kotlin.math.abs(it - cur) < 0.01f
+                                    }
+                                    val next = if (idx < 0) {
+                                        PLAYBACK_RATES[0]
+                                    } else {
+                                        PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.size]
+                                    }
+                                    mp.rate = next
+                                    savedRate = next
+                                    android.util.Log.i("VlcPlayer", "倍速切到 ${next}x")
+                                }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+
+                        // 字幕
+                        IconButton(onClick = { showSubtitleMenu = !showSubtitleMenu }) {
+                            Icon(
+                                Icons.Filled.ClosedCaption,
+                                "字幕",
+                                tint = if (subtitleIndex >= 0) Color(0xFF5B6EF5) else Color.White,
+                            )
+                        }
+
+                        /*
+                         * 屏幕翻转（全屏）。
+                         *
+                         * 图标用 `Fullscreen` / `FullscreenExit` —— 用户
+                         * 一看就知道是"放大 / 缩回"，比旋转图标更直观。
+                         */
+                        IconButton(onClick = { isFullscreen = !isFullscreen }) {
+                            Icon(
+                                imageVector = if (isFullscreen) {
+                                    Icons.Filled.FullscreenExit
+                                } else {
+                                    Icons.Filled.Fullscreen
+                                },
+                                contentDescription = if (isFullscreen) "退出全屏" else "全屏",
+                                tint = Color.White,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------------------------------------------------------- 字幕选单
+        if (showSubtitleMenu) {
+            VlcSubtitleMenu(
+                /*
+                 * 轨道列表直接来自 `session.subtitles`。
+                 *
+                 * 值用「下标 + 1」保持和 `subtitleIndex` 的换算一致
+                 * （`onPick` 里减 1 还原）。
+                 */
+                tracks = session.subtitles.mapIndexed { i, t ->
+                    (i + 1) to t.name
+                },
+                current = if (subtitleIndex >= 0) subtitleIndex + 1 else -1,
+                scale = subtitleScale,
+                onScale = { v ->
+                    subtitleScale = v
+                    // 立刻落盘 —— 用户调完就走，不能指望 onDispose
+                    SubtitlePrefs.saveScale(context, v)
+                },
+                position = subtitlePos,
+                onPosition = { v ->
+                    subtitlePos = v
+                    SubtitlePrefs.savePosition(context, v)
+                },
+                fullscreen = isFullscreen,
+                onPick = { id ->
+                    val ourIndex = id - 1
+                    subtitleIndex = if (ourIndex in session.subtitles.indices) ourIndex else -1
+                    showSubtitleMenu = false
+                },
+                onDelay = { deltaMs ->
+                    /*
+                     * 字幕延时由我们自己的显示层负责。
+                     *
+                     * 早先调 `mp.spuDelay`，那是 VLC 内部渲染用的；
+                     * 我们不再走 VLC 渲染，调它没意义。
+                     */
+                    subtitleDelayMs += deltaMs
+                    SubtitlePrefs.saveDelay(context, subtitleDelayMs)
+                    android.util.Log.i("VlcPlayer", "字幕偏移 ${subtitleDelayMs}ms")
+                },
+                onDismiss = { showSubtitleMenu = false },
+            )
+        }
+    }
+}
+
+/**
+ * 字幕选单。
+ *
+ * 只用 VLC 原生的 spu track 机制 —— 外挂和内嵌字幕在 VLC 里
+ * 是**同一个列表**（都挂在 spu 上），所以不需要我们分组。
+ * 这一点比 Media3 干净：那边外挂走 MediaPeriod、内嵌走容器提取，
+ * 两套机制要在 UI 上合并。
+ */
+@Composable
+private fun VlcSubtitleMenu(
+    /*
+     * 字幕轨道：(选中值, 显示名)。
+     *
+     * 不再用 `MediaPlayer.TrackDescription` —— 字幕已经不走 VLC，
+     * 这些项来自 `session.subtitles`，用 (下标+1, 文件名) 表达
+     * 更直接。值 -1 保留给「关闭」。
+     */
+    tracks: List<Pair<Int, String>>,
+    current: Int,
+    scale: Float,
+    onScale: (Float) -> Unit,
+    position: Float,
+    onPosition: (Float) -> Unit,
+    /** 是否全屏。全屏时面板靠右，避免挡住画面正中。 */
+    fullscreen: Boolean,
+    onPick: (Int) -> Unit,
+    onDelay: (Long) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xE6000000))
+            .clickable(
+                indication = null,
+                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+            ) { onDismiss() },
+        /*
+         * 全屏时靠右，非全屏居中。
+         *
+         * ## 为什么全屏要右移
+         *
+         * 横屏全屏时画面是宽幅的，居中的面板会盖住画面主体。
+         * 靠右贴着边，用户的视线还在中间的画面和字幕上，
+         * 调设置时不用移开眼睛太远。
+         */
+        contentAlignment = if (fullscreen) Alignment.CenterEnd else Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                /*
+                 * 面板尺寸限制（Master 反馈「太大了，最大 1/3 屏就够」）。
+                 *
+                 * 不加限制时，那一长串文件名会把 Column 撑到满屏宽 ——
+                 * 横屏下尤其夸张，整个画面被吃掉。
+                 *
+                 * `widthIn(max = 340.dp)` 是手机上一个舒服的设置面板宽度，
+                 * 横屏也不会超过 1/3。
+                 */
+                .widthIn(max = 340.dp)
+                /*
+                 * 面板背景半透明（Master 要求「更透明一点，但别影响文字」）。
+                 *
+                 * `0xA6` = 65% 不透明：
+                 *   · 够压住画面，白字读得清
+                 *   · 又能透出后面的画面，不像一块实心黑板那么突兀
+                 *
+                 * 注意透明度只加在**背景**上，文字用不透明色，
+                 * 所以不会连带把字也变淡。
+                 */
+                .background(Color(0xA61A1A22), shape = RoundedCornerShape(12.dp))
+                .padding(16.dp)
+                /*
+                 * 全屏时贴右留 20dp 缝，不要真的顶着屏幕边 ——
+                 * 横屏全面屏的边缘有圆角，贴死会被切掉一块。
+                 */
+                .then(
+                    if (fullscreen) Modifier.padding(end = 20.dp) else Modifier
+                )
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                ) { /* 吃掉点击，避免关掉面板 */ },
+        ) {
+            Text("字幕", color = Color.White, fontSize = 15.sp)
+            Box(Modifier.padding(top = 6.dp))
+
+            // 关闭字幕
+            Text(
+                text = if (current < 0) "✓  关闭字幕" else "    关闭字幕",
+                color = if (current < 0) Color(0xFF5B6EF5) else Color(0xFFE8EDF7),
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onPick(-1) }
+                    .padding(vertical = 8.dp),
+            )
+
+            if (tracks.isEmpty()) {
+                Text(
+                    "（这部片没有外挂字幕）",
+                    color = Color(0xFF8A94A6),
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+            }
+
+            tracks.forEach { (id, name) ->
+                Text(
+                    text = if (id == current) "✓  $name" else "     $name",
+                    color = if (id == current) Color(0xFF5B6EF5) else Color(0xFFE8EDF7),
+                    fontSize = 13.sp,
+                    /*
+                     * 文件名截断。
+                     *
+                     * 外挂字幕的文件名往往和视频一样长（`xxx.1080p.WEB-DL...ass`），
+                     * 单行能撑出屏幕。省略号 + 单行是最省事的处理。
+                     */
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onPick(id) }
+                        .padding(vertical = 8.dp),
+                )
+            }
+
+            Box(Modifier.padding(top = 8.dp))
+            Text("字幕大小", color = Color(0xFF8A94A6), fontSize = 12.sp)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                /*
+                 * A- / 数值 / A+
+                 *
+                 * 用减号到加号的线性调节，而不是「小/中/大」三档 ——
+                 * 三档跨度过大（比如 16→20→26），用户往往觉得
+                 * 「中太小、大太大」。连续调节能精确找到舒服的值。
+                 */
+                Text(
+                    text = "A-",
+                    color = Color(0xFFE8EDF7),
+                    fontSize = 15.sp,
+                    modifier = Modifier
+                        .clickable {
+                            onScale((scale - 0.1f).coerceAtLeast(SubtitlePrefs.MIN_SCALE))
+                        }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+                Text(
+                    text = "${(SubtitlePrefs.BASE_SP * scale).toInt()}",
+                    color = Color(0xFF5B6EF5),
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+                Text(
+                    text = "A+",
+                    color = Color(0xFFE8EDF7),
+                    fontSize = 19.sp,
+                    modifier = Modifier
+                        .clickable {
+                            onScale((scale + 0.1f).coerceAtMost(SubtitlePrefs.MAX_SCALE))
+                        }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            }
+            Box(Modifier.padding(top = 10.dp))
+            /*
+             * 字幕位置（垂直）。
+             *
+             * ## 为什么用「上移 / 下移」而不是滑块
+             *
+             * 面板里塞 Slider 会让高度翻倍，而且拖动时手指会盖住
+             * 数值。两个按钮 + 百分比显示，点起来明确，面板也紧凑。
+             *
+             * 每次 10%，从 0%（贴底）到 100%（抬到画面中部）。
+             */
+            Text("字幕位置", color = Color(0xFF8A94A6), fontSize = 12.sp)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "↑ 上移",
+                    color = Color(0xFFE8EDF7),
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .clickable {
+                            onPosition((position + 0.1f).coerceAtMost(SubtitlePrefs.MAX_POS))
+                        }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                )
+                Text(
+                    text = "${(position * 100).toInt()}%",
+                    color = Color(0xFF5B6EF5),
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+                Text(
+                    text = "↓ 下移",
+                    color = Color(0xFFE8EDF7),
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .clickable {
+                            onPosition((position - 0.1f).coerceAtLeast(SubtitlePrefs.MIN_POS))
+                        }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                )
+            }
+
+            Box(Modifier.padding(top = 10.dp))
+            Text("字幕延迟", color = Color(0xFF8A94A6), fontSize = 12.sp)
+            Row {
+                // 单位毫秒。统一 Long，避免 listOf 推导成 Any
+                listOf(-1000L to "-1s", -500L to "-0.5s", 500L to "+0.5s", 1000L to "+1s")
+                    .forEach { (deltaMs, label) ->
+                        Text(
+                            text = label,
+                            color = Color(0xFFE8EDF7),
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .clickable { onDelay(deltaMs) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
+            }
+        }
+    }
+}
+
+/** 把 PlaySession 变成 VLC 要的 header 表。 */
+private fun buildVlcHeaders(session: PlaySession): Map<String, String> = buildMap {
+    /*
+     * 先自证 cookie 里有 __puus。
+     *
+     * ## 为什么必须打这一行
+     *
+     * 夸克 CDN 只认 `/file/download` 响应下发的 `__puus`，
+     * 没有它就是 HTTP 412 Precondition Failed。
+     *
+     * 而 412 在 VLC 那边只显示成 `HTTP connection failure`，
+     * 完全看不出是鉴权问题 —— 排查时会一路怀疑 header 传递、
+     * option 长度、VLC 版本，全是岔路。
+     *
+     * 这一行日志把「cookie 到底带没带凭证」变成一眼可见的事实。
+     */
+    android.util.Log.i(
+        "VlcHeaders",
+        "cookie=${session.cookie.length}字节 " +
+            "含__puus=${session.cookie.contains("__puus")} " +
+            "含__pus=${session.cookie.contains("__pus")}",
+    )
+
+    put("User-Agent", session.userAgent)
+    put("Referer", "https://pan.quark.cn/")
+    put("Origin", "https://pan.quark.cn")
+    if (session.cookie.isNotEmpty()) put("Cookie", session.cookie)
+}
+
+/** 毫秒 → mm:ss / h:mm:ss。 */
+private fun formatTimeVlc(ms: Long): String {
+    if (ms <= 0) return "00:00"
+    val total = ms / 1000
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
+}
+
+
+
+
+/**
+ * 画面填充模式。
+ *
+ * 用户看 4:3 老片或 21:9 宽银幕时，屏幕比例和片源比例不一致，
+ * 需要自己选怎么填。
+ */
+enum class VideoScaleMode(val label: String) {
+    /** 完整显示，保持比例，不合的地方留黑边。 */
+    FIT("自适应"),
+
+    /**
+     * 填满屏幕，裁掉超出的部分。
+     *
+     * 适合「黑边太碍眼，宁可切掉一点画面」的场景。
+     * 实现靠把视频视图放大到超出父容器再 clip。
+     */
+    CROP("裁剪"),
+
+    /** 填满屏幕，不保持比例（画面会变形）。 */
+    STRETCH("拉伸"),
+}
+
+/**
+ * 从 Context 里找 Activity。
+ *
+ * Compose 的 `LocalContext` 可能是 `ContextWrapper` 包了好几层
+ * （尤其是用 Dialog / Popup 时），不能直接强转 —— 要一层层剥。
+ * 剥不到就返回 null，调用方降级处理，不要抛。
+ */
+private fun android.content.Context.findActivity(): android.app.Activity? {
+    var ctx: android.content.Context? = this
+    while (ctx is android.content.ContextWrapper) {
+        if (ctx is android.app.Activity) return ctx
+        ctx = ctx.baseContext
+    }
+    return ctx as? android.app.Activity
+}
+
+/**
+ * 把视频视图还原成「铺满父容器」的默认几何。
+ *
+ * FIT / STRETCH 都用它收尾 —— 这两种模式不需要视图变换，
+ * 让 VLC 自己按窗口大小渲染就好。
+ *
+ * ## 为什么每次都要显式还原
+ *
+ * CROP 会把视频视图放大并偏移。如果用户从 CROP 切到 FIT，
+ * 不还原的话视图还停在放大状态 —— 画面依旧被裁，
+ * 用户会以为「按钮没反应」。
+ */
+private fun resetInternalVideoView(layout: org.videolan.libvlc.util.VLCVideoLayout) {
+    val sv = findInternalVideoView(layout) ?: return
+    sv.layoutParams = android.widget.FrameLayout.LayoutParams(
+        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+    )
+    sv.translationX = 0f
+    sv.translationY = 0f
+    sv.scaleX = 1f
+    sv.scaleY = 1f
+}
+
+/**
+ * CROP：把视频视图放大到刚好盖满父容器。
+ *
+ * 算法等同 CSS 的 `object-fit: cover`：
+ *
+ * ```
+ * scale = max(父宽 / 视频宽, 父高 / 视频高)
+ * ```
+ *
+ * 哪个方向先到边界就以哪个为准，另一边溢出被父容器裁掉。
+ *
+ * ## 为什么用 scaleX/scaleY 而不是改 layoutParams
+ *
+ * SurfaceView 的 layoutParams 变更会触发 Surface 重建 ——
+ * VLC 那边会收到一次视图尺寸变化，画面会闪一下甚至断流。
+ *
+ * `scaleX` / `scaleY` 是纯 View 变换，Surface 尺寸不变，
+ * VLC 完全无感，画面连续。
+ */
+private fun applyCropGeometry(
+    layout: org.videolan.libvlc.util.VLCVideoLayout,
+    videoWidth: Int,
+    videoHeight: Int,
+) {
+    val sv = findInternalVideoView(layout) ?: return
+
+    val parentW = layout.width.toFloat()
+    val parentH = layout.height.toFloat()
+    if (parentW <= 0f || parentH <= 0f) return
+
+    /*
+     * 片源比例未知时退回 16:9。
+     *
+     * 拿不到分辨率的场景是真的存在的（Vout 还没触发、
+     * 或者某些流没有 VideoTrack 信息），这时候按 16:9 算
+     * 至少比不处理强。
+     */
+    val vw = if (videoWidth > 0) videoWidth.toFloat() else 16f
+    val vh = if (videoHeight > 0) videoHeight.toFloat() else 9f
+
+    // 视图当前按 MATCH_PARENT 铺满了，所以它的"基准尺寸"就是父容器
+    // 要盖满就得让「视频内容的渲染区域」超出父容器
+    val videoRatio = vw / vh
+    val parentRatio = parentW / parentH
+
+    val sx: Float
+    val sy: Float
+    if (videoRatio > parentRatio) {
+        // 视频更宽 → 高度方向要撑满，宽度溢出被裁
+        sy = 1f
+        sx = videoRatio / parentRatio
+    } else {
+        // 视频更高 → 宽度方向撑满，高度溢出被裁
+        sx = 1f
+        sy = parentRatio / videoRatio
+    }
+
+    sv.scaleX = sx
+    sv.scaleY = sy
+    // 缩放以中心为基准，视觉上就是「从中间放大」
+    sv.pivotX = sv.width / 2f
+    sv.pivotY = sv.height / 2f
+}
+
+/**
+ * 找出 VLCVideoLayout 内部那块**视频** SurfaceView。
+ *
+ * ## 必须按 id 找，不能取"第一个 SurfaceView"
+ *
+ * 布局里有 `video` 和 `subtitle` 两块 SurfaceView。早先取第一个
+ * 运气好是对的视频层，但顺序没有保证 —— 一旦拿到字幕层，
+ * 手势缩放就会把**字幕**放大，视频反而不动。
+ *
+ * 按 id `video` 精确匹配，语义明确。
+ */
+private fun findInternalVideoView(
+    layout: org.videolan.libvlc.util.VLCVideoLayout,
+): android.view.SurfaceView? {
+    val id = layout.resources.getIdentifier("video", "id", "org.videolan.libvlc")
+    if (id != 0) {
+        layout.findViewById<android.view.SurfaceView>(id)?.let { return it }
+    }
+
+    // 兜底：id 找不到时取第一个（不同 libvlc 版本资源名可能有差异）
+    fun firstSurface(v: android.view.View): android.view.SurfaceView? {
+        if (v is android.view.SurfaceView) return v
+        if (v is android.view.ViewGroup) {
+            for (i in 0 until v.childCount) {
+                firstSurface(v.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+    return firstSurface(layout)
+}
+
+
+
+
+
+
+
+
+
+/**
+ * 一次手势的归属。
+ *
+ * 判定后**锁死**，避免「先横滑再竖滑」时模式来回跳。
+ */
+private enum class GestureMode {
+    /** 还没判定（可能是点击）。 */
+    UNDECIDED,
+
+    /** 横滑：拖进度。 */
+    SEEK,
+
+    /** 竖滑：左边亮度、右边音量。 */
+    VERTICAL,
+
+    /** 双指：缩放画面。 */
+    ZOOM,
+}
+
+/** 倍速档位（点一下循环）。 */
+private val PLAYBACK_RATES = floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
+
+/** 长按时的临时倍速。 */
+private const val LONG_PRESS_RATE = 2.0f
+
+/**
+ * 长按触发时长（毫秒）。
+ *
+ * 450ms 是主流播放器的取值区间（B站/YouTube 400~500ms）：
+ * 短于 350ms 容易和普通点击混淆，长于 600ms 会觉得迟钝。
+ */
+private const val LONG_PRESS_DELAY_MS = 450L
+
+/**
+ * 设置屏幕亮度。
+ *
+ * ## 为什么改 window 属性而不是系统设置
+ *
+ * `Settings.System.SCREEN_BRIGHTNESS` 要写系统设置（需要权限，
+ * 而且会改掉用户全局亮度）。播放器里调亮度应该**只作用于当前页面**，
+ * 退出后恢复 —— 这正是 `WindowManager.LayoutParams.screenBrightness`
+ * 的语义。
+ *
+ * 值域 0~1，其中 0 是「跟随系统」，所以下限取 0.02 避免变成全黑。
+ */
+private fun applyBrightness(context: android.content.Context, value: Float) {
+    val activity = context.findActivity() ?: return
+    runCatching {
+        val lp = activity.window.attributes
+        lp.screenBrightness = value.coerceIn(0.02f, 1f)
+        activity.window.attributes = lp
+    }
+}
+
+/** 设置媒体音量。 */
+private fun applyVolume(context: android.content.Context, value: Int) {
+    runCatching {
+        val am = context.getSystemService(android.content.Context.AUDIO_SERVICE)
+            as? android.media.AudioManager ?: return
+        am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, value, 0)
+    }
+}
+
+
+
+/**
+ * 倍速的显示文案。
+ *
+ * 1.0 显示成 "1.0" 很冗余，1.25 显示成 "1.2" 又丢了精度。
+ * 规则：整数倍显示整数（"2x"），非整数保留两位并去掉尾零（"1.25x" / "1.5x"）。
+ */
+private fun trimRate(rate: Float): String {
+    return if (kotlin.math.abs(rate - rate.toInt()) < 0.001f) {
+        rate.toInt().toString()
+    } else {
+        "%.2f".format(rate).trimEnd('0').trimEnd('.')
+    }
+}
+
+

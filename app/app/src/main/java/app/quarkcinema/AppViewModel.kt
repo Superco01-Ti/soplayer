@@ -165,6 +165,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 现在按返回键，App 内部还有没有退路？
+     *
+     * ## 为什么单独一个方法
+     *
+     * [onBackPressed] 会**真的执行**回退动作，不能拿它来「探路」。
+     * UI 需要在不产生副作用的前提下知道「该不该拦截返回键」，
+     * 所以把判据抽出来。
+     *
+     * 返回值直接决定 `BackHandler(enabled = ...)`：
+     *   · true  → 拦截，调用 onBackPressed 逐级后退
+     *   · false → 不拦截，交给系统退出 App
+     *
+     * 判据必须与 [onBackPressed] 完全一致 —— 两边不一致就会出现
+     * 「拦截了但什么都没退」（卡住）或「没拦截却在中间页退出」（丢状态）。
+     */
+    fun canGoBack(): Boolean {
+        val current = screen
+
+        // 子目录还有层级可退
+        val crumbs = crumbsOf(current)
+        if (crumbs != null && crumbs.isNotEmpty()) return true
+
+        // 搜索页是根，没有退路
+        return when (current) {
+            is Screen.Search -> false
+            is Screen.Files, is Screen.Drive, is Screen.Play -> true
+        }
+    }
+
     // ---------------------------------------------------------------- 搜索
 
     var keyword by mutableStateOf("")

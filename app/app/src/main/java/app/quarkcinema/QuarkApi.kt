@@ -168,9 +168,63 @@ class QuarkApi(
         sortEntries(entries)
     }
 
+    /**
+     * 查一个文件所在目录的**其它条目**。
+     *
+     * ## 为什么需要
+     *
+     * 字幕是靠「同目录文件名匹配」找到的。从列表点进去时有 `siblings`，
+     * 但深链（`playFid`）只有一个 fid —— 没有目录清单就找不到字幕，
+     * 表现就是「深链进播放页永远没有字幕」。
+     *
+     * 这里用两次请求补上：
+     *   ① `/file/info?fid=` → 拿到 `pdir_fid`（父目录）和 `file_name`
+     *   ② `/file/sort?pdir_fid=` → 该目录下的所有条目
+     *
+     * ## 失败返回空列表
+     *
+     * 字幕是锦上添花，查不到就不查 —— 不能让播放失败。
+     */
+    suspend fun siblingsOf(cookie: String, fid: String): List<DriveEntry> =
+        withContext(Dispatchers.IO) {
+            try {
+                val info = driveJson(
+                    cookie = cookie,
+                    path = "/file/info",
+                    query = mapOf("fid" to fid),
+                )
+                val data = info.optJSONObject("data") ?: return@withContext emptyList()
+                val pdirFid = data.optString("pdir_fid")
+                if (pdirFid.isEmpty()) return@withContext emptyList()
+
+                listDrive(cookie, pdirFid)
+            } catch (e: Exception) {
+                Log.w(TAG, "查同目录条目失败（不影响播放）：${e.message}")
+                emptyList()
+            }
+        }
+
+    /**
+     * 查一个文件的文件名。
+     *
+     * 深链只有 fid，字幕匹配需要文件名（拿它去掉扩展名当 base）。
+     */
+    suspend fun fileNameOf(cookie: String, fid: String): String =
+        withContext(Dispatchers.IO) {
+            try {
+                val info = driveJson(
+                    cookie = cookie,
+                    path = "/file/info",
+                    query = mapOf("fid" to fid),
+                )
+                info.optJSONObject("data")?.optString("file_name").orEmpty()
+            } catch (e: Exception) {
+                ""
+            }
+        }
+
     /** 目录优先、再按名称排，符合文件管理器的习惯。 */
-    private fun sortEntries(input: List<DriveEntry>): List<DriveEntry> =
-        input.sortedWith(
+    private fun sortEntries(input: List<DriveEntry>): List<DriveEntry> =        input.sortedWith(
             compareByDescending<DriveEntry> { it.isDir }.thenBy { it.name }
         )
 
@@ -240,13 +294,58 @@ class QuarkApi(
     ): List<SubtitleTrack> = withContext(Dispatchers.IO) {
         val videoBase = videoName.substringBeforeLast('.', videoName)
 
-        val matched = siblings
-            .filter { it.isSubtitle && isSubtitleFor(videoBase, it.baseName) }
+        /*
+         * 诊断日志：字幕匹配是「静默跳过」的设计（失败不阻断播放），
+         * 代价是出错时完全看不出卡在哪一步。
+         *
+         * 这三行分别对应三个环节，缺哪个就能定位到哪：
+         *   ① siblings 里有没有字幕文件
+         *   ② 名字匹配有没有通过
+         *   ③ 下载+转码有没有成功
+         */
+        val subCandidates = siblings.filter { it.isSubtitle }
+        Log.i(
+            TAG,
+            "字幕匹配：视频='$videoBase' 同目录字幕=${subCandidates.size} " +
+                "总条目=${siblings.size}",
+        )
+        subCandidates.forEach {
+            Log.i(TAG, "  候选 '${it.baseName}' 匹配=${isSubtitleFor(videoBase, it.baseName)}")
+        }
+
+        val matched = subCandidates
+            .filter { isSubtitleFor(videoBase, it.baseName) }
+            /*
+             * 排个序再取前 3 条。
+             *
+             * ## 顺序为什么重要
+             *
+             * 第一条会被标成「默认选中」（见 PlayerScreen 的注释），
+             * 所以第一个位置决定用户打开就看到哪条字幕。
+             *
+             * ASS 优先于 SRT：ASS 能表达字体、颜色、特效、定位，
+             * 是 ASS 压制组的成品；同一部片的 SRT 通常只是纯文本版本。
+             * 同格式时按名字排，保证结果稳定（不随网盘返回顺序变）。
+             */
+            .sortedWith(
+                compareByDescending<DriveEntry> { it.name.endsWith(".ass", true) || it.name.endsWith(".ssa", true) }
+                    .thenBy { it.name }
+            )
             .take(3)
 
+        Log.i(TAG, "通过匹配的=${matched.size}")
+
         matched.mapNotNull { sub ->
-            val mime = sub.subtitleMime() ?: return@mapNotNull null
-            val url = fetchDownloadUrl(cookie, sub.fid) ?: return@mapNotNull null
+            val mime = sub.subtitleMime()
+            if (mime == null) {
+                Log.w(TAG, "  ${sub.name} 没有可用 mime，跳过")
+                return@mapNotNull null
+            }
+            val url = fetchDownloadUrl(cookie, sub.fid)
+            if (url == null) {
+                Log.w(TAG, "  ${sub.name} 取下载地址失败，跳过")
+                return@mapNotNull null
+            }
 
             /*
              * 下载原始字节并转成 UTF-8。
@@ -254,16 +353,21 @@ class QuarkApi(
              * 任何一步失败就跳过这条字幕 —— 字幕是锦上添花，
              * 不能因为它下载失败让整个播放流程挂掉。
              */
-            val raw = downloadBytes(url, cookie) ?: return@mapNotNull null
+            val raw = downloadBytes(url, cookie)
+            if (raw == null) {
+                Log.w(TAG, "  ${sub.name} 下载字节失败，跳过")
+                return@mapNotNull null
+            }
             val file = try {
                 SubtitleTranscoder.toUtf8File(cacheDir, raw, sub.fid)
             } catch (e: Exception) {
+                Log.w(TAG, "  ${sub.name} 转码失败：${e.message}")
                 return@mapNotNull null
             }
 
-            android.util.Log.d(
-                "QuarkApi",
-                "字幕就绪 ${sub.name} ${raw.size}B -> ${file.length()}B (UTF-8)",
+            Log.i(
+                TAG,
+                "  字幕就绪 ${sub.name} ${raw.size}B -> ${file.length()}B (UTF-8)",
             )
 
             SubtitleTrack(
@@ -647,6 +751,14 @@ class QuarkApi(
                     resolution = "raw",
                     userAgent = DOWNLOAD_USER_AGENT,
                     totalBytes = probe.totalBytes,
+                    /*
+                     * 文件名和容器类型都是这个响应白送的。
+                     *
+                     * 有扩展名就不用 sniff 猜容器 —— 外挂字幕要注入
+                     * 视频流时必须知道用哪个解析器，靠猜的话
+                     * Media3 得读连续文件头，会把并行拉流逼回单连接。
+                     */
+                    fileName = item.optString("file_name"),
                 )
             }
         } catch (e: Exception) {

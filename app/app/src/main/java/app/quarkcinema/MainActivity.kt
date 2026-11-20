@@ -3,6 +3,7 @@ package app.quarkcinema
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -166,12 +167,28 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
     var sessionVersion by remember { mutableStateOf(0) }
 
     /**
-     * 系统返回键先交给 ViewModel —— 否则一按返回就 finish 掉 Activity，
-     * 搜索结果全丢（用户最常踩的坑）。
+     * 系统返回键的逐级回退。
      *
-     * 只有在搜索页才放行，让系统正常退出 App。
+     * ## 之前为什么退不出 App
+     *
+     * 上一版是 `BackHandler(enabled = true) { viewModel.onBackPressed() }` ——
+     * 无条件拦截，并且**丢掉了返回值**。
+     *
+     * `onBackPressed()` 返回 false 的意思是「我不处理，交给系统」，
+     * 但因为 BackHandler 已经把事件吃下来了，系统永远收不到 ——
+     * 表现就是：在主页按返回、滑动返回，全都没反应，App 卡在那里。
+     *
+     * ## 现在的判据：只在自己还有退路时才拦截
+     *
+     * `canGoBack` 为 true（在播放页/网盘/子目录）→ 拦截，逐级后退。
+     * 为 false（已在搜索主页）→ **不注册 BackHandler**，让系统的
+     * 返回手势/返回键正常退出 App。
+     *
+     * 这样「逐级返回」和「回到桌面」两个诉求都满足。
      */
-    BackHandler(enabled = true) {
+    val canGoBack = viewModel.canGoBack()
+
+    BackHandler(enabled = canGoBack) {
         viewModel.onBackPressed()
     }
 
@@ -213,6 +230,72 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
     }
 
     /**
+     * 取播放地址 + 找同目录字幕，然后进播放页。
+     *
+     * ## 为什么抽出来
+     *
+     * 之前这里有两份几乎一样的代码：
+     *   · 「我的网盘」列表点击 → 取地址 + 找字幕
+     *   · 深链（playFid）→ **只取地址，不找字幕**
+     *
+     * 结果是从深链进去的视频永远没有字幕（复活男就是这么暴露的）。
+     * 这种分叉不能靠"记得两边都改"来维护 —— 合并成一处。
+     *
+     * ## siblings 的作用
+     *
+     * 字幕靠「同目录其它文件」匹配，拿不到目录清单就没法找。
+     * 深链只有 fid 没有目录信息，所以要自己查一次父目录。
+     *
+     * @param siblings 已知的同目录条目。null 表示需要自己查（深链路径）
+     * @param displayName 列表里显示的名字。null 时用文件名
+     */
+    suspend fun playVideo(
+        fid: String,
+        siblings: List<DriveEntry>?,
+        displayName: String?,
+    ) {
+        busyText = "正在获取播放地址…"
+        transientError = null
+        try {
+            val session = quark.createPlaySession(store.cookie, fid)
+
+            /*
+             * 找同目录字幕。
+             *
+             * 取字幕要额外发几次请求（查父目录 + 每个文件一次下载地址），
+             * 失败不该阻断播放 —— 这里兜一层空列表。
+             *
+             * cookie 用 session.cookie 而不是 store.cookie：
+             * 前者是合并过 set-cookie 的版本，含 `__puus`，
+             * OSS 下载地址的 cookie 校验需要它。
+             */
+            busyText = "正在加载字幕…"
+
+            // 深链路径没有文件名和目录清单，先补齐
+            val name = displayName ?: quark.fileNameOf(store.cookie, fid)
+            val peers = siblings ?: quark.siblingsOf(store.cookie, fid)
+
+            val subs = try {
+                quark.findSubtitlesFor(
+                    cookie = session.cookie,
+                    videoName = name,
+                    siblings = peers,
+                    cacheDir = context.cacheDir,
+                )
+            } catch (e: Exception) {
+                Log.w("MainActivity", "找字幕失败（不影响播放）：${e.message}")
+                emptyList()
+            }
+
+            val ready = session.copy(subtitles = subs)
+            busyText = null
+            viewModel.goPlay(ready, name, PlayOrigin.FromDrive)
+        } catch (e: Exception) {
+            busyText = null
+            transientError = e.message ?: "播放失败"
+        }
+    }
+    /**
      * 处理深链直接播放。
      *
      * key 用 `viewModel.directPlayFid` 而不是 Unit —— 这样 App 已在运行时
@@ -228,15 +311,9 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
             return@LaunchedEffect
         }
         busyText = "正在获取播放地址…"
-        try {
-            val session = quark.createPlaySession(store.cookie, fid)
-            busyText = null
-            viewModel.goPlay(session, fid, PlayOrigin.FromDrive)
-        } catch (e: Exception) {
-            busyText = null
-            transientError = e.message ?: "播放失败"
-        }
+        playVideo(fid = fid, siblings = null, displayName = null)
     }
+
 
     when (val current = viewModel.screen) {
         is Screen.Search -> SearchPage(
@@ -311,76 +388,18 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
             onBack = { viewModel.goSearch() },
             onPlay = { entry, siblings ->
                 scope.launch {
-                    busyText = "正在获取播放地址…"
-                    transientError = null
-                    try {
-                        val session = quark.createPlaySession(store.cookie, entry.fid)
-
-                        /**
-                         * 顺手找同目录字幕。
-                         *
-                         * 取字幕要额外发 1~3 次请求（每个文件一次下载地址），
-                         * 失败不该阻断播放 —— findSubtitlesFor 内部已经
-                         * 把异常吞成空列表。
-                         */
-                        busyText = "正在加载字幕…"
-                        val subtitles = quark.findSubtitlesFor(
-                            /*
-                             * 用 session.cookie 而不是 store.cookie。
-                             *
-                             * session.cookie 是 createPlaySession 合并过
-                             * set-cookie 的版本，含 `__puus` —— OSS 下载
-                             * 地址的 cookie 校验需要它。
-                             */
-                            cookie = session.cookie,
-                            videoName = entry.name,
-                            siblings = siblings,
-                            cacheDir = context.cacheDir,
-                        )
-
-                        val ready = session.copy(subtitles = subtitles)
-                        busyText = null
-                        viewModel.goPlay(ready, entry.name, PlayOrigin.FromDrive)
-                    } catch (e: Exception) {
-                        busyText = null
-                        transientError = e.message ?: "播放失败"
-                    }
+                    playVideo(
+                        fid = entry.fid,
+                        siblings = siblings,
+                        displayName = entry.name,
+                    )
                 }
             },
         )
 
-        is Screen.Play -> PlayerScreen(
+        is Screen.Play -> VlcPlayerScreen(
             session = current.session,
-            /*
-             * 切换画质：重新取一次播放地址。
-             *
-             * 不能就地改流 —— 夸克的两个档位是两个不同的 m3u8 地址，
-             * 必须重新调 `/file/play` 才能拿到另一个。
-             *
-             * 会短暂中断播放（重新 prepare），但这是换流不可避免的代价。
-             * 不保留播放位置：用户切画质通常是从头看，或者本来就在
-             * 同一位置附近。强行 seek 到旧位置反而可能失败。
-             */
-            onSwitchQuality = { resolution ->
-                scope.launch {
-                    busyText = "正在切换画质…"
-                    transientError = null
-                    try {
-                        val next = quark.createPlaySession(
-                            cookie = store.cookie,
-                            fid = current.session.fid,
-                            resolution = resolution,
-                        )
-                        // 保留已加载的字幕，免得切画质后字幕没了
-                        val withSubs = next.copy(subtitles = current.session.subtitles)
-                        busyText = null
-                        viewModel.goPlay(withSubs, next.qualityLabel, current.origin)
-                    } catch (e: Exception) {
-                        busyText = null
-                        transientError = e.message ?: "切换画质失败"
-                    }
-                }
-            },
+            displayName = current.title,
             onBack = { viewModel.onBackPressed() },
         )
     }
@@ -676,6 +695,7 @@ private fun CenterHint(text: String, color: Color = TextDim) {
         Text(text, color = color, fontSize = 13.sp)
     }
 }
+
 
 
 

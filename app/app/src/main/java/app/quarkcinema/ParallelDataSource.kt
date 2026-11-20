@@ -1,6 +1,7 @@
 package app.quarkcinema
 
 import android.net.Uri
+import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
@@ -110,6 +111,28 @@ class ParallelDataSource(
 
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
+        Log.i(TAG, "open: pos=${dataSpec.position} len=${dataSpec.length}")
+
+        /*
+         * 先关掉上一轮的线程池。
+         *
+         * ## 为什么必须关
+         *
+         * Media3 探测容器（比如 MP4 找 moov）会先 open 一个小范围、
+         * 读完就 seek 到别处、再 open。如果不 shutdown 旧池，
+         * 上一轮提交的块下载任务会继续跑完 —— 它们占着 CDN 连接，
+         * 新一轮又铺开 16 个，同一个客户端瞬间几十个并发连接。
+         *
+         * 真机实测后果：媒体请求被拖到 17~26 秒 0 字节
+         *   video.read -> 1 (位置=48)
+         *   本次拉流 0KB / 17712ms = 0.00 MB/s
+         *
+         * 而正常情况（无字幕、一次 open 到位）是 5.84 MB/s。
+         *
+         * shutdownNow 会中断正在阻塞的读线程，它们的块任务直接作废 ——
+         * 这正是我们要的，旧范围的数据本来就不需要了。
+         */
+        shutdownPool()
 
         uri = dataSpec.uri
         basePosition = dataSpec.position
@@ -135,6 +158,19 @@ class ParallelDataSource(
          *
          * 建连本身的成本（DNS + TLS + 首字节）在 100~300ms 量级，
          * 小于 2MB 的请求单连接反而更快，也省内存。
+         *
+         * ## 探测请求也走这里
+         *
+         * `length == C.LENGTH_UNSET`（Media3 探测容器）时 requestedLength
+         * 会算出「剩余全部」，通常远超 2MB —— 但那不重要，因为
+         * Media3 探测完就会 seek，真正的顺序读会带着明确 length 重新
+         * open，那时才走并行。
+         *
+         * 早先试过「探测单独走单连接」，引入了一个更严重的 bug：
+         * Media3 探测后会**复用同一个 DataSource 实例**继续读，
+         * 而我把它固定成单连接，位置算错直接抛
+         * `ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE`。
+         * 那个改法已回退。
          */
         if (requestedLength < MIN_PARALLEL_BYTES || totalBytes <= 0L) {
             return openSingleConnection(dataSpec)
@@ -165,12 +201,32 @@ class ParallelDataSource(
         opened = true
         openAtMs = System.currentTimeMillis()
         totalTransferred = 0L
-        scheduleMoreChunks()
 
+        /*
+         * 这里**不能**立刻预取。
+         *
+         * ## 踩过的坑（真机实测）
+         *
+         * 早先在 open() 末尾直接 scheduleMoreChunks()，16 路连接
+         * 立刻铺开。结果 MP4 探测 moov 时（它在文件末尾）：
+         *
+         *   video.read -> RESULT_SEEK (位置=48)
+         *   ParallelDataSource: 本次拉流 0KB / 26194ms = 0.00 MB/s
+         *   ParallelDataSource: 本次拉流 0KB / 20147ms = 0.00 MB/s
+         *
+         * 46 秒里一个字节都没读到 —— 因为 Media3 只需要几百字节
+         * 就决定 seek 到别处，而我们已经为「几 GB 的顺序读」
+         * 铺开了 16 个连接，全部白建、全部超时。
+         *
+         * ## 改成懒启动
+         *
+         * 第一次 read() 才真正取数据。探测阶段的 open 不会有任何
+         * 网络动作，Media3 seek 走时也就没有浪费。
+         */
         transferStarted(dataSpec)
         android.util.Log.i(
             TAG,
-            "并行拉流启动：${uri?.host} " +
+            "并行拉流就绪（懒启动）：${uri?.host} " +
                 "长度=${requestedLength / 1024}KB 块=${chunkSize / 1024}KB " +
                 "共${totalChunks}块 并发=$concurrency",
         )
@@ -186,9 +242,32 @@ class ParallelDataSource(
     private var singleSource: HttpDataSource? = null
 
     private fun openSingleConnection(dataSpec: DataSpec): Long {
+        /*
+         * 先把上一轮的单连接关掉。
+         *
+         * 不关的话 nextXxx 会拿到旧的 DataSource —— 它指向已过期的
+         * 签名地址或已经 EOF，read 立刻返回 -1，Media3 以为流结束，
+         * 表现就是「一直缓冲、0 字节」。真机日志：
+         *
+         *   本次拉流 0KB / 14549ms
+         *   本次拉流 0KB / 21014ms
+         */
+        runCatching { singleSource?.close() }
+        singleSource = null
+
         val source = upstreamFactory.createDataSource()
-        singleSource = source
         val length = source.open(dataSpec)
+        singleSource = source
+
+        /*
+         * 单连接也要重置计时基准。
+         *
+         * 不重置的话，`openAtMs` 还停在很早以前的值，吞吐日志会
+         * 算成天文数字（实测 1795087220829ms），完全失去参考价值。
+         */
+        openAtMs = System.currentTimeMillis()
+        totalTransferred = 0L
+
         bytesRemaining = if (length != C.LENGTH_UNSET.toLong()) length else requestedLength
         opened = true
         transferStarted(dataSpec)
@@ -212,6 +291,17 @@ class ParallelDataSource(
 
         // 并行模式：当前块读完就换下一块
         if (currentChunk == null || currentChunkOffset >= currentChunk!!.size) {
+            /*
+             * 懒启动：第一次真的要数据时才铺开 16 路连接。
+             *
+             * 探测阶段（Media3 找 moov / 判格式）也会 open() 并 read
+             * 少量字节，这时才建连不算浪费 —— 流量是真的要用的。
+             * 而 open() 阶段就预取则是纯浪费（见 open 的注释）。
+             */
+            if (nextChunkToSchedule == 0 && chunkFutures.isEmpty() && totalChunks > 0) {
+                scheduleMoreChunks()
+            }
+
             advanceToNextChunk()
             if (currentChunk == null) return C.RESULT_END_OF_INPUT
         }
@@ -290,6 +380,7 @@ class ParallelDataSource(
         val start = basePosition + index.toLong() * chunkSize
         val length = min(chunkSize, basePosition + requestedLength - start)
         if (length <= 0L) return ByteArray(0)
+        android.util.Log.d(TAG, "取块 $index/$totalChunks start=$start len=${length / 1024}KB")
 
         val spec = DataSpec.Builder()
             .setUri(uri!!)
@@ -346,8 +437,7 @@ class ParallelDataSource(
             chunkFutures.values.forEach { it.cancel(true) }
             chunkFutures.clear()
         }
-        pool?.shutdownNow()
-        pool = null
+        shutdownPool()
 
         try {
             singleSource?.close()
@@ -364,6 +454,22 @@ class ParallelDataSource(
         if (wasOpened) {
             transferEnded()
         }
+    }
+
+    /**
+     * 关掉块下载线程池并取消在飞任务。
+     *
+     * `open()` 和 `close()` 都要调：open 时关旧一轮（Media3 探测容器
+     * 会反复 open/seek，不关就会积压几十个并发连接），
+     * close 时收尾。
+     */
+    private fun shutdownPool() {
+        synchronized(chunkFutures) {
+            chunkFutures.values.forEach { it.cancel(true) }
+            chunkFutures.clear()
+        }
+        pool?.shutdownNow()
+        pool = null
     }
 
     /** 让 DefaultMediaSourceFactory 能批量创建。 */
@@ -402,4 +508,6 @@ class ParallelDataSource(
         private const val READ_BUFFER_SIZE = 64 * 1024
     }
 }
+
+
 

@@ -295,62 +295,6 @@ fun PlayerScreen(
         }
     }
 
-    /**
-     * 构造 MediaItem，把外挂字幕挂进去。
-     *
-     * ## 为什么字幕走 SubtitleConfiguration 而不是手动解析
-     *
-     * Media3 会按 `mimeType` 选对应的解析器（SRT / SSA / VTT），
-     * 并且自动处理时间轴同步、渲染样式。自己解析等于重写一遍还容易错。
-     *
-     * ## 编码坑
-     *
-     * 中文 SRT 大量是 GBK 编码，Media3 默认按 UTF-8 解会把中文变乱码。
-     * 这里没做编码转换 —— 属于已知局限，后续可在下载后转码。
-     */
-    fun buildMediaItem(): MediaItem {
-        val builder = MediaItem.Builder().setUri(session.mediaUrl)
-
-        /*
-         * 显式指定容器类型。
-         *
-         * 夸克的 video-play 地址没有扩展名，`DefaultMediaSourceFactory`
-         * 光看 URL 无法判断是 HLS 还是 MP4，会一律当渐进式处理 ——
-         * 那样 HLS 清单会解析失败。
-         *
-         * `session.isHls` 是取地址时按内容探测出来的（看开头是不是
-         * #EXTM3U），比 URL 后缀可靠。
-         */
-        builder.setMimeType(
-            if (session.isHls) {
-                androidx.media3.common.MimeTypes.APPLICATION_M3U8
-            } else {
-                androidx.media3.common.MimeTypes.VIDEO_MP4
-            }
-        )
-
-        if (session.subtitles.isNotEmpty()) {
-            builder.setSubtitleConfigurations(
-                session.subtitles.map { sub ->
-                    MediaItem.SubtitleConfiguration.Builder(android.net.Uri.parse(sub.url))
-                        .setMimeType(sub.mimeType)
-                        .setLabel(sub.name)
-                        .apply { sub.language?.let { setLanguage(it) } }
-                        /*
-                         * DEFAULT 让这条字幕默认被选中。
-                         *
-                         * 用户既然把字幕文件跟视频一起存了，就是要看字幕，
-                         * 打开播放器还得再点一次菜单是多余的操作。
-                         */
-                        .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                        .build()
-                }
-            )
-        }
-
-        return builder.build()
-    }
-
     LaunchedEffect(session) {
         error = null
         prepareError = null
@@ -472,22 +416,47 @@ fun PlayerScreen(
          * 代价是它要自己判断容器类型，所以 buildMediaItem() 里
          * 显式设了 mimeType。
          */
-        val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
-            effectiveFactory,
-            androidx.media3.extractor.DefaultExtractorsFactory(),
-        )
-            .setSubtitleParserFactory(DelayedSubtitleParserFactory())
+        /*
+         * 建媒体源。
+         *
+         * ## 分两条路
+         *
+         * **有外挂字幕** → 自建 ProgressiveMediaSource，把字幕注入视频流。
+         *   官方机制（SubtitleConfiguration）会让每条字幕成为独立
+         *   MediaPeriod，与视频一起进 MergingMediaSource，而
+         *   MergingMediaPeriod.selectTracks 要求所有 period 返回相同的
+         *   启用位置 —— 视频 0、字幕 1，必然抛
+         *   `IllegalStateException: Children enabled at different positions.`
+         *   详见 MergingSubtitleExtractorsFactory 的注释。
+         *
+         * **无字幕** → 走 DefaultMediaSourceFactory，让它按 mimeType
+         *   选 HLS 或 Progressive（转码流是 m3u8，原文件是 mp4/mkv）。
+         *
+         * ## 为什么字幕也要用 DefaultExtractorsFactory 的候选
+         *
+         * 视频容器有 MP4 / MKV / TS 等好几种，sniff 才知道是哪个。
+         * `DefaultExtractorsFactory.createExtractors()` 返回候选数组，
+         * 播放器会逐个 sniff 直到命中。我们把它交给代理 extractor，
+         * 由代理先 sniff 再委托（见 ProxyExtractor）。
+         */
+        val mediaSource = if (session.subtitles.isNotEmpty() && !session.isHls) {
+            buildSubtitleMergedSource(context, session, effectiveFactory)
+        } else {
+            androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+                effectiveFactory,
+                androidx.media3.extractor.DefaultExtractorsFactory(),
+            )
+                .setSubtitleParserFactory(DelayedSubtitleParserFactory())
+                .createMediaSource(buildMediaItem(session))
+        }
 
         Log.i(
             "PlayerScreen",
-            "buildMediaItem url=${session.mediaUrl.take(60)} " +
+            "mediaSource 建成 url=${session.mediaUrl.take(60)} " +
                 "isHls=${session.isHls} isOriginal=${session.isOriginal} " +
-                "totalBytes=${session.totalBytes} duration=${session.durationMs}",
+                "字幕数=${session.subtitles.size} " +
+                "totalBytes=${session.totalBytes}",
         )
-
-        val mediaSource = mediaSourceFactory.createMediaSource(buildMediaItem())
-
-        Log.i("PlayerScreen", "mediaSource 建成，准备 setMediaSource")
 
         try {
             player.setMediaSource(mediaSource)
@@ -544,6 +513,31 @@ fun PlayerScreen(
                  * 所以这一个列表就能覆盖两种来源，UI 不用分开做。
                  */
                 subtitleGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+
+                /*
+                 * 把 Media3 认到的轨道全打出来。
+                 *
+                 * 外挂字幕注入视频流之后，这条日志是唯一能确认
+                 * 「字幕轨到底有没有被注册进去」的手段 ——
+                 * UI 上看不到不等于没注册（可能只是没选中）。
+                 */
+                Log.i(
+                    "PlayerScreen",
+                    "轨道清单：共 ${tracks.groups.size} 组，文本轨 ${subtitleGroups.size} 组",
+                )
+                tracks.groups.forEachIndexed { gi, g ->
+                    val types = when (g.type) {
+                        C.TRACK_TYPE_VIDEO -> "视频"
+                        C.TRACK_TYPE_AUDIO -> "音频"
+                        C.TRACK_TYPE_TEXT -> "文本"
+                        else -> "其他(${g.type})"
+                    }
+                    val labels = (0 until g.length).joinToString(",") { i ->
+                        val f = g.mediaTrackGroup.getFormat(i)
+                        "${f.label ?: f.sampleMimeType ?: "?"}${if (g.isTrackSelected(i)) "*" else ""}"
+                    }
+                    Log.i("PlayerScreen", "  组$gi $types [${g.length}] $labels")
+                }
             }
 
             /**
@@ -1212,29 +1206,53 @@ private fun SubtitleMenu(
                 },
             )
 
+            /*
+             * 字幕分两组：外挂 / 内嵌。
+             *
+             * ## 怎么区分
+             *
+             * 外挂字幕是我们自己塞进视频流的（见
+             * SubtitleMergingProgressiveExtractor），label 就是字幕文件名，
+             * 名字和 session.subtitles 里的对得上。
+             *
+             * 内嵌字幕是容器自带的，label 通常是语言名（"中文"/"English"）
+             * 或干脆没有，绝不会等于我们那些文件名。
+             *
+             * ## 为什么要分
+             *
+             * 同一部片可能既有内嵌字幕又有外挂字幕（尤其压制组会把
+             * 内嵌的删掉重挂）。用户需要知道自己在选哪一种 ——
+             * 混在一个列表里根本分不清哪个是文件带的、哪个是下载的。
+             */
+            val externalNames = session.subtitles.map { it.name }.toSet()
+
+            fun isExternal(group: Tracks.Group, index: Int): Boolean {
+                val label = group.mediaTrackGroup.getFormat(index).label ?: return false
+                return label in externalNames
+            }
+
+            // 轨道 id → (group, index)，供下面两组列表复用
+            val external = mutableListOf<Pair<Tracks.Group, Int>>()
+            val embedded = mutableListOf<Pair<Tracks.Group, Int>>()
+
             groups.forEach { group ->
                 for (i in 0 until group.length) {
-                    val format = group.mediaTrackGroup.getFormat(i)
-                    val label = format.label
-                        ?: format.language
-                        ?: "字幕 ${i + 1}"
-
-                    SubtitleRow(
-                        label = label,
-                        selected = group.isTrackSelected(i),
-                        onClick = {
-                            player.trackSelectionParameters = player.trackSelectionParameters
-                                .buildUpon()
-                                // 先解禁文本轨道，否则 override 不会生效
-                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                                .setOverrideForType(
-                                    TrackSelectionOverride(group.mediaTrackGroup, i)
-                                )
-                                .build()
-                            onDismiss()
-                        },
-                    )
+                    if (isExternal(group, i)) {
+                        external += group to i
+                    } else {
+                        embedded += group to i
+                    }
                 }
+            }
+
+            if (external.isNotEmpty()) {
+                SubtitleGroupHeader("外挂字幕")
+                external.forEach { (group, i) -> SubtitleOption(group, i, player, onDismiss) }
+            }
+
+            if (embedded.isNotEmpty()) {
+                SubtitleGroupHeader("内嵌字幕")
+                embedded.forEach { (group, i) -> SubtitleOption(group, i, player, onDismiss) }
             }
 
             /*
@@ -1464,6 +1482,58 @@ private fun SubtitleRow(label: String, selected: Boolean, onClick: () -> Unit) {
     )
 }
 
+/**
+ * 字幕分组标题（外挂 / 内嵌）。
+ *
+ * 比轨道行矮一点、颜色暗一点 —— 它是分隔符，不是可点的选项。
+ */
+@Composable
+private fun SubtitleGroupHeader(text: String) {
+    Text(
+        text = text,
+        color = Color(0xFF8A94A6),
+        fontSize = 12.sp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 24.dp, end = 24.dp, top = 10.dp, bottom = 2.dp),
+    )
+}
+
+/**
+ * 一条可选的字幕轨道。
+ *
+ * 抽出来是因为外挂和内嵌两组都要用 —— 早先这段逻辑内联在
+ * 循环里，分成两组后会出现两份一模一样的代码。
+ */
+@Composable
+private fun SubtitleOption(
+    group: Tracks.Group,
+    index: Int,
+    player: ExoPlayer,
+    onDismiss: () -> Unit,
+) {
+    val format = group.mediaTrackGroup.getFormat(index)
+    val label = format.label
+        ?: format.language
+        ?: "字幕 ${index + 1}"
+
+    SubtitleRow(
+        label = label,
+        selected = group.isTrackSelected(index),
+        onClick = {
+            player.trackSelectionParameters = player.trackSelectionParameters
+                .buildUpon()
+                // 先解禁文本轨道，否则 override 不会生效
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(
+                    TrackSelectionOverride(group.mediaTrackGroup, index)
+                )
+                .build()
+            onDismiss()
+        },
+    )
+}
+
 /** 手势主轴的两种可能。第一次拖动方向决定，中途不再改变。 */
 private enum class DragAxis { HORIZONTAL, VERTICAL }
 
@@ -1674,3 +1744,147 @@ private fun friendlyMessage(e: PlaybackException): String = when (e.errorCode) {
 
     else -> "播放出错，请稍后重试"
 }
+
+/* ============================================================ 顶层工具 */
+/**
+ * 构造带外挂字幕的媒体源：字幕注入视频流。
+ *
+ * ## 为什么不用官方的 SubtitleConfiguration
+ *
+ * 官方机制让每条字幕成为独立 MediaPeriod，与视频一起进
+ * `MergingMediaSource`；而 `MergingMediaPeriod.selectTracks` 要求
+ * 所有 period 返回相同的启用位置 —— 视频 0、字幕 1，必然抛
+ * `IllegalStateException: Children enabled at different positions.`
+ *
+ * 详见 [MergingSubtitleExtractorsFactory] 的完整说明。
+ *
+ * @param dataSourceFactory 数据源工厂（已含并行/缓存包装）
+ */
+private fun buildSubtitleMergedSource(
+    context: android.content.Context,
+    session: PlaySession,
+    dataSourceFactory: androidx.media3.datasource.DataSource.Factory,
+): androidx.media3.exoplayer.source.MediaSource {
+    val parserFactory = DelayedSubtitleParserFactory()
+
+    /*
+     * 每条字幕一个 extractor。
+     *
+     * 数据源用**普通**工厂（不带并行/缓存）：
+     * 字幕是本地文件（file://），走网络那套只会多绕一圈。
+     */
+    val plainFactory = androidx.media3.datasource.DefaultDataSource.Factory(context)
+
+    val subtitleExtractors = session.subtitles.mapIndexed { index, sub ->
+        SubtitleCuesExtractor(
+            dataSourceFactory = plainFactory,
+            subtitleUri = sub.url,
+            label = sub.name,
+            language = sub.language,
+            // 解析用原始字幕格式（text/x-ssa 等），不是 cues 格式
+            sourceMimeType = sub.mimeType,
+            parserFactory = parserFactory,
+            /*
+             * 只有第一条默认选中。
+             *
+             * 文本渲染器一次只渲染一条，全选没有意义；
+             * 而且顺序由 findSubtitlesFor 保证（ASS 优先）。
+             */
+            isDefault = index == 0,
+        )
+    }
+
+    /*
+     * 自己实现 ProgressiveMediaExtractor。
+     *
+     * 不能用 ExtractorsFactory：Media3 内部的 BundledExtractorsAdapter
+     * 只支持一个 extractor，而且候选数组长度为 1 时会**跳过 sniff** ——
+     * 我们需要在嗅探之后再挂字幕轨道，只能自己接管 init。
+     *
+     * 容器解析器按**文件扩展名**选，不做 sniff ——
+     * sniff 要连续字节，会逼并行拉流退回单连接，砍掉一半速度。
+     * 详见 SubtitleMergingProgressiveExtractor 的注释。
+     */
+    val progressiveExtractorFactory = androidx.media3.exoplayer.source.ProgressiveMediaExtractor.Factory {
+        SubtitleMergingProgressiveExtractor(
+            fileName = session.fileName,
+            // DefaultExtractorInput 的长度参数要字节数，不是时长
+            totalBytes = session.totalBytes,
+            subtitleExtractors = subtitleExtractors,
+        )
+    }
+
+    return androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory(
+        dataSourceFactory,
+        progressiveExtractorFactory,
+    ).createMediaSource(buildMediaItem(session))
+}
+
+/**
+ * 构造 MediaItem。
+ *
+ * ## 字幕不在这里挂
+ *
+ * 早期版本用 `setSubtitleConfigurations`，那是官方机制，
+ * 但会让字幕成为独立 MediaPeriod → 与视频位置冲突 → 崩溃。
+ * 现在字幕由 [buildSubtitleMergedSource] 注入视频流。
+ *
+ * ## 编码坑
+ *
+ * 中文 SRT 大量是 GBK 编码，Media3 默认按 UTF-8 解会把中文变乱码。
+ * 字幕在下载后已经转成 UTF-8（见 SubtitleTranscoder）。
+ */
+private fun buildMediaItem(session: PlaySession): MediaItem {
+    val builder = MediaItem.Builder().setUri(session.mediaUrl)
+
+    /*
+     * 显式指定容器类型。
+     *
+     * 夸克的 video-play 地址没有扩展名，`DefaultMediaSourceFactory`
+     * 光看 URL 无法判断是 HLS 还是 MP4，会一律当渐进式处理 ——
+     * 那样 HLS 清单会解析失败。
+     *
+     * `session.isHls` 是取地址时按内容探测出来的（看开头是不是
+     * #EXTM3U），比 URL 后缀可靠。
+     */
+    builder.setMimeType(
+        if (session.isHls) {
+            androidx.media3.common.MimeTypes.APPLICATION_M3U8
+        } else {
+            androidx.media3.common.MimeTypes.VIDEO_MP4
+        }
+    )
+
+    /*
+     * 字幕**不再**用 MediaItem.setSubtitleConfigurations。
+     *
+     * ## 为什么
+     *
+     * 官方机制会把每条字幕变成**独立 MediaPeriod**，与视频一起进
+     * `MergingMediaSource`。而 `MergingMediaPeriod.selectTracks` 有
+     * 硬校验（反编译自 Media3 1.5.1）：
+     *
+     *   long selectedPosition = periods[0].selectTracks(...);
+     *   for (int i = 1; i < periods.length; i++) {
+     *     if (periods[i].selectTracks(...) != selectedPosition) {
+     *       throw new IllegalStateException(
+     *           "Children enabled at different positions.");
+     *     }
+     *   }
+     *
+     * 视频 period 返回 0、字幕 period 返回 1 —— 必然抛异常。
+     * 实测：选字幕瞬间整个播放失败
+     *   ERROR_CODE_FAILED_RUNTIME_CHECK
+     *   cause=IllegalStateException: Children enabled at different positions.
+     *
+     * 字幕改为**注入视频流**（见 MergingSubtitleExtractorsFactory）：
+     * 走同一个 ExtractorOutput、同一个 group，只是不同的 track 索引。
+     */
+    return builder.build()
+
+}
+
+
+
+
+

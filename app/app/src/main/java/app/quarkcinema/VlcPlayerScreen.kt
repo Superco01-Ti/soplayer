@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -1378,38 +1379,59 @@ fun VlcPlayerScreen(
                 id = "quality",
                 slot = PanelSlot.LEADING,
                 button = {
-                    Text(
-                        text = run {
-                            val v = mp4Info?.video
-                            val w = v?.width ?: videoWidth
-                            when {
-                                /*
-                                 * 杜比视界优先于分辨率。
-                                 *
-                                 * 4K 的 DV 片源如果只显示 "4K"，用户看不出
-                                 * 这台机器正在用杜比解码器出画 —— 那恰恰是
-                                 * 画质最重要的信息。而且 DV 片源必然是高
-                                 * 分辨率，"4K" 反而是多余的那半句。
-                                 */
-                                v?.hdr == Mp4Probe.HdrType.DOLBY_VISION ->
-                                    "Dolby Vision"
-
-                                w >= 3800 -> "4K"
-                                w >= 2500 -> "2K"
-                                w >= 1900 -> "1080P"
-                                w >= 1200 -> "720P"
-                                w > 0 -> "${w}P"
-                                else -> "画质"
-                            }
-                        },
-                        color = Color(0xFFE8EDF7),
-                        fontSize = 13.sp,
-                        modifier = Modifier
-                            .clickable {
-                                openPanel = if (openPanel == "quality") null else "quality"
-                            }
-                            .padding(start = 4.dp, end = 8.dp),
-                    )
+                    val v = mp4Info?.video
+                    if (v?.hdr == Mp4Probe.HdrType.DOLBY_VISION) {
+                        /*
+                         * 杜比视界：用双 D 标识替代分辨率文字。
+                         *
+                         * 4K 的 DV 片源只写 "4K" 会丢掉最关键的信息 ——
+                         * 用户看不出这台机器正在用杜比解码器出画。
+                         * 而且 DV 片源必然高分辨率，"4K" 是多余的那半句。
+                         *
+                         * 标识用 Canvas 矢量画，不引位图：清晰度随屏幕
+                         * 自适应，颜色跟随控制栏文字色，也省掉版权素材。
+                         */
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clickable {
+                                    openPanel = if (openPanel == "quality") null else "quality"
+                                }
+                                .padding(start = 4.dp, end = 8.dp),
+                        ) {
+                            DolbyVisionMark(
+                                color = Color(0xFFE8EDF7),
+                                markHeight = 12.dp,
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = "Dolby Vision",
+                                color = Color(0xFFE8EDF7),
+                                fontSize = 12.sp,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = run {
+                                val w = v?.width ?: videoWidth
+                                when {
+                                    w >= 3800 -> "4K"
+                                    w >= 2500 -> "2K"
+                                    w >= 1900 -> "1080P"
+                                    w >= 1200 -> "720P"
+                                    w > 0 -> "${w}P"
+                                    else -> "画质"
+                                }
+                            },
+                            color = Color(0xFFE8EDF7),
+                            fontSize = 13.sp,
+                            modifier = Modifier
+                                .clickable {
+                                    openPanel = if (openPanel == "quality") null else "quality"
+                                }
+                                .padding(start = 4.dp, end = 8.dp),
+                        )
+                    }
                 },
                 content = {
                     QualityDrawer(
@@ -3233,6 +3255,74 @@ private fun formatFps(fps: Double): String {
             .trimEnd('.')
     }
     return "${text}fps"
+}
+
+/**
+ * 杜比视界的双 D 标识（矢量绘制，不用位图）。
+ *
+ * ## 为什么自己画
+ *
+ * 1. **清晰度**：位图在 2.17:1 的长条控制栏里缩放会糊，矢量不会。
+ * 2. **跟随主题**：颜色直接传进来，深色/浅色界面都能用同一套代码。
+ * 3. **不引版权素材**：官方 logo 是商标，仓库里不放原图更干净。
+ *
+ * ## 形状
+ *
+ * 杜比的标识是**两个实心半圆**，弧朝外、直边相对，中间留一道缝：
+ *
+ * ```
+ *   (  )      ← 左半圆朝右、右半圆朝左
+ *   (  )
+ * ```
+ *
+ * 宽高比约 1.15:1（两个半圆几乎贴上，只留一道细缝 —— 缝隙大了
+ * 会散成「两个括号」，不像一个整体标识）。半径 `r = 高度/2`，
+ * 每个 D 的宽度就是 `r`，中间缝隙由画布宽度减去两个 `r` 得到。
+ */
+@Composable
+private fun DolbyVisionMark(
+    color: androidx.compose.ui.graphics.Color,
+    markHeight: androidx.compose.ui.unit.Dp,
+) {
+    androidx.compose.foundation.Canvas(
+        modifier = Modifier
+            .height(markHeight)
+            .width(markHeight * 1.15f),
+    ) {
+        val h = size.height
+        val r = h / 2f
+
+        /* 左 D：圆心在左边缘上，取右半圆（x ∈ [0, r]） */
+        drawPath(
+            path = androidx.compose.ui.graphics.Path().apply {
+                moveTo(0f, 0f)
+                arcTo(
+                    rect = androidx.compose.ui.geometry.Rect(-r, 0f, r, h),
+                    startAngleDegrees = -90f,
+                    sweepAngleDegrees = 180f,
+                    forceMoveTo = false,
+                )
+                close()
+            },
+            color = color,
+        )
+
+        /* 右 D：圆心在右边缘上，取左半圆（x ∈ [w-r, w]） */
+        val rightCx = size.width
+        drawPath(
+            path = androidx.compose.ui.graphics.Path().apply {
+                moveTo(rightCx, 0f)
+                arcTo(
+                    rect = androidx.compose.ui.geometry.Rect(rightCx - r, 0f, rightCx + r, h),
+                    startAngleDegrees = 90f,
+                    sweepAngleDegrees = 180f,
+                    forceMoveTo = false,
+                )
+                close()
+            },
+            color = color,
+        )
+    }
 }
 
 

@@ -260,6 +260,9 @@ object MkvProbe {
         var channels = 0
         var codecPrivate: ByteArray? = null
         var video = Mp4Probe.VideoInfo(0, 0, "", 0, Mp4Probe.HdrType.SDR)
+
+        /** 从 BlockAdditionMapping 读到的 DV profile；0 = 不是杜比视界。 */
+        var doviProfile = 0
     }
 
     private fun parseTrackEntry(data: ByteArray, start: Int, end: Int): Entry {
@@ -297,6 +300,34 @@ object MkvProbe {
                 VIDEO -> {
                     val sub = parseVideo(data, el.dataStart, minOf(el.dataStart + el.size.toInt(), end))
                     e.video = sub
+                }
+
+                /*
+                 * 杜比视界：BlockAdditionMapping 是**容器**，
+                 * BlockAddIDValue / BlockAddIDType 都在它里面，
+                 * 必须递归进去读。
+                 *
+                 * 实测结构（VisionQuest S01E01，4K DV P5 的 MKV）：
+                 *
+                 * ```
+                 * @4357 BlockAdditionMapping size=63
+                 * @4360   BlockAddIDName      size=26  "Dolby Vision Configuration"
+                 * @4389   BlockAddIDValue     size=4   "dvcC"
+                 * @4396   BlockAddIDType      size=24  ← DV record 本体
+                 * @4423 CodecPrivate          size=134 ← 只有 hvcC
+                 * ```
+                 *
+                 * 之前把 BLOCK_ADD_ID_VALUE / BLOCK_ADD_ID_TYPE 的分支
+                 * 直接写在 TrackEntry 的 when 里，永远命中不了 ——
+                 * TrackEntry 的直接子元素只有 BlockAdditionMapping 这一层。
+                 */
+                BLOCK_ADDITION_MAPPING -> {
+                    parseBlockAdditionMapping(
+                        data,
+                        el.dataStart,
+                        minOf(el.dataStart + el.size.toInt(), end),
+                        e,
+                    )
                 }
 
                 AUDIO -> {
@@ -341,9 +372,137 @@ object MkvProbe {
                 val bd = hevcBitDepth(e.codecPrivate)
                 if (bd > 0) v = v.copy(bitDepth = bd)
             }
+            /*
+             * 杜比视界判定。
+             *
+             * 两个来源，按可靠性排序：
+             *
+             * 1. `BlockAdditionMapping`（`e.doviProfile`）—— 实测的 DV MKV
+             *    都走这里，包括本机 VisionQuest 这种把 DV record 挂在
+             *    BlockAddIDType 上的非标准写法。
+             * 2. CodecPrivate 里直接拼了 `dvcC`/`dvvC` box 的封装 —— 兜底，
+             *    真有这种容器。
+             *
+             * 两条都没有才算 SDR。
+             */
+            val dovi = if (e.doviProfile != 0) {
+                e.doviProfile
+            } else {
+                doviProfile(e.codecPrivate)
+            }
+            if (dovi != 0) {
+                v = v.copy(hdr = Mp4Probe.HdrType.DOLBY_VISION)
+                android.util.Log.i(
+                    TAG,
+                    "杜比视界：profile=${if (dovi > 0) dovi.toString() else "未知（有标记）"}",
+                )
+            }
             e.video = v
         }
         return e
+    }
+
+    /**
+     * 解析 `BlockAdditionMapping`（0x41E4）容器，捞出杜比视界标记。
+     *
+     * 兼容两种封装习惯：
+     *
+     * 1. `BlockAddIDValue` 写 FourCC 字符串 `"dvcC"` / `"dvvC"`
+     *    —— 只凭这个就能断定是 DV（profile 再往下读）。
+     * 2. `BlockAddIDType` 里直接躺 24 字节的 DV configuration record
+     *    —— 结构是 `[ver_major][ver_minor][profile(7) | level(6) | flags(3)]`，
+     *    所以 `profile = data[+2] shr 1`。
+     *
+     * 标准写法里 BlockAddIDType 是个 4 字节 uint（4 表示 DV config），
+     * 那样读出来的 profile 会是 0 或越界值，被 `in 1..20` 挡掉，
+     * 不会误判。
+     */
+    private fun parseBlockAdditionMapping(
+        data: ByteArray,
+        start: Int,
+        end: Int,
+        e: Entry,
+    ) {
+        var pos = start
+        var sawDvcc = false
+        while (pos < end - 2) {
+            val el = readElementHeader(data, pos) ?: break
+            when (el.id) {
+                BLOCK_ADD_ID_VALUE -> {
+                    if (el.size == 4L && el.dataStart + 4 <= data.size) {
+                        val s = String(data, el.dataStart, 4, Charsets.US_ASCII)
+                        if (s == "dvcC" || s == "dvvC") sawDvcc = true
+                    }
+                }
+
+                BLOCK_ADD_ID_TYPE -> {
+                    if (el.size >= 3L) {
+                        val off = el.dataStart + 2
+                        if (off < data.size) {
+                            val p = (data[off].toInt() and 0xFF) ushr 1
+                            if (p in 1..20) e.doviProfile = p
+                        }
+                    }
+                }
+            }
+            if (el.size <= 0) break
+            pos = el.dataStart + el.size.toInt()
+        }
+        // 有 "dvcC" 标记但 profile 没读出来（-1 表示「是 DV，profile 未知」）
+        if (e.doviProfile == 0 && sawDvcc) e.doviProfile = -1
+    }
+
+    /**
+     * 从 CodecPrivate 里解析杜比视界的 profile。
+     *
+     * ## 返回值的语义
+     *
+     * | 返回 | 含义 |
+     * |---|---|
+     * | `0`  | 没有 dvcC/dvvC box，不是杜比视界 |
+     * | `>0` | 是杜比视界，值为 profile（5 / 8 / 7 …） |
+     * | `-1` | 找到 box 但读不出合法 profile，仍然按 DV 处理 |
+     *
+     * ## box 结构
+     *
+     * ```
+     * offset  size  field
+     *  +0      4    box size
+     *  +4      4    type：'dvcC'（DV Config）或 'dvvC'（DV Video Config）
+     *  +8      1    dv_version_major
+     *  +9      1    dv_version_minor
+     *  +10     1    dv_profile(7 bits) | dv_level 的最高 1 位
+     *  +11     1    dv_level 剩余 5 位 | rpu/el/bl_present_flag(各 1 位)
+     * ```
+     *
+     * 所以 `profile = byte[+10] shr 1`。
+     *
+     * ## 为什么用扫字节而不是严格按 EBML 走
+     *
+     * CodecPrivate 对 HEVC 就是 hvcC 那一坨，DV 的 box 直接拼在后面，
+     * 没有额外的层级标记。按 4 字节滑窗找 `dvcC`/`dvvC` 是最稳的，
+     * 也正好避开 hvcC 里那些可能碰巧相同的字节（四字节全等概率极低）。
+     */
+    private fun doviProfile(priv: ByteArray?): Int {
+        if (priv == null || priv.size < 12) return 0
+
+        val dv = 'd'.code.toByte()
+        val vv = 'v'.code.toByte()
+        val cC = 'c'.code.toByte()
+        val vC = 'v'.code.toByte()
+        val bigC = 'C'.code.toByte()
+
+        for (i in 0..priv.size - 12) {
+            if (priv[i] != dv || priv[i + 1] != vv) continue
+            val isDvcC = priv[i + 2] == cC && priv[i + 3] == bigC
+            val isDvvC = priv[i + 2] == vC && priv[i + 3] == bigC
+            if (!isDvcC && !isDvvC) continue
+
+            val profile = (priv[i + 10].toInt() and 0xFF) ushr 1
+            // 合法 profile 目前见过 4/5/7/8/9，放宽到 1..20
+            return if (profile in 1..20) profile else -1
+        }
+        return 0
     }
 
     /**
@@ -448,10 +607,35 @@ object MkvProbe {
      * 低 3 位有效，加 8 就是实际色深。
      */
     private fun hevcBitDepth(priv: ByteArray?): Int {
-        if (priv == null || priv.size < 22) return 0
+        /*
+         * ## hvcC 里 bitDepth 的准确偏移
+         *
+         * 字段布局（ISO 14496-15）：
+         *
+         * ```
+         * off  size  field
+         *  0    1    configurationVersion
+         *  1    1    profile_space(2) | tier(1) | profile_idc(5)
+         *  2    4    general_profile_compatibility_flags
+         *  6    6    general_constraint_indicator_flags
+         * 12    1    general_level_idc
+         * 13    2    reserved(4) | min_spatial_segmentation_idc(12)
+         * 15    1    reserved(6) | parallelismType(2)
+         * 16    1    reserved(6) | chromaFormat(2)
+         * 17    1    reserved(5) | bitDepthLumaMinus8(3)    ← 就是这个
+         * 18    1    reserved(5) | bitDepthChromaMinus8(3)
+         * 19    2    reserved(6) | avgFrameRate(16)
+         * 21    1    constantFrameRate(2) | numTemporalLayers(3)
+         *            | temporalIdNested(1) | lengthSizeMinusOne(2)
+         * ```
+         *
+         * 之前读的是 **21**，那一位是 `lengthSizeMinusOne` 等标志的
+         * 低 3 位。10bit 片源会算成 `7 + 8 = 15bit` —— 真机日志里
+         * 那句「hvc1 15bit」就是这么来的。15 位不存在，一眼假。
+         */
+        if (priv == null || priv.size < 18) return 0
         return try {
-            val b = priv[21].toInt() and 0x07
-            b + 8
+            (priv[17].toInt() and 0x07) + 8
         } catch (e: Exception) {
             0
         }
@@ -635,6 +819,29 @@ object MkvProbe {
 
     private const val TRANSFER_CHARACTERISTICS = 0x55BAL
     private const val MASTERING_METADATA = 0x55D0L
+
+    /*
+     * 杜比视界：DV 信息不在 Colour 里，而在 TrackEntry 的
+     * BlockAdditionMapping（0x41E4）下面。
+     *
+     * 真机抓包（VisionQuest S01E01，一个 4K DV P5 的 MKV）实测结构：
+     *
+     * ```
+     * @4357 BlockAdditionMapping size=63
+     * @4360   BlockAddIDName      size=26  "Dolby Vision Configuration"
+     * @4389   BlockAddIDValue     size=4   "dvcC"（把 FourCC 当 uint 写）
+     * @4396   BlockAddIDType      size=24  ← DV configuration record 本体
+     * @4423 CodecPrivate          size=134 ← 只有 hvcC，没有 dvcC
+     * ```
+     *
+     * 也就是说：**这个封装没把 dvcC 拼进 CodecPrivate**，
+     * 而是挂在了 BlockAddIDType 上（不是标准写法，但确实是它）。
+     * 只搜 CodecPrivate 永远读不到 —— 之前就是这样一直判成 SDR。
+     */
+    private const val BLOCK_ADDITION_MAPPING = 0x41E4L
+
+    private const val BLOCK_ADD_ID_VALUE = 0x41E7L
+    private const val BLOCK_ADD_ID_TYPE = 0x41EDL
 }
 
 

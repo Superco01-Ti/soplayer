@@ -1981,6 +1981,45 @@ fun VlcPlayerScreen(
 
                             // ---- 双指：缩放 ----
                             if (pressedNow >= 2) {
+                                /*
+                                 * ## 双指一出现就必须掐掉长按计时器
+                                 *
+                                 * 冲突现象：两指捏合缩放时，画面突然跳到
+                                 * 倍速，松手才恢复。
+                                 *
+                                 * 原因：第一根手指按下时启动了长按定时器
+                                 * （见上面 `longPressJob = gestureScope.launch`），
+                                 * 这个定时器**不依赖指针事件**、到点就触发。
+                                 * 用户两指开始缩放后，定时器照样在 450ms
+                                 * 到点把 rate 改成 `longPressRate` ——
+                                 * 缩放和倍速叠在一起。
+                                 *
+                                 * 修法：只要这一轮事件里按下的指针数 ≥ 2，
+                                 * 立刻 cancel。第二指通常在第一指之后
+                                 * 100ms 内落下，远早于 450ms，所以能拦住。
+                                 */
+                                if (longPressJob?.isActive == true) {
+                                    longPressJob?.cancel()
+                                    android.util.Log.i(
+                                        "VlcPlayer",
+                                        "双指介入，取消长按计时"
+                                    )
+                                }
+                                /*
+                                 * 兜底：极端情况（先单指按满 450ms 触发倍速，
+                                 * 之后才落下第二指）。这时定时器已经跑完，
+                                 * cancel 无效，得把 rate 恢复回去。
+                                 * `getAndSet(false)` 保证只执行一次。
+                                 */
+                                if (longPressFired.getAndSet(false)) {
+                                    player?.let { mp -> mp.rate = savedRate }
+                                    boostRate = 0f
+                                    android.util.Log.i(
+                                        "VlcPlayer",
+                                        "双指介入，退出长按倍速，恢复 ${savedRate}x"
+                                    )
+                                }
+
                                 mode = GestureMode.ZOOM
                                 val zoomChange = event.calculateZoom()
                                 val panChange = event.calculatePan()

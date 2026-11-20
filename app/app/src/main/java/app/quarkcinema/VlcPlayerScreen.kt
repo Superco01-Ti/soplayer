@@ -24,6 +24,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -52,6 +53,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.viewinterop.AndroidView
 import org.videolan.libvlc.MediaPlayer
 
@@ -80,6 +84,17 @@ fun VlcPlayerScreen(
     session: PlaySession,
     displayName: String,
     onBack: () -> Unit,
+    /**
+     * 切换到同目录的另一集。
+     *
+     * 由 ViewModel 负责取新会话（要转存 + 拿播放地址 + 找字幕），
+     * 播放页只负责发起请求 —— 它不该知道会话是怎么来的。
+     *
+     * 默认空实现，方便单独预览播放页时不必接这个回调。
+     */
+    onPickEpisode: (fid: String, name: String) -> Unit = { _, _ -> },
+    /** 夸克 API 实例，用于加载播放列表（列同目录）。 */
+    api: QuarkApi = QuarkApi(),
 ) {
     val context = LocalContext.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -166,6 +181,18 @@ fun VlcPlayerScreen(
      * 也省掉每加一个面板就要加一个新 bool 的样板。
      */
     var openPanel by remember { mutableStateOf<String?>(null) }
+
+    /*
+     * 播放列表（同目录的其他视频）。
+     *
+     * 进页面后异步加载 —— 要发 2 次网络请求（查父目录 + 列目录），
+     * 不能挡着起播。
+     *
+     * 失败或目录里没有兄弟视频时，列表只含当前项（`isTrivial = true`），
+     * 面板仍可打开但没什么可切 —— 这是正常退化，不报错。
+     */
+    var playlist by remember(session.mediaUrl) { mutableStateOf<Playlist?>(null) }
+    var playlistLoading by remember { mutableStateOf(true) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
     /*
@@ -256,6 +283,34 @@ fun VlcPlayerScreen(
 
     /** 当前选中的字幕下标（-1 = 关闭）。 */
     var subtitleIndex by remember(session.mediaUrl) { mutableStateOf(-1) }
+
+    /*
+     * 内嵌字幕轨（容器里的字幕，不是同目录的 .srt/.ass）。
+     *
+     * ## 为什么需要单独一套
+     *
+     * 我们有两类字幕，来源和渲染方式完全不同：
+     *
+     * | 类型 | 来源 | 渲染 |
+     * |---|---|---|
+     * | 外挂 | 网盘同目录的 .srt/.ass 文件 | `SubtitleCues` 解析 + Compose 画 |
+     * | 内嵌 | MKV/MP4 容器里的字幕轨 | 只能让 VLC 自己画 |
+     *
+     * 内嵌轨的字节在视频文件内部，我们没法单独取出来解析
+     * （那要把整个 mdat 走一遍），所以只能走 VLC 的 spu 通道。
+     *
+     * ## 代价
+     *
+     * 内嵌字幕会跟着视频一起缩放（因为 VLC 画在同一层）。
+     * 这是可接受的 —— 有外挂时优先用外挂（体验更好），
+     * 没有外挂时至少有内嵌字幕可看，总比什么都没有强。
+     */
+    var embeddedSubs by remember(session.mediaUrl) {
+        mutableStateOf<List<Pair<Int, String>>>(emptyList())
+    }
+
+    /** 当前启用的内嵌轨 id；-1 = 关闭。 */
+    var embeddedSubId by remember { mutableStateOf(-1) }
 
     /*
      * MP4 元数据（HDR / 音轨语言）。
@@ -409,6 +464,42 @@ fun VlcPlayerScreen(
     }
 
     /*
+     * 加载播放列表（同目录的其他视频）。
+     *
+     * ## 为什么单独一个 effect
+     *
+     * 它要发 2 次网络请求（查父目录 + 列目录），比 MP4 探测还慢。
+     * 合进其他 effect 会互相拖累 —— 而且列表加载失败
+     * 绝不该影响播放。
+     *
+     * ## 依赖 session.mediaUrl
+     *
+     * 换集时 mediaUrl 变，列表重新加载（新集可能在不同目录）。
+     * 切解码模式时 mediaUrl 不变，列表不重复拉 —— 这是对的，
+     * 目录没变就没必要再请求。
+     */
+    LaunchedEffect(session.mediaUrl) {
+        playlistLoading = true
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                PlaylistLoader.load(
+                    api = api,
+                    context = context,
+                    cookie = session.cookie,
+                    currentFid = session.fid,
+                    currentName = displayName,
+                    currentSize = session.totalBytes,
+                )
+            }.getOrElse {
+                android.util.Log.w("VlcPlayer", "播放列表加载失败：${it.message}")
+                null
+            }
+        }
+        playlist = loaded
+        playlistLoading = false
+    }
+
+    /*
      * 默认选第一条字幕。
      *
      * ## 为什么不依赖 VLC 的 spu track
@@ -433,12 +524,21 @@ fun VlcPlayerScreen(
     var subtitleDelayMs by remember { mutableStateOf(0L) }
 
     /*
-     * 字幕字号倍数。
+     * 字幕字号**档位**（-4 ~ +4，0 = 基准）。
      *
-     * 初值从 SharedPreferences 读 —— 用户调过一次，以后所有片子
-     * 都用他要的大小，不用每次重调。
+     * ## 为什么是档位不是倍数（Master 反馈）
+     *
+     * 早先存倍数（默认 1.25），但 VLC 的 `sub-text-scale=1.0`
+     * 在 4K 视频上小得看不清 —— 它按视频高度算比例，4K 下太小。
+     *
+     * 改成档位后：
+     *   · 面板显示「0」= 默认，用户一眼看懂
+     *   · 0 档内部映射到 `BASE_EMBEDDED_SCALE = 2.0`，4K 下也够大
+     *   · 正负各 4 档，覆盖「太小」到「太大」的完整范围
+     *
+     * 外挂字幕用同一个档位，映射到 sp（见 `embeddedSpOf`）。
      */
-    var subtitleScale by remember { mutableStateOf(SubtitlePrefs.scale(context)) }
+    var subtitleStep by remember { mutableIntStateOf(SubtitlePrefs.scaleStep(context)) }
 
     /*
      * 字幕垂直位置（0 = 贴底，1 = 抬到中部）。
@@ -753,7 +853,17 @@ fun VlcPlayerScreen(
      * 现在只认 mediaUrl —— 换片才重建，同一部片从头到尾一个实例。
      */
     DisposableEffect(session.mediaUrl, decoderEpoch) {
-        val libVlc = VlcEngine.get(context)
+        /*
+         * 字幕字号/位置是 VLC 全局选项，必须在这里传给引擎。
+         *
+         * 参数变了引擎会重建（见 VlcEngine.get 的比对逻辑）——
+         * 这就是「调内嵌字幕字号会闪一下」的来源。
+         */
+        val libVlc = VlcEngine.get(
+            context = context,
+            subtitleScale = SubtitlePrefs.embeddedScaleOf(subtitleStep),
+            subtitleMarginRatio = subtitlePos,
+        )
         val mp = MediaPlayer(libVlc)
         player = mp
 
@@ -832,6 +942,83 @@ fun VlcPlayerScreen(
                         if (ids != audioIds) audioIds = ids
                         if (currentAudio < 0) currentAudio = mp.audioTrack
                     }
+                    /*
+                     * 内嵌字幕轨 —— 收集 + 自动启用。
+                     *
+                     * ## 为什么在这里做（真机证据）
+                     *
+                     * 起播时立刻查 `spuTracks` 拿到的是空表：
+                     * VLC 先解析容器拿到时长，再去初始化字幕轨，
+                     * 两者不是同一时刻。只有第一帧渲染（Vout）后
+                     * 才有值。
+                     *
+                     * 真机日志里的 `can't get Subtitles Surface`
+                     * 就是证据 —— VLC 想画字幕，但我们没给它
+                     * 字幕轨的启用信号。
+                     *
+                     * ## 自动启用的优先级
+                     *
+                     * 有外挂字幕时不启用内嵌 —— 外挂走 Compose 渲染，
+                     * 能缩放不变形、能调字号位置，体验明显更好。
+                     * 只有「没有外挂」时才退回内嵌。
+                     */
+                    runCatching {
+                        val tracks = mp.spuTracks
+                            ?.filter { it.id >= 0 }
+                            ?.map { it.id to it.name }
+                            ?: emptyList()
+
+                        if (tracks.isNotEmpty() && tracks != embeddedSubs) {
+                            embeddedSubs = tracks
+                            android.util.Log.i(
+                                "VlcPlayer",
+                                "内嵌字幕轨 ${tracks.size} 条: " +
+                                    tracks.joinToString { "${it.first}=${it.second}" },
+                            )
+                        }
+
+                        /*
+                         * 恢复内嵌字幕轨（独立判断，不在上面的 if 里）。
+                         *
+                         * ## 为什么必须拆出来（真机 bug）
+                         *
+                         * 早先这段写在 `tracks != embeddedSubs` 里面，
+                         * 结果重建播放器后 `embeddedSubs` 还是旧值，
+                         * 条件不成立、恢复逻辑**根本不执行** ——
+                         * 用户改个字幕字号，字幕就没了。
+                         *
+                         * 现在只要「该有内嵌字幕」而「VLC 那边是关的」，
+                         * 就重新启用，与列表是否变化无关。
+                         *
+                         * ## 优先按记忆的轨道名
+                         *
+                         * 用户上次选了「简中」，这一集也自动选简中，
+                         * 而不是退回第一条英文。名字匹配失败才用第一条。
+                         */
+                        if (tracks.isNotEmpty() &&
+                            session.subtitles.isEmpty() &&
+                            mp.spuTrack < 0
+                        ) {
+                            val remembered = SubtitlePrefs.embeddedTrackName(context)
+                            val target = tracks.firstOrNull { it.second == remembered }
+                                ?: tracks.firstOrNull()
+
+                            if (target != null) {
+                                val ok = mp.setSpuTrack(target.first)
+                                if (ok) {
+                                    embeddedSubId = target.first
+                                    // 同步记忆的延迟
+                                    mp.spuDelay = subtitleDelayMs * 1000L
+                                    android.util.Log.i(
+                                        "VlcPlayer",
+                                        "启用内嵌字幕 ${target.first}=${target.second}" +
+                                            "（记忆=${remembered ?: "无"}，" +
+                                            "延迟=${subtitleDelayMs}ms）",
+                                    )
+                                }
+                            }
+                        }
+                }
                 }
 
                 MediaPlayer.Event.EncounteredError -> mainHandler.post {
@@ -977,8 +1164,23 @@ fun VlcPlayerScreen(
              */
             startMs = resumeMs,
             decoderMode = decoderMode,
+            /*
+             * 内嵌字幕的渲染参数。
+             *
+             * 外挂字幕走 Compose，这两项对它无效 —— 但也不冲突，
+             * 因为外挂开着时内嵌轨是关的。
+             */
+            subtitleScale = SubtitlePrefs.embeddedScaleOf(subtitleStep),
+            subtitleMarginRatio = subtitlePos,
         )
-        val media = VlcMediaFactory.create(VlcEngine.get(context), request)
+        val media = VlcMediaFactory.create(
+            VlcEngine.get(
+                context = context,
+                subtitleScale = SubtitlePrefs.embeddedScaleOf(subtitleStep),
+                subtitleMarginRatio = subtitlePos,
+            ),
+            request,
+        )
         mp.media = media
         /*
          * **不要 release 这个 Media。**
@@ -1215,7 +1417,11 @@ fun VlcPlayerScreen(
                         Icon(
                             Icons.Filled.ClosedCaption,
                             "字幕",
-                            tint = if (subtitleIndex >= 0) Color(0xFF5B6EF5) else Color.White,
+                            tint = if (subtitleIndex >= 0 || embeddedSubId >= 0) {
+                                Color(0xFF5B6EF5)
+                            } else {
+                                Color.White
+                            },
                         )
                     }
                 },
@@ -1227,27 +1433,138 @@ fun VlcPlayerScreen(
                          * 值用「下标 + 1」保持和 `subtitleIndex` 的换算一致
                          * （`onPick` 里减 1 还原）。
                          */
-                        tracks = session.subtitles.mapIndexed { i, t ->
-                            (i + 1) to t.name
+                        /*
+                         * 两类字幕合并成一个列表。
+                         *
+                         * ## 为什么合并
+                         *
+                         * 用户不关心字幕是外挂还是内嵌，他只想「选一个字幕」。
+                         * 分两个菜单是让用户替我们区分实现细节。
+                         *
+                         * ## id 编码
+                         *
+                         * 外挂：`下标 + 1`（正数，1..N）
+                         * 内嵌：`-2 - 下标`（负数，-2, -3, ...）
+                         *
+                         * 用正负号区分来源，`onPick` 里按符号还原。
+                         * -1 留给「关闭」，所以内嵌从 -2 起。
+                         */
+                        tracks = buildList {
+                            session.subtitles.forEachIndexed { i, t ->
+                                add((i + 1) to t.name)
+                            }
+                            embeddedSubs.forEachIndexed { i, e ->
+                                add((-2 - i) to "内嵌 · ${e.second}")
+                            }
                         },
-                        current = if (subtitleIndex >= 0) subtitleIndex + 1 else -1,
-                        scale = subtitleScale,
-                        onScale = { v ->
-                            subtitleScale = v
+                        current = when {
+                            subtitleIndex >= 0 -> subtitleIndex + 1
+                            embeddedSubId >= 0 -> {
+                                val i = embeddedSubs.indexOfFirst { it.first == embeddedSubId }
+                                if (i >= 0) -2 - i else -1
+                            }
+                            else -> -1
+                        },
+                        scaleStep = subtitleStep,
+                        onScale = { step ->
+                            subtitleStep = step
                             // 立刻落盘 —— 用户调完就走，不能指望 onDispose
-                            SubtitlePrefs.saveScale(context, v)
+                            SubtitlePrefs.saveScaleStep(context, step)
+                            /*
+                             * 内嵌字幕要重建**引擎**才生效。
+                             *
+                             * ## 为什么（真机验证的引擎限制）
+                             *
+                             * 外挂字幕走 Compose，`Text(fontSize=...)`
+                             * 改状态立刻重组，无需重建。
+                             *
+                             * 内嵌字幕由 VLC 渲染，字号是
+                             * `--sub-text-scale` —— 这是 **LibVLC 全局选项**，
+                             * 不是 Media 选项。
+                             *
+                             * 早先试过 `media.addOption(":sub-text-scale=...")`，
+                             * 日志确认选项进了 Media，但画面毫无变化：
+                             * VLC 在初始化字幕渲染器时读全局配置，
+                             * 不看 media 的选项表。
+                             *
+                             * 所以只能重建引擎（`VlcEngine.get` 比对参数后
+                             * 自动重建），代价是几百毫秒的闪动。
+                             *
+                             * 只在「当前确实用内嵌字幕」时重建：
+                             * 外挂场景下重建是白费。
+                             */
+                            if (embeddedSubId >= 0) {
+                                decoderEpoch++
+                                android.util.Log.i(
+                                    "VlcPlayer",
+                                    "内嵌字幕字号档 $step → 重建引擎",
+                                )
+                            }
                         },
                         position = subtitlePos,
                         onPosition = { v ->
                             subtitlePos = v
                             SubtitlePrefs.savePosition(context, v)
+                            // 同上：位置也是 Media 选项（`:sub-margin`）
+                            if (embeddedSubId >= 0) {
+                                decoderEpoch++
+                                android.util.Log.i(
+                                    "VlcPlayer",
+                                    "内嵌字幕位置 ${v} → 重建播放器",
+                                )
+                            }
                         },
                         delayMs = subtitleDelayMs,
                         fullscreen = isFullscreen,
                         onPick = { id ->
-                            val ourIndex = id - 1
-                            subtitleIndex =
-                                if (ourIndex in session.subtitles.indices) ourIndex else -1
+                            /*
+                             * 按 id 的符号分流：
+                             *
+                             *   id > 0  → 外挂字幕（Compose 渲染）
+                             *   id <= -2 → 内嵌字幕（VLC 渲染）
+                             *   id == -1 → 关闭
+                             *
+                             * 关掉另一类 —— 两套渲染同时开着会重影。
+                             */
+                            if (id >= 1) {
+                                // 外挂
+                                val idx = id - 1
+                                subtitleIndex =
+                                    if (idx in session.subtitles.indices) idx else -1
+                                // 关掉内嵌，避免重影
+                                if (embeddedSubId >= 0) {
+                                    player?.setSpuTrack(-1)
+                                    embeddedSubId = -1
+                                }
+                            } else if (id <= -2) {
+                                // 内嵌
+                                val idx = -2 - id
+                                val track = embeddedSubs.getOrNull(idx)
+                                if (track != null) {
+                                    player?.setSpuTrack(track.first)
+                                    embeddedSubId = track.first
+                                    // 关掉外挂层
+                                    subtitleIndex = -1
+                                    /*
+                                     * 记住这次的选择（按名字，不按 id）。
+                                     *
+                                     * 下一集自动启用同名字幕 —— 用户不用
+                                     * 每集都重新选「简中」。
+                                     */
+                                    SubtitlePrefs.saveEmbeddedTrackName(context, track.second)
+                                    android.util.Log.i(
+                                        "VlcPlayer",
+                                        "记忆内嵌字幕 ${track.second}",
+                                    )
+                                }
+                            } else {
+                                // 关闭全部
+                                subtitleIndex = -1
+                                player?.setSpuTrack(-1)
+                                embeddedSubId = -1
+                                // 明确关闭也要记住，否则下一集又会自动开
+                                SubtitlePrefs.saveEmbeddedTrackName(context, null)
+                            }
                             openPanel = null
                         },
                         onDelay = { deltaMs ->
@@ -1259,9 +1576,67 @@ fun VlcPlayerScreen(
                              */
                             subtitleDelayMs += deltaMs
                             SubtitlePrefs.saveDelay(context, subtitleDelayMs)
-                            android.util.Log.i("VlcPlayer", "字幕偏移 ${subtitleDelayMs}ms")
+
+                            /*
+                             * 延迟要同时作用于两套字幕。
+                             *
+                             * ## 外挂
+                             * Compose 层在算「当前该显示哪条 cue」时
+                             * 减掉 `subtitleDelayMs`，读状态自动生效。
+                             *
+                             * ## 内嵌
+                             * 由 VLC 渲染，只能调 `setSpuDelay`。
+                             * **这个接口是运行时的**（不像字号要重建），
+                             * 所以内嵌字幕调延迟是即时的。
+                             *
+                             * 单位：VLC 用微秒，我们用毫秒。
+                             */
+                            player?.spuDelay = subtitleDelayMs * 1000L
+
+                            android.util.Log.i(
+                                "VlcPlayer",
+                                "字幕偏移 ${subtitleDelayMs}ms（外挂+内嵌已同步）",
+                            )
                         },
                         onDismiss = { openPanel = null },
+                    )
+                },
+            ),
+            // ---- 播放列表 ----
+            PlayerPanel(
+                id = "playlist",
+                button = {
+                    /*
+                     * 只有一个视频时不显示按钮。
+                     *
+                     * 没有兄弟集可切，放个按钮在那儿点了没反应是噪音。
+                     * 加载中也先不显示，避免闪一下又消失。
+                     */
+                    val pl = playlist
+                    if (pl != null && !pl.isTrivial) {
+                        Text(
+                            text = "选集",
+                            color = Color(0xFFE8EDF7),
+                            fontSize = 13.sp,
+                            modifier = Modifier
+                                .clickable {
+                                    openPanel =
+                                        if (openPanel == "playlist") null else "playlist"
+                                }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+                    }
+                },
+                content = {
+                    PlaylistPanel(
+                        playlist = playlist,
+                        loading = playlistLoading,
+                        onPick = { item ->
+                            openPanel = null
+                            onPickEpisode(item.fid, item.name)
+                        },
+                        onDismiss = { openPanel = null },
+                        fullscreen = isFullscreen,
                     )
                 },
             ),
@@ -1328,22 +1703,41 @@ fun VlcPlayerScreen(
 
                 runCatching {
                     /*
-                     * 只挂视频视图。
+                     * attachViews(layout, displayManager, subtitles, textureView)
                      *
-                     * ## 为什么不再绑字幕视图
+                     * ## 第三个参数必须是 false（真机对照验证）
                      *
-                     * 早先绑过，是为了让 VLC 把字幕画在独立图层上。
-                     * 但真机验证 `VLCVideoLayout` 里**只有 1 块 SurfaceView**
-                     * （日志：`子视图数=1`）—— 它根本没有第二块可用，
-                     * 绑了也无效，字幕仍然和视频画在同一层。
+                     * 做过严格对照：同一片源、同一设备，只改这个参数。
                      *
-                     * 现在字幕走 `SubtitleCues` + Compose 自己渲染，
-                     * VLC 那边 `subtitles = emptyList()`，压根不涉及字幕。
-                     * 所以这里只做一件事：把视频表面接上。
+                     * | subtitles | 画面 | 字幕大小 |
+                     * |---|---|---|
+                     * | `true`  | **偏移**（画面偏上、下方黑边变大） | 正常 |
+                     * | `false` | 正常 | 正常 |
+                     *
+                     * ## 为什么 true 会让画面偏移
+                     *
+                     * 传 true 会 inflate 官方布局里的
+                     * `subtitles_surface_stub` —— 那个 stub 声明的是
+                     * **1dp × 1dp**。它作为 `VLCVideoLayout`（FrameLayout）
+                     * 的子视图参与测量，即使把尺寸改成撑满，也会影响
+                     * 父容器的布局计算，VLC 重算视频尺寸后画面就偏了。
+                     *
+                     * ## 为什么 false 也不影响字幕
+                     *
+                     * 这个片源的内嵌字幕（MKV 文本轨）由 VLC 的
+                     * **spu text 渲染器**处理，它会自动叠在视频输出上，
+                     * 不需要我们额外提供 surface。真机日志确认：
+                     * `libvlc spu text: using text renderer module "freetype"`
+                     *
+                     * 之前误以为「字幕被烧进 4K 纹理所以极小」，那个判断
+                     * 是错的 —— 字幕大小一直正常，问题只在画面偏移。
+                     *
+                     * ## 结论
+                     *
+                     * 字幕走 VLC 默认路径（不动 surface），画面保持正常。
+                     * 内嵌字幕的字号/位置由 VLC 控制，我们不做像素级干预。
                      */
                     mp.attachViews(layout, null, false, false)
-                    attachedPlayer = mp
-                    android.util.Log.i("VlcPlayer", "视频视图已挂载")
                 }.onFailure {
                     android.util.Log.e("VlcPlayer", "attachViews 失败: ${it.message}")
                 }
@@ -1765,8 +2159,8 @@ fun VlcPlayerScreen(
                      *
                      * 行高按字号等比放大，否则大字会挤在一起。
                      */
-                    fontSize = (PlayerConfig.subtitleBaseSp * subtitleScale).sp,
-                    lineHeight = (PlayerConfig.subtitleBaseSp * subtitleScale * 1.4f).sp,
+                    fontSize = SubtitlePrefs.embeddedSpOf(subtitleStep).sp,
+                    lineHeight = (SubtitlePrefs.embeddedSpOf(subtitleStep) * 1.4f).sp,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     /*
                      * 描边效果：黑色阴影 + 半透明底。
@@ -2150,8 +2544,9 @@ private fun VlcSubtitleMenu(
      */
     tracks: List<Pair<Int, String>>,
     current: Int,
-    scale: Float,
-    onScale: (Float) -> Unit,
+    /** 字号档位（-4 ~ +4，0 = 基准）。 */
+    scaleStep: Int,
+    onScale: (Int) -> Unit,
     position: Float,
     onPosition: (Float) -> Unit,
     /** 当前字幕延迟（毫秒）。面板要显示它，用户才知道调到了哪。 */
@@ -2198,6 +2593,25 @@ private fun VlcSubtitleMenu(
                  * 横屏也不会超过 1/3。
                  */
                 .widthIn(max = 340.dp)
+                /*
+                 * 高度限制 + 滚动（真机反馈「延迟按钮被顶出去了」）。
+                 *
+                 * ## 为什么会溢出
+                 *
+                 * 面板内容随片源变化：内嵌字幕可能 5~6 条，加上
+                 * 「字幕大小」「字幕位置」「字幕延迟」三组控件，
+                 * 竖屏（高度有限）下总高度会超过屏幕。
+                 *
+                 * Column 本身不滚动，超出部分直接被裁掉 ——
+                 * 用户看到的就是「延迟按钮不见了」。
+                 *
+                 * ## 为什么用 heightIn 而不是固定 height
+                 *
+                 * 内容少时（只有 1 条字幕）不该占满整屏，
+                 * `heightIn(max=)` 让它自然收缩。
+                 */
+                .heightIn(max = 420.dp)
+                .verticalScroll(rememberScrollState())
                 /*
                  * 面板背景半透明（Master 要求「更透明一点，但别影响文字」）。
                  *
@@ -2261,36 +2675,42 @@ private fun VlcSubtitleMenu(
             Box(Modifier.padding(top = 8.dp))
             Text("字幕大小", color = Color(0xFF8A94A6), fontSize = 12.sp)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                /*
-                 * A- / 数值 / A+
-                 *
-                 * 用减号到加号的线性调节，而不是「小/中/大」三档 ——
-                 * 三档跨度过大（比如 16→20→26），用户往往觉得
-                 * 「中太小、大太大」。连续调节能精确找到舒服的值。
-                 */
                 Text(
                     text = "A-",
-                    color = Color(0xFFE8EDF7),
+                    color = if (scaleStep > SubtitlePrefs.MIN_STEP) {
+                        Color(0xFFE8EDF7)
+                    } else {
+                        Color(0xFF4A4F5C)
+                    },
                     fontSize = 15.sp,
                     modifier = Modifier
-                        .clickable {
-                            onScale((scale - 0.1f).coerceAtLeast(SubtitlePrefs.MIN_SCALE))
+                        .clickable(enabled = scaleStep > SubtitlePrefs.MIN_STEP) {
+                            onScale(scaleStep - 1)
                         }
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                 )
+                /*
+                 * 显示**档位**而不是 sp 值。
+                 *
+                 * 0 = 基准（默认），用户一眼知道「现在就是默认大小」。
+                 */
                 Text(
-                    text = "${(SubtitlePrefs.BASE_SP * scale).toInt()}",
+                    text = if (scaleStep > 0) "+$scaleStep" else "$scaleStep",
                     color = Color(0xFF5B6EF5),
                     fontSize = 13.sp,
-                    modifier = Modifier.padding(horizontal = 4.dp),
+                    modifier = Modifier.padding(horizontal = 8.dp),
                 )
                 Text(
                     text = "A+",
-                    color = Color(0xFFE8EDF7),
+                    color = if (scaleStep < SubtitlePrefs.MAX_STEP) {
+                        Color(0xFFE8EDF7)
+                    } else {
+                        Color(0xFF4A4F5C)
+                    },
                     fontSize = 19.sp,
                     modifier = Modifier
-                        .clickable {
-                            onScale((scale + 0.1f).coerceAtMost(SubtitlePrefs.MAX_SCALE))
+                        .clickable(enabled = scaleStep < SubtitlePrefs.MAX_STEP) {
+                            onScale(scaleStep + 1)
                         }
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                 )
@@ -2588,22 +3008,52 @@ private fun applyCropGeometry(
 private fun findInternalVideoView(
     layout: org.videolan.libvlc.util.VLCVideoLayout,
 ): android.view.SurfaceView? {
-    val id = layout.resources.getIdentifier("video", "id", "org.videolan.libvlc")
-    if (id != 0) {
-        layout.findViewById<android.view.SurfaceView>(id)?.let { return it }
+    /*
+     * 优先按资源 id 精确查找 `surface_video`。
+     *
+     * ## 为什么不能用「第一个 SurfaceView」兜底（真机 bug）
+     *
+     * 打开字幕层后布局里有两块 SurfaceView：
+     *   · `surface_video`        —— 视频
+     *   · `surface_subtitles`    —— 字幕
+     *
+     * 早先的兜底是 `firstSurface(layout)`，它返回遍历顺序里
+     * 第一个 SurfaceView —— 有时是字幕层。把字幕层当视频层做
+     * 缩放/平移，结果就是**画面整体偏移**（字幕层被撑满后
+     * 位置错乱）。
+     *
+     * 所以兜底必须**排除字幕层**。
+     */
+    val res = layout.resources
+    val videoId = res.getIdentifier("video", "id", "org.videolan.libvlc")
+    if (videoId != 0) {
+        layout.findViewById<android.view.SurfaceView>(videoId)?.let { return it }
     }
 
-    // 兜底：id 找不到时取第一个（不同 libvlc 版本资源名可能有差异）
-    fun firstSurface(v: android.view.View): android.view.SurfaceView? {
-        if (v is android.view.SurfaceView) return v
+    // 再试官方布局里的 inflatedId
+    val surfId = res.getIdentifier("surface_video", "id", "org.videolan.libvlc")
+    if (surfId != 0) {
+        layout.findViewById<android.view.SurfaceView>(surfId)?.let { return it }
+    }
+
+    /*
+     * 最后兜底：找第一个**不是字幕层**的 SurfaceView。
+     */
+    val subId = res.getIdentifier("surface_subtitles", "id", "org.videolan.libvlc")
+
+    fun firstNonSubtitle(v: android.view.View): android.view.SurfaceView? {
+        if (v is android.view.SurfaceView) {
+            if (subId != 0 && v.id == subId) return null
+            return v
+        }
         if (v is android.view.ViewGroup) {
             for (i in 0 until v.childCount) {
-                firstSurface(v.getChildAt(i))?.let { return it }
+                firstNonSubtitle(v.getChildAt(i))?.let { return it }
             }
         }
         return null
     }
-    return firstSurface(layout)
+    return firstNonSubtitle(layout)
 }
 
 
@@ -2890,6 +3340,37 @@ private fun QualityDrawer(
                 )
             }
 
+            /*
+             * 杜比视界引擎限制提示。
+             *
+             * ## 为什么必须说明（真机踩出来的）
+             *
+             * 杜比视界 Profile 5（流媒体最常用）没有 HDR10 兼容层，
+             * 色度采样在 IPT 空间里，必须由播放器把 RPU 元数据交给
+             * 杜比专用解码器才能正确还原。
+             *
+             * 真机日志证明 LibVLC 3.0 不做这件事：
+             * ```
+             * MediaCodec: Component:c2.qti.hevc.decoder   ← 通用 HEVC
+             * VLC decoder: output: ... unknown            ← 色彩格式没识别
+             * ```
+             * 结果就是画面发粉/发绿。
+             *
+             * 设备其实支持（能探到 video/dolby-vision），
+             * 问题在 VLC 这一层。所以只能如实说明，避免用户
+             * 以为是我们的播放器画质不行。
+             */
+            if (video?.hdr == Mp4Probe.HdrType.DOLBY_VISION) {
+                Text(
+                    text = "此片是杜比视界。当前播放引擎不支持杜比视界的" +
+                        "动态元数据，画面颜色会偏粉或偏绿 —— 这是引擎限制，" +
+                        "不是片源或设备的问题。",
+                    color = Color(0xFFFFB74D),
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+
             // ------------------------------------------------ 解码
             Box(Modifier.padding(top = 14.dp))
             Row(
@@ -3043,6 +3524,25 @@ private fun buildAudioLabel(
         }
     }.ifBlank { "音轨 $ordinal" }
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

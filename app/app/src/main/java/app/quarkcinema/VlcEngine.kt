@@ -31,6 +31,18 @@ object VlcEngine {
     @Volatile
     private var libVlc: LibVLC? = null
 
+    /*
+     * 当前实例是用什么字幕参数建的。
+     *
+     * `sub-text-scale` / `sub-margin` 是 VLC 的全局选项，
+     * 改了必须重建整个引擎。记下当前值才能判断「要不要重建」。
+     */
+    @Volatile
+    private var currentSubtitleScale: Float = 1f
+
+    @Volatile
+    private var currentSubtitleMargin: Float = 0f
+
     /**
      * 取引擎实例，没有就造一个。
      *
@@ -51,8 +63,50 @@ object VlcEngine {
      *
      * 其余参数保持默认 —— 少一个参数少一个坑。
      */
-    fun get(context: Context): LibVLC {
-        libVlc?.let { return it }
+    fun get(
+        context: Context,
+        /**
+         * 内嵌字幕字号倍数。与当前实例不一致时会重建引擎。
+         *
+         * 默认 1.0 = 不干预（VLC 用自己的默认字号）。
+         */
+        subtitleScale: Float = 1f,
+        /** 内嵌字幕位置（0 贴底 ~ 1 抬起）。 */
+        subtitleMarginRatio: Float = 0f,
+    ): LibVLC {
+        /*
+         * 参数没变 → 复用现有实例。
+         *
+         * ## 为什么要比对而不是无条件返回
+         *
+         * 字幕字号/位置是 LibVLC 的**全局选项**，改了必须重建实例。
+         * 但其他所有场景（进播放页、切集、切解码模式）都不该重建 ——
+         * 重建 LibVLC 要重新加载 native 库，几百毫秒且会丢掉所有状态。
+         *
+         * 所以只在「字幕参数真的变了」时才重建。
+         */
+        synchronized(this) {
+            val existing = libVlc
+            if (existing != null &&
+                kotlin.math.abs(currentSubtitleScale - subtitleScale) < 0.01f &&
+                kotlin.math.abs(currentSubtitleMargin - subtitleMarginRatio) < 0.01f
+            ) {
+                return existing
+            }
+
+            if (existing != null) {
+                Log.i(
+                    TAG,
+                    "字幕参数变化（字号 $currentSubtitleScale→$subtitleScale，" +
+                        "位置 $currentSubtitleMargin→$subtitleMarginRatio），重建引擎",
+                )
+                runCatching { existing.release() }
+                libVlc = null
+            }
+
+            currentSubtitleScale = subtitleScale
+            currentSubtitleMargin = subtitleMarginRatio
+        }
 
         synchronized(this) {
             libVlc?.let { return it }
@@ -78,6 +132,52 @@ object VlcEngine {
                 // 中文必须：GB18030 兼容 GBK/GB2312，UTF-8 由 VLC 自行嗅探
                 "--subsdec-encoding=GB18030",
             )
+
+            /*
+             * 内嵌字幕字号 —— `--freetype-rel-fontsize`。
+             *
+             * ## 这个值的语义是反的（真机三轮才确认）
+             *
+             * **数值越小，字幕越大。** 按常理写「档位↑ → 数值↑」会导致
+             * 用户点 A+ 反而变小，实测连续两轮都是反的。
+             *
+             * 原因：VLC 用它算「一行能塞多少字」，数值小 = 字少 = 字大。
+             *
+             * 所以 `subtitleScale` 传进来时已经是反算过的值
+             * （见 `SubtitlePrefs.embeddedScaleOf`，那里是减法）。
+             * 这里只做**取整 + 夹紧**，不再做任何换算。
+             *
+             * | 面板档位 | 传进去的 rel | 实际效果 |
+             * |---|---|---|
+             * | -4 | 48 | 最小 |
+             * | 0 | 24 | 基准（默认） |
+             * | +4 | 0 → 夹到 5 | 最大 |
+             *
+             * ## 排查弯路（教训写在 docs/架构.md）
+             *
+             * 中途一度认定「标准 LibVLC 做不到」，还查了 VLC 4 文档和
+             * Stremio issue 准备放弃。**那个结论是错的** —— 当时
+             * `attachViews(subtitles=true)` 让字幕层被挤进 1dp 的 stub，
+             * 画面偏移、字幕异常，选项效果被异常状态完全掩盖。
+             *
+             * 改回 `subtitles=false`、画面恢复正常后，同一个选项立刻生效。
+             * **结论：先确保基线正常，再测变量。**
+             */
+            if (subtitleScale > 0f) {
+                val rel = subtitleScale.toInt().coerceIn(5, 80)
+                options.add("--freetype-rel-fontsize=$rel")
+                Log.i(TAG, "字幕字号 freetype-rel-fontsize=$rel（越小越大）")
+            }
+            if (subtitleMarginRatio > 0.01f) {
+                /*
+                 * `sub-margin` 是**像素**，VLC 按渲染窗口高度解释。
+                 *
+                 * 用 1080 作基准乘比例：位置本来就不需要像素级精确，
+                 * 用户要的是「抬起来一点」这个效果。
+                 */
+                val marginPx = (1080 * subtitleMarginRatio * 0.3f).toInt()
+                if (marginPx > 0) options.add("--sub-margin=$marginPx")
+            }
 
             Log.i(TAG, "创建 LibVLC 实例，参数=$options")
             val engine = LibVLC(context.applicationContext, options)
@@ -118,6 +218,30 @@ data class VlcPlayRequest(
      * 和片源编码自动选择或降级（见 DecoderMode.kt）。
      */
     val decoderMode: DecoderMode = DecoderMode.HARDWARE,
+
+    /**
+     * 内嵌字幕的字号倍数。
+     *
+     * ## 为什么内嵌字幕的字号要走 Media 选项
+     *
+     * 外挂字幕由 `SubtitleCues` + Compose 渲染，字号直接是
+     * `Text(fontSize = ...)`，改了就变。
+     *
+     * 内嵌字幕的字节在容器内部，我们取不出来，只能让 VLC 自己画。
+     * VLC 的字号只能通过 `:sub-text-scale` 控制，而这是 **Media 选项**
+     * —— 只在打开媒体时读一次，运行时改不了。
+     *
+     * 所以内嵌字幕调字号会触发播放器重建（进度保留，见 decoderEpoch）。
+     * 这是引擎限制，不是设计缺陷。
+     */
+    val subtitleScale: Float = 1f,
+
+    /**
+     * 内嵌字幕距底部的比例（0 = 贴底，1 = 抬到画面中部）。
+     *
+     * 映射到 VLC 的 `:sub-margin`（单位是像素，按画面高度的百分比算）。
+     */
+    val subtitleMarginRatio: Float = 0f,
 )
 
 /** 一条外挂字幕。 */
@@ -194,6 +318,22 @@ object VlcMediaFactory {
             "解码模式=${request.decoderMode.label} " +
                 "选项=${DecoderOptions.forMode(request.decoderMode)}",
         )
+
+        /*
+         * 内嵌字幕的字号与位置**不在这里设**。
+         *
+         * ## 真机验证：Media 选项对字幕渲染无效
+         *
+         * 试过 `media.addOption(":sub-text-scale=0.8")`，
+         * 日志确认选项进了 Media（`全部选项: 字号=0.8`），
+         * 但画面字幕**毫无变化**。
+         *
+         * 原因：这两个是 VLC 的**全局选项**（`--sub-text-scale`），
+         * 在初始化字幕渲染器时从全局配置读，不看 media 的选项表。
+         *
+         * 所以它们移到 `VlcEngine.get()` 的 LibVLC 构造参数里了 ——
+         * 代价是改字号要重建引擎，但这是唯一生效的路径。
+         */
 
         /*
          * 本地地址不走系统代理。
@@ -418,3 +558,13 @@ object VlcMediaFactory {
         }
     }
 }
+
+
+
+
+
+
+
+
+
+

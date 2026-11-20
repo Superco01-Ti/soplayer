@@ -418,6 +418,22 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
             session = current.session,
             displayName = current.title,
             onBack = { viewModel.onBackPressed() },
+            api = quark,
+            /*
+             * 切集。
+             *
+             * 复用 `playVideo` —— 它已经做全了「取会话 + 找字幕 + 进播放页」。
+             * 不传 siblings：换集后目录可能不同（跨季），让它自己查更保险；
+             * 而且这一步本来就要等网络，多一次列目录不额外拖慢体感。
+             *
+             * 起一个独立协程：`onPickEpisode` 是普通回调，
+             * 不能直接 suspend。
+             */
+            onPickEpisode = { fid, name ->
+                scope.launch {
+                    playVideo(fid = fid, siblings = null, displayName = name)
+                }
+            },
         )
     }
 

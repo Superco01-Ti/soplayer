@@ -209,7 +209,7 @@ object PlayerConfig {
         val ok = when (key) {
             "subtitleBaseSp" -> { subtitleBaseSp = v; true }
             "subtitleScale" -> {
-                subtitleDefaultScale = v.coerceIn(SubtitlePrefs.MIN_SCALE, SubtitlePrefs.MAX_SCALE)
+                subtitleDefaultScale = v.coerceIn(0.5f, 3f)
                 true
             }
             "subtitlePosRange" -> { subtitlePosRangeDp = v; true }

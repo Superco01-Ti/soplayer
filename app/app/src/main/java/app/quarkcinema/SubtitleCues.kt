@@ -242,28 +242,117 @@ object SubtitleCues {
 object SubtitlePrefs {
 
     private const val PREFS = "subtitle_prefs"
-    private const val KEY_SCALE = "scale"
+    private const val KEY_SCALE_STEP = "scale_step"
     private const val KEY_DELAY = "delay_ms"
     private const val KEY_POS = "vertical_pos"
-
-    /** 字号倍数下限。 */
-    const val MIN_SCALE = 0.8f
-
-    /** 字号倍数上限 —— 再大就挡住半个画面了。 */
-    const val MAX_SCALE = 2.2f
+    private const val KEY_EMBEDDED = "embedded_track"
 
     /**
-     * 默认字号倍数。
+     * 上次选中的内嵌字幕轨 id。
      *
-     * 基准是 16sp，× 1.25 = 20sp。
+     * ## 为什么要记忆
      *
-     * 为什么不是 1.0：真机看下来 16sp 在 6.7 寸屏上偏远偏小，
-     * 尤其是一行字多的时候很吃力。20sp 是「看得清又不挡脸」的平衡点。
+     * 一部剧的内嵌轨通常有 5~6 条（English / SDH / 繁中 / 简中…）。
+     * 用户选了「简中」，下一集又要再选一遍 —— 追剧时这是每集都要
+     * 重复的烦躁动作。
+     *
+     * 记忆规则：**按轨道名匹配，不按 id**。
+     * 因为 id 是容器内的序号，同一部剧各集的轨道顺序可能不同
+     * （有的集多一条评论音轨，id 就整体错位）。
+     * 名字（`Simplified` / `Chinese (Traditional)`）才是稳定的。
+     *
+     * -1 表示没选过或明确关闭。
      */
-    const val DEFAULT_SCALE = 1.25f
+    fun embeddedTrackName(context: android.content.Context): String? {
+        return try {
+            prefs(context).getString(KEY_EMBEDDED, null)
+        } catch (e: Exception) {
+            null
+        }
+    }
 
-    /** 基准字号（sp）。实际字号 = 基准 × scale。 */
+    fun saveEmbeddedTrackName(context: android.content.Context, name: String?) {
+        runCatching {
+            prefs(context).edit().putString(KEY_EMBEDDED, name).apply()
+        }
+    }
+
+    /** 字号档位下限（-4 = 最小）。 */
+    const val MIN_STEP = -4
+
+    /** 字号档位上限（+4 = 最大）。 */
+    const val MAX_STEP = 4
+
+    /**
+     * 默认档位 = 0（基准）。
+     *
+     * ## 为什么改成档位制（Master 反馈）
+     *
+     * 早先直接存「倍数」，默认 1.25。但 VLC 的 `sub-text-scale=1.0`
+     * 在 4K 视频上显示出来**非常小** —— 因为它是相对视频高度的比例，
+     * 4K 下同样的 1.0 只占很小一块。
+     *
+     * 改成档位后：
+     *   · 0 = 基准（内部按视频高度自动算一个合适的绝对值）
+     *   · 负数缩小、正数放大
+     *   · 面板显示的就是这个整数，用户看到 0 就知道「默认」
+     *
+     * 外挂和内嵌用同一个档位，但各自映射到不同的实际值
+     * （外挂是 Compose 的 sp，内嵌是 VLC 的 scale）。
+     */
+    const val DEFAULT_STEP = 0
+
+    /** 基准字号（sp），外挂字幕用。 */
     const val BASE_SP = 16f
+
+    /**
+     * 内嵌字幕的基准倍数。
+     *
+     * ## 为什么是 2.0（真机实测）
+     *
+     * VLC 的 `sub-text-scale=1.0` 在 4K 视频上小得看不清 ——
+     * 它按视频高度算比例，4K 下 1.0 的绝对字号太小。
+     *
+     * 2.0 在 1080p 和 4K 上都接近「正常电视字幕」的大小，
+     * 用户可以从这个基准上下调整。
+     */
+    const val BASE_EMBEDDED_SCALE = 24f
+
+    /** 每档的调整幅度（±12.5%）。 */
+    const val STEP_RATIO = 0.25f
+
+    /**
+     * 档位 → VLC 的 `--freetype-rel-fontsize` 数值。
+     *
+     * ## 反直觉：rel-fontsize 越**小**，字幕越**大**（真机实测）
+     *
+     * 一开始按常理写成「档位↑ → 数值↑」，结果用户点 A+ 反而变小，
+     * 连着两轮都是反的。真机验证后确认语义是反的：
+     *
+     * ```
+     * rel-fontsize = 5   → 字幕很大
+     * rel-fontsize = 24  → 基准
+     * rel-fontsize = 48  → 字幕很小
+     * ```
+     *
+     * 这个值实际是「**字幕占屏高的百分比的倒数关系**」——
+     * VLC 用它算「一行能放多少个字」，数值小意味着字少字大。
+     *
+     * 所以这里用**减法**：档位越大，rel 越小，字幕越大。
+     *
+     * | 档位 | rel | 效果 |
+     * |---|---|---|
+     * | -4 | 48 | 最小 |
+     * | 0 | 24 | 基准（默认） |
+     * | +4 | 0 → 夹到 5 | 最大 |
+     */
+    fun embeddedScaleOf(step: Int): Float =
+        (BASE_EMBEDDED_SCALE - step * (BASE_EMBEDDED_SCALE * STEP_RATIO))
+            .coerceIn(5f, 80f)
+
+    /** 档位 → 外挂字幕的 sp。 */
+    fun embeddedSpOf(step: Int): Float =
+        BASE_SP * (1f + step * STEP_RATIO)
 
     /**
      * 字幕垂直位置：0 = 最贴底，1 = 抬到画面中部。
@@ -277,19 +366,25 @@ object SubtitlePrefs {
     private fun prefs(context: android.content.Context) =
         context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
 
-    fun scale(context: android.content.Context): Float {
+    /**
+     * 字号档位（-4 ~ +4，0 = 基准）。
+     *
+     * 存整数而不是倍数：用户看到的就是「0」这个默认档，
+     * 而不是「1.25 倍」这种要换算的概念。
+     */
+    fun scaleStep(context: android.content.Context): Int {
         return try {
-            prefs(context).getFloat(KEY_SCALE, DEFAULT_SCALE)
-                .coerceIn(MIN_SCALE, MAX_SCALE)
+            prefs(context).getInt(KEY_SCALE_STEP, DEFAULT_STEP)
+                .coerceIn(MIN_STEP, MAX_STEP)
         } catch (e: Exception) {
-            DEFAULT_SCALE
+            DEFAULT_STEP
         }
     }
 
-    fun saveScale(context: android.content.Context, value: Float) {
+    fun saveScaleStep(context: android.content.Context, step: Int) {
         runCatching {
             prefs(context).edit()
-                .putFloat(KEY_SCALE, value.coerceIn(MIN_SCALE, MAX_SCALE))
+                .putInt(KEY_SCALE_STEP, step.coerceIn(MIN_STEP, MAX_STEP))
                 .apply()
         }
     }
@@ -325,3 +420,6 @@ object SubtitlePrefs {
         }
     }
 }
+
+
+

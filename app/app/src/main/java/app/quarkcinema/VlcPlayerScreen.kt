@@ -305,8 +305,41 @@ fun VlcPlayerScreen(
      * 名字是 "Track 1" 这种占位 —— 真正的语言和编码要从
      * `mp4Info.audio` 里补（VLC 不解析这些）。
      */
-    var audioTracks by remember { mutableStateOf<List<Pair<Int, String>>>(emptyList()) }
+    /*
+     * 音轨 —— 拆成「原始 id」和「显示标签」两层。
+     *
+     * ## 为什么不能在同一处算
+     *
+     * VLC 的轨道列表在第一帧就可用，但 MP4 的语言/编码探测是异步的
+     * （要读 4.7MB 的 moov，慢节点上要 2~3 秒）。
+     *
+     * 早先在 Vout 里一次性算标签，那时 `mp4Info` 还是 null ——
+     * 标签退化成了"音轨 1"，编码和声道全丢了（真机日志证实）。
+     *
+     * 拆开后：id 列表由 VLC 驱动，标签由 `mp4Info` 变化驱动，
+     * 探测一回来标签就自动补全。
+     */
+    var audioIds by remember { mutableStateOf<List<Int>>(emptyList()) }
     var currentAudio by remember { mutableStateOf(-1) }
+
+    val audioTracks: List<Pair<Int, String>> = remember(audioIds, mp4Info) {
+        if (audioIds.isNotEmpty()) {
+            android.util.Log.i(
+                "VlcPlayer",
+                "音轨标签(${mp4Info?.audio?.size ?: -1}): " +
+                    audioIds.mapIndexed { pos, id ->
+                        buildAudioLabel(mp4Info?.audio?.getOrNull(id - 1), pos + 1, audioIds.size)
+                    }.joinToString(),
+            )
+        }
+        audioIds.mapIndexed { pos, id ->
+            id to buildAudioLabel(
+                meta = mp4Info?.audio?.getOrNull(id - 1),
+                ordinal = pos + 1,
+                total = audioIds.size,
+            )
+        }
+    }
 
     /** 画质抽屉是否展开。 */
     var showQualityDrawer by remember { mutableStateOf(false) }
@@ -778,28 +811,16 @@ fun VlcPlayerScreen(
                      * 按顺序对齐：VLC 的轨道 id 从 1 开始，mp4 的 audio
                      * 列表也是按 trak 顺序，两边下标差 1。
                      */
+                    /*
+                     * 音轨 id 列表（纯 VLC 侧信息，第一帧就可用）。
+                     *
+                     * 显示标签由 `mp4Info` 派生（见 audioTracks），
+                     * 不在这里算 —— 探测是异步的，这里算会拿到空元数据。
+                     */
                     runCatching {
-                        val raw = mp.audioTracks?.filter { it.id > 0 } ?: emptyList()
-                        val info = mp4Info?.audio ?: emptyList()
-
-                        audioTracks = raw.map { t ->
-                            // 按 (id - 1) 找对应的 MP4 音轨信息
-                            val meta = info.getOrNull(t.id - 1)
-                            val label = buildString {
-                                append(audioLanguageLabel(meta?.language ?: ""))
-                                if (meta != null) {
-                                    meta.codec?.let {
-                                        append(" · ")
-                                        append(audioCodecLabel(it))
-                                    }
-                                    if (meta.channels > 0) {
-                                        append(" · ")
-                                        append(channelLabel(meta.channels))
-                                    }
-                                }
-                            }
-                            t.id to label.ifBlank { t.name }
-                        }
+                        val ids = mp.audioTracks?.filter { it.id > 0 }?.map { it.id }
+                            ?: emptyList()
+                        if (ids != audioIds) audioIds = ids
                         if (currentAudio < 0) currentAudio = mp.audioTrack
                     }
                 }
@@ -2891,4 +2912,59 @@ private fun QualityDrawer(
         }
     }
 }
+
+
+/**
+ * 音轨的显示文案。
+ *
+ * ## 为什么不再一律显示「未标注」
+ *
+ * MP4 的 `mdhd.language` 是 `und` 或 0 时表示**文件压根没写语言**
+ * （规范里的 "undetermined"）。这是容器层面的官方说法：信息不存在。
+ *
+ * 想补上只有两条路，都不划算：
+ *   · 从文件名猜（`CHS`/`ENG`）—— 猜错比不标更糟
+ *   · 音频指纹 + ML 语言识别 —— 要引入上百 MB 的模型、解码音频、
+ *     首次等几秒，嘈杂场景还不准。破坏性远超收益。
+ *
+ * 所以改成**按信息量决定显示什么**：
+ *
+ * ```
+ * 只有 1 条音轨   →  AAC · 立体声          （没有歧义，不需要语言）
+ * 多条且无语言    →  音轨 2 · AAC · 立体声   （用序号区分，这是唯一的信息）
+ * 有语言标记      →  国语 · AAC            （正常显示）
+ * ```
+ *
+ * 「未标注」只会在「多条音轨里某条没写语言、另一条写了」时出现 ——
+ * 那时它才真的传达了「这条不知道是哪国话」。
+ */
+private fun buildAudioLabel(
+    meta: Mp4Probe.AudioInfo?,
+    ordinal: Int,
+    total: Int,
+): String {
+    val lang = meta?.language.orEmpty()
+    val hasRealLang = lang.isNotBlank() &&
+        !lang.equals("und", ignoreCase = true)
+
+    return buildString {
+        when {
+            hasRealLang -> append(audioLanguageLabel(lang))
+            // 多条音轨：用序号区分（这是文件里唯一可靠的信息）
+            total > 1 -> append("音轨 $ordinal")
+            // 单条音轨：不标语言，直接说编码
+            else -> Unit
+        }
+
+        if (meta != null) {
+            if (isNotEmpty() && meta.codec.isNotBlank()) append(" · ")
+            if (meta.codec.isNotBlank()) append(audioCodecLabel(meta.codec))
+            if (meta.channels > 0) {
+                if (isNotEmpty()) append(" · ")
+                append(channelLabel(meta.channels))
+            }
+        }
+    }.ifBlank { "音轨 $ordinal" }
+}
+
 

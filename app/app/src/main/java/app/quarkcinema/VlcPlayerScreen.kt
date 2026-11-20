@@ -1754,6 +1754,7 @@ fun VlcPlayerScreen(
                     subtitlePos = v
                     SubtitlePrefs.savePosition(context, v)
                 },
+                delayMs = subtitleDelayMs,
                 fullscreen = isFullscreen,
                 onPick = { id ->
                     val ourIndex = id - 1
@@ -1800,6 +1801,8 @@ private fun VlcSubtitleMenu(
     onScale: (Float) -> Unit,
     position: Float,
     onPosition: (Float) -> Unit,
+    /** 当前字幕延迟（毫秒）。面板要显示它，用户才知道调到了哪。 */
+    delayMs: Long,
     /** 是否全屏。全屏时面板靠右，避免挡住画面正中。 */
     fullscreen: Boolean,
     onPick: (Int) -> Unit,
@@ -1983,9 +1986,42 @@ private fun VlcSubtitleMenu(
             }
 
             Box(Modifier.padding(top = 10.dp))
-            Text("字幕延迟", color = Color(0xFF8A94A6), fontSize = 12.sp)
+            /*
+             * 字幕延迟。
+             *
+             * ## 为什么必须显示当前值（Master 反馈）
+             *
+             * 早先只有四个按钮，没有任何回显 —— 用户点两下 +0.5s
+             * 之后完全不知道现在偏了多少。调时间轴本来就是个
+             * 「边看边微调」的过程，看不到基准等于闭眼调。
+             *
+             * 现在标题右侧常驻显示当前值（如 `+0.5s` / `0.0s`），
+             * 每点一次立刻更新。
+             */
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("字幕延迟", color = Color(0xFF8A94A6), fontSize = 12.sp)
+                Text(
+                    text = formatDelay(delayMs),
+                    color = if (delayMs == 0L) Color(0xFF8A94A6) else Color(0xFF5B6EF5),
+                    fontSize = 12.sp,
+                )
+            }
             Row {
-                // 单位毫秒。统一 Long，避免 listOf 推导成 Any
+                /*
+                 * 四个增量按钮。
+                 *
+                 * ## 语义是「在当前基础上再加」
+                 *
+                 * 不是「跳到 +0.5s」，而是「现在的基础上 +0.5s」。
+                 * 这样用户连点三下 +0.5s 得到 +1.5s，
+                 * 而不是三次都停在 +0.5s。
+                 *
+                 * 单位毫秒。统一 Long，避免 listOf 推导成 Any。
+                 */
                 listOf(-1000L to "-1s", -500L to "-0.5s", 500L to "+0.5s", 1000L to "+1s")
                     .forEach { (deltaMs, label) ->
                         Text(
@@ -1997,6 +2033,23 @@ private fun VlcSubtitleMenu(
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
                         )
                     }
+            }
+
+            /*
+             * 归零。
+             *
+             * 调歪了想回到原始时间轴，一个个点回去太麻烦。
+             * 单独给一个按钮，语义明确。
+             */
+            if (delayMs != 0L) {
+                Text(
+                    text = "重置延迟",
+                    color = Color(0xFF8A94A6),
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .clickable { onDelay(-delayMs) }
+                        .padding(top = 4.dp, bottom = 6.dp),
+                )
             }
         }
     }
@@ -2289,4 +2342,25 @@ private fun trimRate(rate: Float): String {
     }
 }
 
+
+
+/**
+ * 字幕延迟的显示文案。
+ *
+ * 规则：
+ *   · 0       → `0.0s`（不显示符号，看起来像"没偏移"）
+ *   · 正数     → `+0.5s`（字幕延后出现）
+ *   · 负数     → `-1.0s`（字幕提前出现）
+ *
+ * 保留一位小数 —— 我们的调节粒度就是 500ms，再多一位是噪音。
+ */
+private fun formatDelay(ms: Long): String {
+    if (ms == 0L) return "0.0s"
+    val seconds = ms / 1000f
+    return if (seconds > 0) {
+        "+%.1fs".format(seconds)
+    } else {
+        "%.1fs".format(seconds)
+    }
+}
 

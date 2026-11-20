@@ -111,6 +111,13 @@ data class VlcPlayRequest(
     val subtitles: List<VlcSubtitle>,
     /** 起播位置（毫秒）。 */
     val startMs: Long = 0L,
+    /**
+     * 解码模式。
+     *
+     * 由 `DecoderPreference.resolve()` 决定 —— 它会按设备能力
+     * 和片源编码自动选择或降级（见 DecoderMode.kt）。
+     */
+    val decoderMode: DecoderMode = DecoderMode.HARDWARE,
 )
 
 /** 一条外挂字幕。 */
@@ -160,6 +167,33 @@ object VlcMediaFactory {
 
         // ---------------------------------------------------------- 基本参数
         media.addOption(":network-caching=$NETWORK_CACHING_MS")
+
+        /*
+         * 解码模式。
+         *
+         * ## 学自爆米花 + LibVLC 官方（反编译 `Media.setHWDecoderEnabled`）
+         *
+         * 官方对硬解的处理不是写死一个 `--avcodec-hw`，而是拼
+         * `:codec=<模块>[,all]`：
+         *
+         * ```
+         * 纯软解     :codec=all
+         * 硬解优先   :codec=mediacodec_ndk,all     ← all 是软解兜底
+         * 强制硬解   :codec=mediacodec_ndk
+         * ```
+         *
+         * `mediacodec_ndk` 是 Android 5+ 的模块名（更早用 `mediacodec_jni`）。
+         *
+         * 这项必须在 `setMedia` 之前加，VLC 只在打开媒体时读一次。
+         */
+        DecoderOptions.forMode(request.decoderMode).forEach { opt ->
+            media.addOption(opt)
+        }
+        android.util.Log.i(
+            "VlcMediaFactory",
+            "解码模式=${request.decoderMode.label} " +
+                "选项=${DecoderOptions.forMode(request.decoderMode)}",
+        )
 
         /*
          * 本地地址不走系统代理。

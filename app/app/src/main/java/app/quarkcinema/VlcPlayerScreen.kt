@@ -248,6 +248,125 @@ fun VlcPlayerScreen(
     var subtitleIndex by remember(session.mediaUrl) { mutableStateOf(-1) }
 
     /*
+     * MP4 元数据（HDR / 音轨语言）。
+     *
+     * ## 为什么要自己解析
+     *
+     * VLC 的 Java 层只给分辨率和 codec 名，`profile` / `description`
+     * 全是 -1 / null，音轨也只有 "Track 1" 这种占位名。
+     *
+     * 而产品要展示的是「杜比视界 / HDR10 / 普通」和「国语 / 粤语」——
+     * 这些信息都在 MP4 的 moov box 里，只能自己读。
+     *
+     * 探测在 IO 线程做，不阻塞起播；失败了就退化成只用 VLC 的信息。
+     */
+    var mp4Info by remember(session.mediaUrl) { mutableStateOf<Mp4Probe.Result?>(null) }
+
+    /*
+     * 设备能力（HDR 支持 + 硬解支持）。
+     *
+     * 进程内缓存，探测一次就够 —— `MediaCodecList` 枚举在低端机上
+     * 要几十毫秒，每次进播放页都跑是浪费。
+     */
+    val caps = remember { DisplayCapabilities.detect(context) }
+
+    /*
+     * 当前解码模式。
+     *
+     * 初值先按「设备能力 + 片源编码」自动决定，等 mp4Info 探测完
+     * 再用真实编码复算一次（见下面的 LaunchedEffect）。
+     *
+     * 这样即使设备不支持硬解，也不会「默认硬解 → 起播报错」，
+     * 而是直接以软解起播。
+     */
+    var decoderMode by remember {
+        mutableStateOf(
+            DecoderPreference.resolve(context, caps, codec = null).mode
+        )
+    }
+
+    /** 自动降级的说明（非空时在画质抽屉里提示）。 */
+    var decoderNotice by remember { mutableStateOf<String?>(null) }
+
+    /*
+     * 用户切换解码模式后重建播放器。
+     *
+     * VLC 的解码模块是 `Media` 的选项，只在打开媒体时读一次 ——
+     * 改它必须重建 Media 和 MediaPlayer，不能热切。
+     *
+     * 用一个递增的 key 触发 `DisposableEffect` 重跑。
+     */
+    var decoderEpoch by remember { mutableStateOf(0) }
+
+    /*
+     * 音轨列表与当前选中。
+     *
+     * `mp.audioTracks` 给的是 `TrackDescription`（id + name），
+     * 名字是 "Track 1" 这种占位 —— 真正的语言和编码要从
+     * `mp4Info.audio` 里补（VLC 不解析这些）。
+     */
+    var audioTracks by remember { mutableStateOf<List<Pair<Int, String>>>(emptyList()) }
+    var currentAudio by remember { mutableStateOf(-1) }
+
+    /** 画质抽屉是否展开。 */
+    var showQualityDrawer by remember { mutableStateOf(false) }
+
+    /** VLC 报的码率（第一帧后才有值，用于抽屉展示）。 */
+    var videoBitrate by remember { mutableStateOf(0) }
+
+    /**
+     * 这台设备能不能硬解**当前片源**。
+     *
+     * 探测前按「有没有硬解器」粗判，探测后按真实编码精确判断。
+     */
+    val hardwareAvailable: Boolean = run {
+        val codec = mp4Info?.video?.codec
+        if (codec != null) {
+            DisplayCapabilities.canHardwareDecode(caps, codec)
+        } else {
+            caps.hasHardwareDecoder
+        }
+    }
+
+    LaunchedEffect(session.mediaUrl) {
+        if (session.totalBytes <= 0L) return@LaunchedEffect
+        val info = withContext(Dispatchers.IO) {
+            Mp4Probe.probe(session.totalBytes) { off, len ->
+                proxy.readRange(off, len)
+            }
+        }
+        mp4Info = info
+        android.util.Log.i(
+            "VlcPlayer",
+            "MP4 探测：视频=${info.video?.let {
+                "${it.width}x${it.height} ${it.codec} ${it.bitDepth}bit ${it.hdr.label}"
+            }} 音轨=${info.audio.size} 条 " +
+                info.audio.joinToString { "${it.language}/${it.codec}/${it.channels}ch" },
+        )
+
+        /*
+         * 拿到真实编码后，重算解码模式。
+         *
+         * 探测前 `codec = null`，`resolve` 只能按「有没有硬解器」粗判。
+         * 现在知道是 avc1 还是 hvc1 了，可以精确判断这台设备到底
+         * 能不能硬解**这个**编码。
+         */
+        val resolved = DecoderPreference.resolve(context, caps, info.video?.codec)
+        if (resolved.mode != decoderMode) {
+            android.util.Log.i(
+                "VlcPlayer",
+                "解码模式调整为 ${resolved.mode.label}（${resolved.reason}）",
+            )
+            decoderMode = resolved.mode
+            decoderNotice = if (resolved.autoSwitched) resolved.reason else null
+            // 触发播放器重建，让新选项生效
+            decoderEpoch++
+        } else if (resolved.autoSwitched) {
+            decoderNotice = resolved.reason
+        }
+    }
+
+    /*
      * 默认选第一条字幕。
      *
      * ## 为什么不依赖 VLC 的 spu track
@@ -591,7 +710,7 @@ fun VlcPlayerScreen(
      *
      * 现在只认 mediaUrl —— 换片才重建，同一部片从头到尾一个实例。
      */
-    DisposableEffect(session.mediaUrl) {
+    DisposableEffect(session.mediaUrl, decoderEpoch) {
         val libVlc = VlcEngine.get(context)
         val mp = MediaPlayer(libVlc)
         player = mp
@@ -633,12 +752,55 @@ fun VlcPlayerScreen(
                             if (t.width > 0 && t.height > 0) {
                                 videoWidth = t.width
                                 videoHeight = t.height
+                                /*
+                                 * 打全字段 —— 画质识别要靠这些。
+                                 *
+                                 * VLC 的 `VideoTrack` 只有宽高/SAR/帧率/朝向，
+                                 * `Track` 基类才有 codec / profile / bitrate。
+                                 * 两边的字段都打出来，才能确定画质展示能写多细。
+                                 */
                                 android.util.Log.i(
                                     "VlcPlayer",
-                                    "视频分辨率 ${t.width}x${t.height}",
+                                    "视频轨 ${t.width}x${t.height} " +
+                                        "codec=${t.codec} orig=${t.originalCodec} " +
+                                        "profile=${t.profile} level=${t.level} " +
+                                        "bitrate=${t.bitrate} desc=${t.description}",
                                 )
                             }
                         }
+                    }
+                    /*
+                     * 音轨 —— 每帧渲染时同步一次。
+                     *
+                     * `mp.audioTracks` 给的是 `TrackDescription`（id + "Track N"），
+                     * 语言和编码要从 `mp4Info.audio` 补。
+                     *
+                     * 按顺序对齐：VLC 的轨道 id 从 1 开始，mp4 的 audio
+                     * 列表也是按 trak 顺序，两边下标差 1。
+                     */
+                    runCatching {
+                        val raw = mp.audioTracks?.filter { it.id > 0 } ?: emptyList()
+                        val info = mp4Info?.audio ?: emptyList()
+
+                        audioTracks = raw.map { t ->
+                            // 按 (id - 1) 找对应的 MP4 音轨信息
+                            val meta = info.getOrNull(t.id - 1)
+                            val label = buildString {
+                                append(audioLanguageLabel(meta?.language ?: ""))
+                                if (meta != null) {
+                                    meta.codec?.let {
+                                        append(" · ")
+                                        append(audioCodecLabel(it))
+                                    }
+                                    if (meta.channels > 0) {
+                                        append(" · ")
+                                        append(channelLabel(meta.channels))
+                                    }
+                                }
+                            }
+                            t.id to label.ifBlank { t.name }
+                        }
+                        if (currentAudio < 0) currentAudio = mp.audioTrack
                     }
                 }
 
@@ -696,7 +858,7 @@ fun VlcPlayerScreen(
      * 两个播放器抢同一个代理连接，VLC 那边就报 connection failure。
      * 用一个标记把起播锁成一次。
      */
-    var started by remember(session.mediaUrl) { mutableStateOf(false) }
+    var started by remember(session.mediaUrl, decoderEpoch) { mutableStateOf(false) }
 
     /*
      * 续播位置（毫秒）。
@@ -709,13 +871,28 @@ fun VlcPlayerScreen(
      *   · 太靠后（> 95%）→ 当看完了，从头开始
      * 否则会出现「点开就剩 30 秒」或者「点开直接跳结尾」。
      */
-    val resumeMs = remember(session.mediaUrl) {
-        val saved = PlaybackProgress.positionOf(context, session.fid)
-        if (saved <= 10_000L) {
-            0L
+    val resumeMs = remember(session.mediaUrl, decoderEpoch) {
+        /*
+         * 切换解码模式时（epoch > 0）从**当前播放位置**续播。
+         *
+         * ## 为什么不重新读 PlaybackProgress
+         *
+         * 那是「上次退出时的位置」，而切换解码是同一场观看的中间动作。
+         * 用户看到 1:22，切个软解却跳回 1:16，体感是"进度回滚了"。
+         *
+         * 所以：首播读存档，重建读内存里的 positionMs。
+         */
+        if (decoderEpoch > 0 && positionMs > 10_000L) {
+            android.util.Log.i("VlcPlayer", "重建续播 ${positionMs / 1000} 秒")
+            positionMs
         } else {
-            android.util.Log.i("VlcPlayer", "续播位置 ${saved / 1000} 秒")
-            saved
+            val saved = PlaybackProgress.positionOf(context, session.fid)
+            if (saved <= 10_000L) {
+                0L
+            } else {
+                android.util.Log.i("VlcPlayer", "续播位置 ${saved / 1000} 秒")
+                saved
+            }
         }
     }
 
@@ -769,6 +946,7 @@ fun VlcPlayerScreen(
              * 传毫秒，`VlcMediaFactory` 会转成 `:start-time` 秒给 VLC。
              */
             startMs = resumeMs,
+            decoderMode = decoderMode,
         )
         val media = VlcMediaFactory.create(VlcEngine.get(context), request)
         mp.media = media
@@ -1651,6 +1829,32 @@ fun VlcPlayerScreen(
                             }
                         }
 
+                        // 画质
+                        /*
+                         * 画质按钮。
+                         *
+                         * 文字用当前分辨率的简称（4K / 1080P），
+                         * 比一个抽象图标更直观 —— 用户一眼知道现在什么画质。
+                         */
+                        Text(
+                            text = run {
+                                val w = mp4Info?.video?.width ?: videoWidth
+                                when {
+                                    w >= 3800 -> "4K"
+                                    w >= 2500 -> "2K"
+                                    w >= 1900 -> "1080P"
+                                    w >= 1200 -> "720P"
+                                    w > 0 -> "${w}P"
+                                    else -> "画质"
+                                }
+                            },
+                            color = Color(0xFFE8EDF7),
+                            fontSize = 13.sp,
+                            modifier = Modifier
+                                .clickable { showQualityDrawer = !showQualityDrawer }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+
                         // 倍速
                         /*
                          * 点一下循环切档。
@@ -1728,6 +1932,46 @@ fun VlcPlayerScreen(
                     }
                 }
             }
+        }
+
+        // ---------------------------------------------------------- 画质抽屉
+        if (showQualityDrawer) {
+            QualityDrawer(
+                video = mp4Info?.video,
+                vlcWidth = videoWidth,
+                vlcHeight = videoHeight,
+                bitrate = videoBitrate,
+                caps = caps,
+                decoderMode = decoderMode,
+                decoderNotice = decoderNotice,
+                hardwareAvailable = hardwareAvailable,
+                audioTracks = audioTracks,
+                currentAudio = currentAudio,
+                onDecoder = { mode ->
+                    /*
+                     * 切解码模式 = 重建播放器。
+                     *
+                     * VLC 的解码模块是 Media 的选项，只在打开媒体时
+                     * 读一次，没法热切。这里记住用户选择 + 递增 epoch，
+                     * `DisposableEffect` 的 key 变化就会重建。
+                     */
+                    if (mode != decoderMode) {
+                        DecoderPreference.save(context, mode)
+                        decoderMode = mode
+                        decoderNotice = null
+                        decoderEpoch++
+                        android.util.Log.i("VlcPlayer", "用户切到 ${mode.label}，重建播放器")
+                    }
+                    showQualityDrawer = false
+                },
+                onAudio = { id ->
+                    player?.setAudioTrack(id)
+                    currentAudio = id
+                    showQualityDrawer = false
+                },
+                onDismiss = { showQualityDrawer = false },
+                fullscreen = isFullscreen,
+            )
         }
 
         // ---------------------------------------------------------- 字幕选单
@@ -1816,7 +2060,12 @@ private fun VlcSubtitleMenu(
             .clickable(
                 indication = null,
                 interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-            ) { onDismiss() },
+            ) { onDismiss() }
+            /*
+             * 边距加在外层 —— 见 QualityDrawer 里的说明，
+             * 加在 Column 上会让贴右侧的面板被屏幕裁掉。
+             */
+            .then(if (fullscreen) Modifier.padding(end = 20.dp) else Modifier),
         /*
          * 全屏时靠右，非全屏居中。
          *
@@ -1852,13 +2101,6 @@ private fun VlcSubtitleMenu(
                  */
                 .background(Color(0xA61A1A22), shape = RoundedCornerShape(12.dp))
                 .padding(16.dp)
-                /*
-                 * 全屏时贴右留 20dp 缝，不要真的顶着屏幕边 ——
-                 * 横屏全面屏的边缘有圆角，贴死会被切掉一块。
-                 */
-                .then(
-                    if (fullscreen) Modifier.padding(end = 20.dp) else Modifier
-                )
                 .clickable(
                     indication = null,
                     interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
@@ -2361,6 +2603,292 @@ private fun formatDelay(ms: Long): String {
         "+%.1fs".format(seconds)
     } else {
         "%.1fs".format(seconds)
+    }
+}
+
+
+
+/**
+ * ISO-639-2 三字母语言码 → 中文名。
+ *
+ * MP4 的 `mdhd` 里存的是三字母码（`chi` / `eng` / `jpn`…），
+ * 用户看不懂，转成中文。
+ *
+ * 常见码表覆盖影视里 99% 的情况；不认识的原样显示（比如 `und`
+ * 是"未定义"，直接显示成"未标注"）。
+ */
+private fun audioLanguageLabel(code: String): String {
+    if (code.isBlank()) return "未标注"
+    return when (code.lowercase()) {
+        "chi", "zho", "cmn" -> "国语"
+        "yue" -> "粤语"
+        "eng" -> "英语"
+        "jpn" -> "日语"
+        "kor" -> "韩语"
+        "fra", "fre" -> "法语"
+        "deu", "ger" -> "德语"
+        "spa" -> "西班牙语"
+        "rus" -> "俄语"
+        "ita" -> "意大利语"
+        "por" -> "葡萄牙语"
+        "tha" -> "泰语"
+        "hin" -> "印地语"
+        "und" -> "未标注"
+        else -> code
+    }
+}
+
+/** MP4 audio sample entry → 可读的编码名。 */
+private fun audioCodecLabel(fourcc: String): String = when (fourcc.lowercase()) {
+    "mp4a" -> "AAC"
+    "ac-3" -> "杜比 AC-3"
+    "ec-3" -> "杜比 EAC-3"
+    "dtsc" -> "DTS"
+    "flac" -> "FLAC"
+    "opus" -> "Opus"
+    "alac" -> "ALAC"
+    else -> fourcc
+}
+
+/** 声道数 → 布局名。 */
+private fun channelLabel(ch: Int): String = when (ch) {
+    1 -> "单声道"
+    2 -> "立体声"
+    6 -> "5.1"
+    8 -> "7.1"
+    else -> "${ch}声道"
+}
+
+/**
+ * 画质抽屉。
+ *
+ * ## 为什么叫"抽屉"却做成了面板
+ *
+ * Master 要的交互是「点画质按钮 → 弹抽屉」。这里用居中/靠右的
+ * 半透明面板实现，和字幕面板同一套视觉，用户不用学两套。
+ *
+ * ## 三块内容
+ *
+ * ```
+ * 画质
+ *   3840×2160 · 杜比视界 · HEVC 10bit · 25.0Mbps     ← 当前片源实况
+ *   [原画]  [低清]
+ *
+ * 解码
+ *   [硬解] [硬解+] [软解] [软解+]
+ *   硬解不可用时的置灰 + 一行说明
+ *
+ * 音轨
+ *   国语 · AAC · 立体声
+ *   粤语 · AAC · 5.1
+ * ```
+ */
+@Composable
+private fun QualityDrawer(
+    video: Mp4Probe.VideoInfo?,
+    vlcWidth: Int,
+    vlcHeight: Int,
+    bitrate: Int,
+    caps: DisplayCapabilities.Result,
+    decoderMode: DecoderMode,
+    decoderNotice: String?,
+    hardwareAvailable: Boolean,
+    audioTracks: List<Pair<Int, String>>,
+    currentAudio: Int,
+    onDecoder: (DecoderMode) -> Unit,
+    onAudio: (Int) -> Unit,
+    onDismiss: () -> Unit,
+    fullscreen: Boolean,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xE6000000))
+            .clickable(
+                indication = null,
+                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+            ) { onDismiss() }
+            /*
+             * 边距加在**外层**，不要加在 Column 里面。
+             *
+             * 加在 Column 上时，`widthIn(max=360dp)` + `padding(end=20dp)`
+             * 会让实际占位变成 380dp，而 `CenterEnd` 又把它贴到屏幕右缘 ——
+             * 结果右半边被屏幕切掉（真机截图里"硬解"两个字只露一半）。
+             *
+             * 加在外层 Box 上，Column 就在内边距之内对齐，不会被裁。
+             */
+            .then(if (fullscreen) Modifier.padding(end = 20.dp) else Modifier),
+        contentAlignment = if (fullscreen) Alignment.CenterEnd else Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 360.dp)
+                .background(Color(0xA61A1A22), shape = RoundedCornerShape(12.dp))
+                .padding(16.dp)
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                ) { },
+        ) {
+            // ------------------------------------------------ 画质
+            Text("画质", color = Color.White, fontSize = 15.sp)
+
+            Box(Modifier.padding(top = 6.dp))
+            /*
+             * 当前片源实况。
+             *
+             * 分辨率优先用 MP4 探测的（准确），退化到 VLC 的（第一帧后才有）。
+             * HDR 类型只有 MP4 探测能给出 —— VLC 的 profile 永远是 -1。
+             */
+            val w = video?.width ?: vlcWidth
+            val h = video?.height ?: vlcHeight
+            val resLabel = when {
+                w <= 0 || h <= 0 -> "分辨率未知"
+                w >= 3800 -> "4K"
+                w >= 2500 -> "2K"
+                w >= 1900 -> "1080P"
+                w >= 1200 -> "720P"
+                else -> "${w}P"
+            }
+
+            Text(
+                text = buildString {
+                    if (w > 0 && h > 0) {
+                        append("$resLabel  ${w}×$h")
+                    } else {
+                        append(resLabel)
+                    }
+                    video?.hdr?.let {
+                        if (it != Mp4Probe.HdrType.SDR) {
+                            append(" · ")
+                            append(it.label)
+                        }
+                    }
+                    if (bitrate > 0) {
+                        append(" · ")
+                        append("%.1fMbps".format(bitrate / 1_000_000f))
+                    }
+                },
+                color = Color(0xFF5B6EF5),
+                fontSize = 13.sp,
+            )
+
+            /*
+             * 设备 HDR 支持提示。
+             *
+             * 片源是 HDR 但屏幕不支持时，用户会觉得"颜色发灰"，
+             * 这里点明原因，省得以为是播放器的锅。
+             */
+            if (video?.hdr != null &&
+                video.hdr != Mp4Probe.HdrType.SDR &&
+                !caps.hdrTypes.contains(video.hdr)
+            ) {
+                Text(
+                    text = "此片是${video.hdr.label}，但设备屏幕不支持，" +
+                        "画面会按 SDR 显示（颜色偏灰是正常的）",
+                    color = Color(0xFFFFB74D),
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+
+            // ------------------------------------------------ 解码
+            Box(Modifier.padding(top = 14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("解码", color = Color(0xFF8A94A6), fontSize = 12.sp)
+                Text(
+                    text = decoderMode.label,
+                    color = Color(0xFF5B6EF5),
+                    fontSize = 12.sp,
+                )
+            }
+
+            Row(modifier = Modifier.padding(top = 4.dp)) {
+                DecoderMode.entries.forEach { mode ->
+                    /*
+                     * 硬解档位在设备不支持时置灰。
+                     *
+                     * 不是"点了没反应"，而是真的视觉上灰掉、点不动 ——
+                     * 用户一眼就知道这台机器走不了硬解。
+                     */
+                    val enabled = !(mode.isHardware && !hardwareAvailable)
+                    Text(
+                        text = mode.label,
+                        color = when {
+                            !enabled -> Color(0xFF4A4F5C)
+                            mode == decoderMode -> Color(0xFF5B6EF5)
+                            else -> Color(0xFFE8EDF7)
+                        },
+                        fontSize = 13.sp,
+                        modifier = Modifier
+                            .clickable(enabled = enabled) { onDecoder(mode) }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                }
+            }
+
+            /*
+             * 说明文字。
+             *
+             * 两种情况要解释：
+             *   · 设备压根没有硬解器（置灰的理由）
+             *   · 系统自动降级过（Master 要的"说明理由"）
+             */
+            val hint = when {
+                !hardwareAvailable ->
+                    "这台设备没有可用的硬件解码器，只能软件解码"
+                decoderNotice != null -> decoderNotice
+                else -> decoderMode.description
+            }
+            Text(
+                text = hint,
+                color = if (!hardwareAvailable) Color(0xFFFFB74D) else Color(0xFF8A94A6),
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+
+            // ------------------------------------------------ 音轨
+            Box(Modifier.padding(top = 14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("音轨", color = Color(0xFF8A94A6), fontSize = 12.sp)
+                if (audioTracks.size > 1) {
+                    Text(
+                        text = "${audioTracks.size} 条",
+                        color = Color(0xFF8A94A6),
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+
+            if (audioTracks.isEmpty()) {
+                Text(
+                    "（没有识别到音轨）",
+                    color = Color(0xFF8A94A6),
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+            } else {
+                audioTracks.forEach { (id, label) ->
+                    Text(
+                        text = if (id == currentAudio) "✓  $label" else "     $label",
+                        color = if (id == currentAudio) Color(0xFF5B6EF5) else Color(0xFFE8EDF7),
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onAudio(id) }
+                            .padding(vertical = 7.dp),
+                    )
+                }
+            }
+        }
     }
 }
 

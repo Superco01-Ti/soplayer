@@ -619,6 +619,27 @@ class LocalMediaProxy(
      * 这是并行预取器的工作单元 —— 每次调用独立建连、独立 Range，
      * 所以能被 16 个线程同时跑。
      */
+    /**
+     * 供元数据探测用：按区间从上游取一段字节。
+     *
+     * ## 为什么不走本地 HTTP 代理
+     *
+     * 代理是给播放器用的（它要的是连续流）。
+     * 元数据探测只需要「给我 offset..offset+N 这段」，
+     * 直接调上游更直接，也避免和一个正在播的流抢连接。
+     *
+     * 异常一律返回空数组 —— 探测失败不该影响播放。
+     */
+    fun readRange(offset: Long, length: Int): ByteArray {
+        if (length <= 0) return ByteArray(0)
+        return try {
+            fetchRange(offset, length.toLong())
+        } catch (e: Exception) {
+            Log.w(TAG, "readRange($offset, $length) 失败: ${e.message}")
+            ByteArray(0)
+        }
+    }
+
     private fun fetchRange(start: Long, length: Long): ByteArray {
         val conn = java.net.URL(upstreamUrl).openConnection() as java.net.HttpURLConnection
         conn.connectTimeout = 15_000

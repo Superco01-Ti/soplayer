@@ -33,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -482,8 +483,33 @@ fun VlcPlayerScreen(
          * 探测前 `codec = null`，`resolve` 只能按「有没有硬解器」粗判。
          * 现在知道是 avc1 还是 hvc1 了，可以精确判断这台设备到底
          * 能不能硬解**这个**编码。
+         *
+         * ## 杜比视界必须硬解（这条优先级高于用户选择）
+         *
+         * 软解路径是 `avcodec` 解 + `swscale` 转，**没有任何一层认识
+         * IPTPQc2**。硬解能出对颜色靠的是 opaque 直通 ——
+         * 解码器直接写显示 Surface，颜色由硬件还原，VLC 完全不碰
+         * 画面帧。软解会把像素交回 VLC 自己合成，结果就是紫绿。
+         *
+         * 实测确认过：同一个 DV 片源，硬解正常，切软解立刻偏色。
+         * 所以这里直接钉死硬解，并给出原因让用户知道为什么切不过去。
          */
-        val resolved = DecoderPreference.resolve(context, caps, info.video?.codec)
+        val codec = info.video?.codec
+        val isDovi = info.video?.hdr == Mp4Probe.HdrType.DOLBY_VISION
+        val canHardware = if (codec.isNullOrBlank()) {
+            caps.hasHardwareDecoder
+        } else {
+            DisplayCapabilities.canHardwareDecode(caps, codec)
+        }
+        val resolved = if (isDovi && canHardware) {
+            DecoderPreference.Resolution(
+                mode = DecoderMode.HARDWARE,
+                autoSwitched = true,
+                reason = "杜比视界需要硬件直通解码；软解无法还原它的色彩空间，画面会偏色",
+            )
+        } else {
+            DecoderPreference.resolve(context, caps, codec)
+        }
         if (resolved.mode != decoderMode) {
             android.util.Log.i(
                 "VlcPlayer",
@@ -1410,6 +1436,30 @@ fun VlcPlayerScreen(
                                 fontSize = 12.sp,
                             )
                         }
+                    } else if (v != null && v.hdr != Mp4Probe.HdrType.SDR) {
+                        /*
+                         * HDR10 / HDR10+ / HLG。
+                         *
+                         * 这三种没有杜比那样的统一图形标识（HDR10+ 有自己的
+                         * 徽标，但 HDR10/HLG 就是文字），所以用琥珀色 + 半粗
+                         * 加粗区分，比分辨率更能说明画质。
+                         *
+                         * 触发前提是容器写了 `Colour`（MKV）或 `colr`（MP4）。
+                         * 网盘里目前没找到真 HDR 片源 —— 抓过 SPS 确认
+                         * AMZN 那个 2160p 是 8bit Main profile 的 SDR，
+                         * 不是 HDR10。这条分支是就位状态，有片源就会亮。
+                         */
+                        Text(
+                            text = v.hdr.label,
+                            color = Color(0xFFFFC107),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clickable {
+                                    openPanel = if (openPanel == "quality") null else "quality"
+                                }
+                                .padding(start = 4.dp, end = 8.dp),
+                        )
                     } else {
                         Text(
                             text = run {
@@ -3575,10 +3625,28 @@ private fun QualityDrawer(
                     } else {
                         append(resLabel)
                     }
-                    video?.hdr?.let {
-                        if (it != Mp4Probe.HdrType.SDR) {
+                    /*
+                     * 规格串：编码 · 色深 · 动态范围 · 帧率 · 码率
+                     *
+                     * 各项都只在**确实拿到了**才拼上去 —— 探测失败时
+                     * 宁可少一项，也不显示 "0bit" / "0fps" 这种假数据。
+                     */
+                    video?.let { v ->
+                        if (v.codec.isNotBlank()) {
                             append(" · ")
-                            append(it.label)
+                            append(v.codec)
+                        }
+                        if (v.bitDepth in 8..16) {
+                            append(" · ")
+                            append("${v.bitDepth}bit")
+                        }
+                        if (v.hdr != Mp4Probe.HdrType.SDR) {
+                            append(" · ")
+                            append(v.hdr.label)
+                        }
+                        if (v.frameRate > 0.0) {
+                            append(" · ")
+                            append(formatFps(v.frameRate))
                         }
                     }
                     if (bitrate > 0) {

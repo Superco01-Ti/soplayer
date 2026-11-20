@@ -410,6 +410,8 @@ object Mp4Probe {
                 var hdr = HdrType.SDR
                 var hasDovi = false
                 var transfer: Int = -1
+                /* hvcC 解析出的 SPS 色彩信息，作为 colr/mdcv 缺失时的兜底 */
+                var spsColor: HevcSps.ColorInfo? = null
 
                 walkChildren(buf, entryStart + 86, entryEnd) { type, ps, pe ->
                     when (type) {
@@ -425,11 +427,21 @@ object Mp4Probe {
                         }
                         "dvcC", "dvvC", "dvvc", "dvhe", "dvh1" -> hasDovi = true
                         "hvcC" -> {
-                            // hvcC: … 在 offset 21 有 bitDepth
-                            if (ps + 22 <= pe) {
-                                val bd = buf[ps + 21].toInt() and 0x07
-                                if (bd > 0) bitDepth = bd
+                            /*
+                             * hvcC 的内容布局和 MKV 的 CodecPrivate 完全一致，
+                             * 所以直接复用 HevcSps。
+                             *
+                             * 色深在 **byte 17**（bitDepthLumaMinus8 的低 3 位）。
+                             * 这里原先读的是 byte 21 —— 那是
+                             * constantFrameRate/numTemporalLayers/lengthSizeMinusOne
+                             * 那一段，10bit 会被算成 15bit。
+                             */
+                            val hvcC = buf.copyOfRange(ps, pe)
+                            if (hvcC.size > 18) {
+                                val bd = (hvcC[17].toInt() and 0x07) + 8
+                                if (bd in 8..12) bitDepth = bd
                             }
+                            spsColor = HevcSps.fromHvcC(hvcC)
                         }
                         "avcC" -> {
                             // avcC: … offset 4 高 2 位是 profile，位深固定 8
@@ -446,6 +458,17 @@ object Mp4Probe {
                     hasDovi -> hdr = HdrType.DOLBY_VISION
                     transfer == 16 -> if (hdr != HdrType.HDR10_PLUS) hdr = HdrType.HDR10
                     transfer == 18 -> hdr = HdrType.HLG
+                }
+
+                /*
+                 * 兜底：容器没写 `colr` / `mdcv` 时，从 SPS 的 VUI 里读。
+                 *
+                 * 和 MKV 那边同一个理由 —— 网盘片源经常只在 SPS 里
+                 * 写色彩元数据，容器层一片空白。
+                 */
+                if (hdr == HdrType.SDR && spsColor != null) {
+                    val t = spsColor!!.toHdrType()
+                    if (t != HdrType.SDR) hdr = t
                 }
 
                 onVideo(w, h, entryType, bitDepth, hdr)

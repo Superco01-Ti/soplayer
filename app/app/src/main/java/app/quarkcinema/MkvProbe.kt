@@ -415,6 +415,41 @@ object MkvProbe {
                 )
             }
 
+            /*
+             * 容器没写 `Colour` 时，退到 SPS 的 VUI 里找色彩元数据。
+             *
+             * ## 这不是"要不要"的问题，是网盘片源的现实
+             *
+             * 实测 `deaa7386...`（3840×1600、Main10）：
+             *
+             * - Matroska 里**没有** `Colour` 元素
+             * - 但 ffprobe 读同一份数据得到
+             *   `color_transfer=smpte2084` / `color_primaries=bt2020`
+             *
+             * 也就是说元数据只在 SPS 的 VUI 里。只读容器永远判 SDR ——
+             * 连 VLC 自己都没读到（真机日志 `color-transfer=0`）。
+             *
+             * SPS 解析同时能兜住色深：容器没给 `bit_depth_luma` 时
+             * 用 SPS 里的值，比猜准。
+             */
+            if (v.hdr == Mp4Probe.HdrType.SDR) {
+                val sps = HevcSps.fromHvcC(e.codecPrivate)
+                if (sps != null) {
+                    val t = sps.toHdrType()
+                    if (t != Mp4Probe.HdrType.SDR) {
+                        v = v.copy(hdr = t)
+                        android.util.Log.i(
+                            TAG,
+                            "SPS 判定 ${t.label}：transfer=${sps.transfer} " +
+                                "primaries=${sps.primaries} matrix=${sps.matrix}",
+                        )
+                    }
+                    if (v.bitDepth == 0 && sps.bitDepth in 8..12) {
+                        v = v.copy(bitDepth = sps.bitDepth)
+                    }
+                }
+            }
+
             if (v.frameRate <= 0.0 && e.frameRate > 0.0) {
                 v = v.copy(frameRate = e.frameRate)
             }

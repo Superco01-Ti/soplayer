@@ -46,6 +46,14 @@ android {
 
     buildFeatures {
         compose = true
+        /*
+         * 生成 BuildConfig。
+         *
+         * AGP 8 起默认关闭。`ConfigChannel` 用 `BuildConfig.DEBUG`
+         * 决定要不要开免编译调参通道 —— release 包里这段会被
+         * R8 整个摇掉，不留入口。
+         */
+        buildConfig = true
     }
 }
 
@@ -63,11 +71,21 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // 播放：Media3 / ExoPlayer（Apache-2.0，可闭源商用）
-    implementation("androidx.media3:media3-exoplayer:1.5.1")
-    implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
-    implementation("androidx.media3:media3-ui:1.5.1")
-    implementation("androidx.media3:media3-datasource-okhttp:1.5.1")
+    /*
+     * Media3：只留缓存的 SimpleCache
+     *
+     * 播放器已经换成 LibVLC，之前为 Media3 播放器引入的
+     * exoplayer / exoplayer-hls / ui 三个包全部不再需要。
+     *
+     * 还留这两个，是因为 `PlayCache` 用 `SimpleCache` 做块级落盘
+     * （`androidx.media3.datasource.cache.*`）。它是纯文件缓存实现，
+     * 和播放器无关，换个播放引擎照样能用。
+     *
+     * `media3-common` 要显式声明：`unstableApi` 注解定义在它里面，
+     * 而 datasource 对它的依赖不是传递可见的。
+     */
+    implementation("androidx.media3:media3-datasource:1.5.1")
+    implementation("androidx.media3:media3-common:1.5.1")
 
     // 播放底座换成 LibVLC（LGPL-2.1，可闭源商用，需保留声明）
     // 版号 3.7.7 对应 VLC 3.0.x 引擎，与网易爆米花同代

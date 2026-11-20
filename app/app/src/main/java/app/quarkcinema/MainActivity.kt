@@ -78,6 +78,23 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        /*
+         * 载入播放器可调参数。
+         *
+         * 必须在任何 Composable 读 PlayerConfig 之前完成，
+         * 否则首帧会用默认值、然后闪一下变成配置值。
+         */
+        PlayerConfig.load(this)
+
+        /*
+         * 开启免编译调参通道（仅 debug）。
+         *
+         *   adb shell am broadcast -a app.qc.config --es k subtitleScale --ef v 1.4
+         *
+         * 改完立刻生效，省掉一轮 50 秒的编译+安装+起播。
+         */
+        ConfigChannel.install(this)
+
         /**
          * 只有系统回收进程后重建时才恢复状态。
          *

@@ -185,17 +185,13 @@ data class PlaySession(
     /**
      * 视频文件名（含扩展名）。
      *
-     * ## 为什么需要它
+     * ## 保留原因
      *
-     * 外挂字幕要注入视频流（见 [SubtitleMergingProgressiveExtractor]），
-     * 而那边必须**知道用哪个容器解析器**。
+     * Media3 时代它用来决定容器解析器（`.mp4` → Mp4Extractor），
+     * 避免 sniff 导致首屏退回单连接。
      *
-     * 默认做法是 sniff（读文件头猜格式），但代价很大：
-     * sniff 要求连续字节，而我们的并行拉流是按块乱序的，
-     * 只能让 position=0 的请求退回单连接 —— 首屏速度直接掉一半。
-     *
-     * 有文件名就不用猜了：`.mp4` → Mp4Extractor，`.mkv` → MatroskaExtractor。
-     * 夸克给的原文件本来就带正确扩展名。
+     * 换到 LibVLC 后不需要这个推测了 —— VLC 自己认容器。
+     * 现在它只作为元信息保留，`Mp4Probe` 之类需要时可直接读。
      */
     val fileName: String = "",
 ) {

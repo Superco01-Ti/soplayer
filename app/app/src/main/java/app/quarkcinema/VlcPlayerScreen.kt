@@ -1060,7 +1060,7 @@ fun VlcPlayerScreen(
      */
     LaunchedEffect(showControls) {
         if (showControls) {
-            kotlinx.coroutines.delay(5_000)
+            kotlinx.coroutines.delay(PlayerConfig.controlBarHideMs)
             showControls = false
         }
     }
@@ -1297,15 +1297,15 @@ fun VlcPlayerScreen(
                          */
                         longPressJob?.cancel()
                         longPressJob = gestureScope.launch {
-                            kotlinx.coroutines.delay(LONG_PRESS_DELAY_MS)
+                            kotlinx.coroutines.delay(PlayerConfig.longPressDelayMs)
                             longPressFired.set(true)
                             player?.let { mp ->
                                 savedRate = mp.rate
-                                mp.rate = LONG_PRESS_RATE
-                                boostRate = LONG_PRESS_RATE
+                                mp.rate = PlayerConfig.longPressRate
+                                boostRate = PlayerConfig.longPressRate
                                 android.util.Log.i(
                                     "VlcPlayer",
-                                    "长按倍速 ${LONG_PRESS_RATE}x（计时触发）",
+                                    "长按倍速 ${PlayerConfig.longPressRate}x（计时触发）",
                                 )
                             }
                         }
@@ -1338,7 +1338,7 @@ fun VlcPlayerScreen(
                                 val zoomChange = event.calculateZoom()
                                 val panChange = event.calculatePan()
 
-                                val next = (userZoom * zoomChange).coerceIn(1f, 5f)
+                                val next = (userZoom * zoomChange).coerceIn(1f, PlayerConfig.zoomMax)
                                 if (next != userZoom) userZoom = next
 
                                 if (userZoom > 1f) {
@@ -1362,7 +1362,7 @@ fun VlcPlayerScreen(
                             }
 
                             // ---- 单指滑动方向判定 ----
-                            if (mode == GestureMode.UNDECIDED && totalMoved > 40f) {
+                            if (mode == GestureMode.UNDECIDED && totalMoved > PlayerConfig.directionSlopPx) {
                                 /*
                                  * 一旦判定为滑动，取消长按计时器 ——
                                  * 用户是在滑，不是要加速。
@@ -1404,7 +1404,7 @@ fun VlcPlayerScreen(
                                  * 半部片子刚好 —— 从片头滑到片尾大约划两次。
                                  */
                                 val deltaFrac = (lastPos.x - seekFromX) / size.width
-                                seekTarget = (seekFromPos + (deltaFrac * durationMs * 0.5f).toLong())
+                                seekTarget = (seekFromPos + (deltaFrac * durationMs * PlayerConfig.seekScreenRatio).toLong())
                                     .coerceIn(0L, durationMs)
                                 seekPreviewMs = seekTarget
                                 event.changes.forEach { it.consume() }
@@ -1487,12 +1487,12 @@ fun VlcPlayerScreen(
                          * 只有「没被判定为滑动、没长按」的短促单指手势才算点击。
                          */
                         if (maxPointers == 1 &&
-                            totalMoved < 30f &&
+                            totalMoved < PlayerConfig.tapSlopPx &&
                             !longPressFired.get() &&
                             mode == GestureMode.UNDECIDED
                         ) {
                             val now = android.os.SystemClock.uptimeMillis()
-                            if (now - lastTapAt < 300L) {
+                            if (now - lastTapAt < PlayerConfig.doubleTapWindowMs) {
                                 pendingSingleTap?.cancel()
                                 pendingSingleTap = null
                                 lastTapAt = 0L
@@ -1577,8 +1577,12 @@ fun VlcPlayerScreen(
              * `subtitlePos` 0~1 把缝隙线性放大，最多再往上抬 30% 屏高
              * （约 320dp 封顶）。用户看画面下方细节时可以临时抬高。
              */
-            val basePad = if (isFullscreen) 12.dp else 68.dp
-            val extraPad = (subtitlePos * 300f).dp
+            val basePad = if (isFullscreen) {
+                PlayerConfig.subtitleBasePadFullscreenDp.dp
+            } else {
+                PlayerConfig.subtitleBasePadNormalDp.dp
+            }
+            val extraPad = (subtitlePos * PlayerConfig.subtitlePosRangeDp).dp
             val bottomPad = basePad + extraPad
 
             Box(
@@ -1597,8 +1601,8 @@ fun VlcPlayerScreen(
                      *
                      * 行高按字号等比放大，否则大字会挤在一起。
                      */
-                    fontSize = (SubtitlePrefs.BASE_SP * subtitleScale).sp,
-                    lineHeight = (SubtitlePrefs.BASE_SP * subtitleScale * 1.4f).sp,
+                    fontSize = (PlayerConfig.subtitleBaseSp * subtitleScale).sp,
+                    lineHeight = (PlayerConfig.subtitleBaseSp * subtitleScale * 1.4f).sp,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     /*
                      * 描边效果：黑色阴影 + 半透明底。
@@ -2568,17 +2572,6 @@ private enum class GestureMode {
 /** 倍速档位（点一下循环）。 */
 private val PLAYBACK_RATES = floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
 
-/** 长按时的临时倍速。 */
-private const val LONG_PRESS_RATE = 2.0f
-
-/**
- * 长按触发时长（毫秒）。
- *
- * 450ms 是主流播放器的取值区间（B站/YouTube 400~500ms）：
- * 短于 350ms 容易和普通点击混淆，长于 600ms 会觉得迟钝。
- */
-private const val LONG_PRESS_DELAY_MS = 450L
-
 /**
  * 设置屏幕亮度。
  *
@@ -2986,5 +2979,9 @@ private fun buildAudioLabel(
         }
     }.ifBlank { "音轨 $ordinal" }
 }
+
+
+
+
 
 

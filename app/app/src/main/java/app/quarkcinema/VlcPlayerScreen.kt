@@ -469,7 +469,8 @@ fun VlcPlayerScreen(
         android.util.Log.i(
             "VlcPlayer",
             "元数据探测：视频=${info.video?.let {
-                "${it.width}x${it.height} ${it.codec} ${it.bitDepth}bit ${it.hdr.label}"
+                "${it.width}x${it.height} ${it.codec} ${it.bitDepth}bit ${it.hdr.label}" +
+                    (if (it.frameRate > 0.0) " ${formatFps(it.frameRate)}" else "")
             }} 音轨=${info.audio.size} 条 " +
                 info.audio.joinToString { "${it.language}/${it.codec}/${it.channels}ch" },
         )
@@ -1379,8 +1380,20 @@ fun VlcPlayerScreen(
                 button = {
                     Text(
                         text = run {
-                            val w = mp4Info?.video?.width ?: videoWidth
+                            val v = mp4Info?.video
+                            val w = v?.width ?: videoWidth
                             when {
+                                /*
+                                 * 杜比视界优先于分辨率。
+                                 *
+                                 * 4K 的 DV 片源如果只显示 "4K"，用户看不出
+                                 * 这台机器正在用杜比解码器出画 —— 那恰恰是
+                                 * 画质最重要的信息。而且 DV 片源必然是高
+                                 * 分辨率，"4K" 反而是多余的那半句。
+                                 */
+                                v?.hdr == Mp4Probe.HdrType.DOLBY_VISION ->
+                                    "Dolby Vision"
+
                                 w >= 3800 -> "4K"
                                 w >= 2500 -> "2K"
                                 w >= 1900 -> "1080P"
@@ -3194,6 +3207,34 @@ private fun findInternalVideoView(
     return firstNonSubtitle(layout)
 }
 
+/**
+ * 帧率显示文案。
+ *
+ * `DefaultDuration` 反算出来是浮点数，直接格式化会得到
+ * `23.976023976023978fps` 这种。这里保留两位、并去掉多余的 0：
+ *
+ * | 输入 | 输出 |
+ * |---|---|
+ * | 24.0 | `24fps` |
+ * | 23.976023976… | `23.98fps` |
+ * | 29.970029970… | `29.97fps` |
+ * | 59.940059940… | `59.94fps` |
+ *
+ * 用 `Locale.US` 是为了避免某些地区设置把小数点变成逗号。
+ */
+private fun formatFps(fps: Double): String {
+    if (fps <= 0.0) return ""
+    val rounded = Math.round(fps * 100.0) / 100.0
+    val text = if (rounded % 1.0 == 0.0) {
+        rounded.toInt().toString()
+    } else {
+        String.format(java.util.Locale.US, "%.2f", rounded)
+            .trimEnd('0')
+            .trimEnd('.')
+    }
+    return "${text}fps"
+}
+
 
 
 
@@ -3479,31 +3520,39 @@ private fun QualityDrawer(
             }
 
             /*
-             * 杜比视界引擎限制提示。
+             * 杜比视界状态说明。
              *
-             * ## 为什么必须说明（真机踩出来的）
+             * ## 这段原本是「引擎不支持」的告警，现在结论反了
              *
-             * 杜比视界 Profile 5（流媒体最常用）没有 HDR10 兼容层，
-             * 色度采样在 IPT 空间里，必须由播放器把 RPU 元数据交给
-             * 杜比专用解码器才能正确还原。
+             * 旧文案写着「当前播放引擎不支持杜比视界的动态元数据，
+             * 画面颜色会偏粉或偏绿」—— 那是**换自编译 LibVLC 之前**
+             * 的事实：官方 libvlc-all 没有 `video/dolby-vision`，
+             * 通用 HEVC 解码器不处理 RPU，画面确实紫绿。
              *
-             * 真机日志证明 LibVLC 3.0 不做这件事：
-             * ```
-             * MediaCodec: Component:c2.qti.hevc.decoder   ← 通用 HEVC
-             * VLC decoder: output: ... unknown            ← 色彩格式没识别
-             * ```
-             * 结果就是画面发粉/发绿。
+             * 现在项目内置的是打过 58 个 DV 补丁的 VLC 3.0.25，
+             * 走 opaque 直通让 `c2.qti.dv.decoder` 出画，颜色由硬件
+             * 还原。真机日志：`Dolby Vision profile 5 (no EL):
+             * decoder c2.qti.dv.decoder`，满帧零丢帧。
              *
-             * 设备其实支持（能探到 video/dolby-vision），
-             * 问题在 VLC 这一层。所以只能如实说明，避免用户
-             * 以为是我们的播放器画质不行。
+             * 所以这里改成**如实报告当前状态**：
+             *
+             * - 设备支持 DV 且片源是 DV → 说明正在硬解直通（正面信息）
+             * - 设备不支持 → 才提醒可能偏色
+             *
+             * 判据只依赖 `caps`（设备声明的 HDR 能力），
+             * 不再猜引擎。
              */
             if (video?.hdr == Mp4Probe.HdrType.DOLBY_VISION) {
+                val dvSupported =
+                    caps.hdrTypes.contains(Mp4Probe.HdrType.DOLBY_VISION)
                 Text(
-                    text = "此片是杜比视界。当前播放引擎不支持杜比视界的" +
-                        "动态元数据，画面颜色会偏粉或偏绿 —— 这是引擎限制，" +
-                        "不是片源或设备的问题。",
-                    color = Color(0xFFFFB74D),
+                    text = if (dvSupported) {
+                        "杜比视界 · 硬件直通解码，颜色由解码器还原（不做软件色调映射）"
+                    } else {
+                        "此设备未声明支持杜比视界：Profile 5 片源可能偏色，" +
+                            "Profile 8 会退到 HDR10 兼容层"
+                    },
+                    color = if (dvSupported) Color(0xFF81C784) else Color(0xFFFFB74D),
                     fontSize = 11.sp,
                     modifier = Modifier.padding(top = 4.dp),
                 )

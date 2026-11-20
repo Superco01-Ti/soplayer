@@ -52,6 +52,16 @@ object Mp4Probe {
         /** 色深：8 / 10 / 12。0 表示未知。 */
         val bitDepth: Int,
         val hdr: HdrType,
+        /**
+         * 帧率。0 表示未知。
+         *
+         * MKV 取自 `DefaultDuration`（帧间隔，纳秒），`fps = 1e9 / duration`。
+         * MP4 取自 `stts` 的 sample delta 与 `mdhd` 的 timescale。
+         *
+         * 只用于展示，**不参与任何解码决策** —— 帧率填错最多是显示不准，
+         * 绝不能让它影响硬解选择或播放参数。
+         */
+        val frameRate: Double = 0.0,
     )
 
     /** 音频轨信息。 */

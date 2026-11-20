@@ -263,6 +263,9 @@ object MkvProbe {
 
         /** 从 BlockAdditionMapping 读到的 DV profile；0 = 不是杜比视界。 */
         var doviProfile = 0
+
+        /** 帧率；0 = 未知。 */
+        var frameRate = 0.0
     }
 
     private fun parseTrackEntry(data: ByteArray, start: Int, end: Int): Entry {
@@ -278,6 +281,20 @@ object MkvProbe {
                 }
 
                 CODEC_ID -> e.codec = readString(data, el.dataStart, el.size.toInt())
+
+                /*
+                 * 帧率：MKV 直接给「帧间隔（纳秒）」，
+                 * `fps = 1e9 / DefaultDuration`。
+                 *
+                 * 恒定帧率（CFR）才有这个元素；VFR 的片子没有，
+                 * 保持 0 表示未知 —— 不硬猜。
+                 */
+                DEFAULT_DURATION -> {
+                    val ns = readUInt(data, el.dataStart, el.size)
+                    if (ns in 1..1_000_000_000L) {
+                        e.frameRate = 1_000_000_000.0 / ns.toDouble()
+                    }
+                }
 
                 LANGUAGE -> e.language = readString(data, el.dataStart, el.size.toInt())
 
@@ -396,6 +413,10 @@ object MkvProbe {
                     TAG,
                     "杜比视界：profile=${if (dovi > 0) dovi.toString() else "未知（有标记）"}",
                 )
+            }
+
+            if (v.frameRate <= 0.0 && e.frameRate > 0.0) {
+                v = v.copy(frameRate = e.frameRate)
             }
             e.video = v
         }
@@ -839,6 +860,9 @@ object MkvProbe {
      * 只搜 CodecPrivate 永远读不到 —— 之前就是这样一直判成 SDR。
      */
     private const val BLOCK_ADDITION_MAPPING = 0x41E4L
+
+    /** 帧间隔（纳秒）。fps = 1e9 / value。 */
+    private const val DEFAULT_DURATION = 0x23E383L
 
     private const val BLOCK_ADD_ID_VALUE = 0x41E7L
     private const val BLOCK_ADD_ID_TYPE = 0x41EDL

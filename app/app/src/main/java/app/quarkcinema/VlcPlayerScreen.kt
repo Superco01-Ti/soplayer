@@ -155,7 +155,17 @@ fun VlcPlayerScreen(
     var durationMs by remember { mutableLongStateOf(0L) }
     var isPlaying by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
-    var showSubtitleMenu by remember { mutableStateOf(false) }
+
+    /**
+     * 当前展开的面板 id；null 表示没有面板展开。
+     *
+     * ## 为什么是一个变量而不是每个面板一个 bool
+     *
+     * 面板是互斥的 —— 同时开两个会互相遮挡。用一个 id 表达
+     * 「谁开着」，天然避免了「两个都开」的非法状态，
+     * 也省掉每加一个面板就要加一个新 bool 的样板。
+     */
+    var openPanel by remember { mutableStateOf<String?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
     /*
@@ -341,8 +351,7 @@ fun VlcPlayerScreen(
         }
     }
 
-    /** 画质抽屉是否展开。 */
-    var showQualityDrawer by remember { mutableStateOf(false) }
+
 
     /** VLC 报的码率（第一帧后才有值，用于抽屉展示）。 */
     var videoBitrate by remember { mutableStateOf(0) }
@@ -1109,6 +1118,161 @@ fun VlcPlayerScreen(
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
 
+        // ---------------------------------------------------------- 面板容器
+        /*
+         * 面板注册表（借鉴 DSH 的插件哲学）。
+         *
+         * ## 加一个面板 = 往这个列表追加一项
+         *
+         * 每个面板自带「按钮长什么样」和「内容长什么样」，
+         * 主界面只负责遍历渲染和按 id 挂载 —— 不需要知道
+         * 面板内部有任何状态。
+         *
+         * 所以新增播放列表、弹幕设置之类的面板时，
+         * 不用改这里之外任何一行代码。
+         *
+         * ## 为什么 content 用 lambda 而不是 early-return
+         *
+         * 面板都带大量闭包捕获（当前值 + 回调）。写成 lambda
+         * 让它们在列表构建时才求值，重组时自然拿到最新状态。
+         */
+        val panels = listOf(
+            // ---- 画质 ----
+            PlayerPanel(
+                id = "quality",
+                slot = PanelSlot.LEADING,
+                button = {
+                    Text(
+                        text = run {
+                            val w = mp4Info?.video?.width ?: videoWidth
+                            when {
+                                w >= 3800 -> "4K"
+                                w >= 2500 -> "2K"
+                                w >= 1900 -> "1080P"
+                                w >= 1200 -> "720P"
+                                w > 0 -> "${w}P"
+                                else -> "画质"
+                            }
+                        },
+                        color = Color(0xFFE8EDF7),
+                        fontSize = 13.sp,
+                        modifier = Modifier
+                            .clickable {
+                                openPanel = if (openPanel == "quality") null else "quality"
+                            }
+                            .padding(start = 4.dp, end = 8.dp),
+                    )
+                },
+                content = {
+                    QualityDrawer(
+                        video = mp4Info?.video,
+                        vlcWidth = videoWidth,
+                        vlcHeight = videoHeight,
+                        bitrate = videoBitrate,
+                        caps = caps,
+                        decoderMode = decoderMode,
+                        decoderNotice = decoderNotice,
+                        hardwareAvailable = hardwareAvailable,
+                        audioTracks = audioTracks,
+                        currentAudio = currentAudio,
+                        onDecoder = { mode ->
+                            /*
+                             * 切解码模式 = 重建播放器。
+                             *
+                             * VLC 的解码模块是 Media 的选项，只在打开媒体时
+                             * 读一次，没法热切。这里记住用户选择 + 递增 epoch，
+                             * `DisposableEffect` 的 key 变化就会重建。
+                             */
+                            if (mode != decoderMode) {
+                                DecoderPreference.save(context, mode)
+                                decoderMode = mode
+                                decoderNotice = null
+                                decoderEpoch++
+                                android.util.Log.i("VlcPlayer", "用户切到 ${mode.label}，重建播放器")
+                            }
+                            openPanel = null
+                        },
+                        onAudio = { id ->
+                            player?.setAudioTrack(id)
+                            currentAudio = id
+                            openPanel = null
+                        },
+                        onDismiss = { openPanel = null },
+                        fullscreen = isFullscreen,
+                    )
+                },
+            ),
+
+            // ---- 字幕 ----
+            PlayerPanel(
+                id = "subtitle",
+                button = {
+                    IconButton(
+                        onClick = {
+                            openPanel = if (openPanel == "subtitle") null else "subtitle"
+                        },
+                    ) {
+                        Icon(
+                            Icons.Filled.ClosedCaption,
+                            "字幕",
+                            tint = if (subtitleIndex >= 0) Color(0xFF5B6EF5) else Color.White,
+                        )
+                    }
+                },
+                content = {
+                    VlcSubtitleMenu(
+                        /*
+                         * 轨道列表直接来自 `session.subtitles`。
+                         *
+                         * 值用「下标 + 1」保持和 `subtitleIndex` 的换算一致
+                         * （`onPick` 里减 1 还原）。
+                         */
+                        tracks = session.subtitles.mapIndexed { i, t ->
+                            (i + 1) to t.name
+                        },
+                        current = if (subtitleIndex >= 0) subtitleIndex + 1 else -1,
+                        scale = subtitleScale,
+                        onScale = { v ->
+                            subtitleScale = v
+                            // 立刻落盘 —— 用户调完就走，不能指望 onDispose
+                            SubtitlePrefs.saveScale(context, v)
+                        },
+                        position = subtitlePos,
+                        onPosition = { v ->
+                            subtitlePos = v
+                            SubtitlePrefs.savePosition(context, v)
+                        },
+                        delayMs = subtitleDelayMs,
+                        fullscreen = isFullscreen,
+                        onPick = { id ->
+                            val ourIndex = id - 1
+                            subtitleIndex =
+                                if (ourIndex in session.subtitles.indices) ourIndex else -1
+                            openPanel = null
+                        },
+                        onDelay = { deltaMs ->
+                            /*
+                             * 字幕延时由我们自己的显示层负责。
+                             *
+                             * 早先调 `mp.spuDelay`，那是 VLC 内部渲染用的；
+                             * 我们不再走 VLC 渲染，调它没意义。
+                             */
+                            subtitleDelayMs += deltaMs
+                            SubtitlePrefs.saveDelay(context, subtitleDelayMs)
+                            android.util.Log.i("VlcPlayer", "字幕偏移 ${subtitleDelayMs}ms")
+                        },
+                        onDismiss = { openPanel = null },
+                    )
+                },
+            ),
+        )
+
+        /*
+         * 挂载当前展开的面板。
+         *
+         * 只按 id 找 —— 没找到就什么都不渲染（openPanel 为 null
+         * 或指向一个已不存在的面板时，天然安全）。
+         */
         // ---------------------------------------------------------- 视频画面
         /*
          * 用 VLCVideoLayout。
@@ -1814,32 +1978,14 @@ fun VlcPlayerScreen(
                      */
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         /*
-                         * 画质状态（最左）。
+                         * 左侧状态区：只渲染 `slot = LEADING` 的面板按钮。
                          *
-                         * 放在播放键左侧而不是右侧 —— 它是**状态展示**，
-                         * 不是播放操作。状态类信息统一靠左，操作类靠右，
-                         * 符合主流播放器的信息分区习惯。
-                         *
-                         * 点一下打开画质抽屉。
+                         * 现在是画质状态（显示当前分辨率）。
+                         * 将来要在左边加别的状态按钮，往 panels 列表
+                         * 追加一项并标 LEADING 即可，这里不用动。
                          */
-                        Text(
-                            text = run {
-                                val w = mp4Info?.video?.width ?: videoWidth
-                                when {
-                                    w >= 3800 -> "4K"
-                                    w >= 2500 -> "2K"
-                                    w >= 1900 -> "1080P"
-                                    w >= 1200 -> "720P"
-                                    w > 0 -> "${w}P"
-                                    else -> "画质"
-                                }
-                            },
-                            color = Color(0xFFE8EDF7),
-                            fontSize = 13.sp,
-                            modifier = Modifier
-                                .clickable { showQualityDrawer = !showQualityDrawer }
-                                .padding(start = 4.dp, end = 8.dp),
-                        )
+                        panels.filter { it.slot == PanelSlot.LEADING }
+                            .forEach { it.button() }
 
                         IconButton(
                             onClick = {
@@ -1948,14 +2094,14 @@ fun VlcPlayerScreen(
                                 .padding(horizontal = 8.dp, vertical = 6.dp),
                         )
 
-                        // 字幕
-                        IconButton(onClick = { showSubtitleMenu = !showSubtitleMenu }) {
-                            Icon(
-                                Icons.Filled.ClosedCaption,
-                                "字幕",
-                                tint = if (subtitleIndex >= 0) Color(0xFF5B6EF5) else Color.White,
-                            )
-                        }
+                        /*
+                         * 右侧操作区：渲染 `slot = TRAILING` 的面板按钮。
+                         *
+                         * 现在是字幕。将来加播放列表、弹幕设置之类，
+                         * 往 panels 列表追加一项即可（默认就是 TRAILING）。
+                         */
+                        panels.filter { it.slot == PanelSlot.TRAILING }
+                            .forEach { it.button() }
 
                         /*
                          * 屏幕翻转（全屏）。
@@ -1979,90 +2125,8 @@ fun VlcPlayerScreen(
             }
         }
 
-        // ---------------------------------------------------------- 画质抽屉
-        if (showQualityDrawer) {
-            QualityDrawer(
-                video = mp4Info?.video,
-                vlcWidth = videoWidth,
-                vlcHeight = videoHeight,
-                bitrate = videoBitrate,
-                caps = caps,
-                decoderMode = decoderMode,
-                decoderNotice = decoderNotice,
-                hardwareAvailable = hardwareAvailable,
-                audioTracks = audioTracks,
-                currentAudio = currentAudio,
-                onDecoder = { mode ->
-                    /*
-                     * 切解码模式 = 重建播放器。
-                     *
-                     * VLC 的解码模块是 Media 的选项，只在打开媒体时
-                     * 读一次，没法热切。这里记住用户选择 + 递增 epoch，
-                     * `DisposableEffect` 的 key 变化就会重建。
-                     */
-                    if (mode != decoderMode) {
-                        DecoderPreference.save(context, mode)
-                        decoderMode = mode
-                        decoderNotice = null
-                        decoderEpoch++
-                        android.util.Log.i("VlcPlayer", "用户切到 ${mode.label}，重建播放器")
-                    }
-                    showQualityDrawer = false
-                },
-                onAudio = { id ->
-                    player?.setAudioTrack(id)
-                    currentAudio = id
-                    showQualityDrawer = false
-                },
-                onDismiss = { showQualityDrawer = false },
-                fullscreen = isFullscreen,
-            )
-        }
-
-        // ---------------------------------------------------------- 字幕选单
-        if (showSubtitleMenu) {
-            VlcSubtitleMenu(
-                /*
-                 * 轨道列表直接来自 `session.subtitles`。
-                 *
-                 * 值用「下标 + 1」保持和 `subtitleIndex` 的换算一致
-                 * （`onPick` 里减 1 还原）。
-                 */
-                tracks = session.subtitles.mapIndexed { i, t ->
-                    (i + 1) to t.name
-                },
-                current = if (subtitleIndex >= 0) subtitleIndex + 1 else -1,
-                scale = subtitleScale,
-                onScale = { v ->
-                    subtitleScale = v
-                    // 立刻落盘 —— 用户调完就走，不能指望 onDispose
-                    SubtitlePrefs.saveScale(context, v)
-                },
-                position = subtitlePos,
-                onPosition = { v ->
-                    subtitlePos = v
-                    SubtitlePrefs.savePosition(context, v)
-                },
-                delayMs = subtitleDelayMs,
-                fullscreen = isFullscreen,
-                onPick = { id ->
-                    val ourIndex = id - 1
-                    subtitleIndex = if (ourIndex in session.subtitles.indices) ourIndex else -1
-                    showSubtitleMenu = false
-                },
-                onDelay = { deltaMs ->
-                    /*
-                     * 字幕延时由我们自己的显示层负责。
-                     *
-                     * 早先调 `mp.spuDelay`，那是 VLC 内部渲染用的；
-                     * 我们不再走 VLC 渲染，调它没意义。
-                     */
-                    subtitleDelayMs += deltaMs
-                    SubtitlePrefs.saveDelay(context, subtitleDelayMs)
-                    android.util.Log.i("VlcPlayer", "字幕偏移 ${subtitleDelayMs}ms")
-                },
-                onDismiss = { showSubtitleMenu = false },
-            )
+        panels.firstOrNull { it.id == openPanel }?.let { panel ->
+            panel.content()
         }
     }
 }
@@ -2979,6 +3043,10 @@ private fun buildAudioLabel(
         }
     }.ifBlank { "音轨 $ordinal" }
 }
+
+
+
+
 
 
 

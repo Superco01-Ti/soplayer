@@ -1809,6 +1809,34 @@ fun VlcPlayerScreen(
                      * 底部只放「和播放本身有关」的控件。
                      */
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        /*
+                         * 画质状态（最左）。
+                         *
+                         * 放在播放键左侧而不是右侧 —— 它是**状态展示**，
+                         * 不是播放操作。状态类信息统一靠左，操作类靠右，
+                         * 符合主流播放器的信息分区习惯。
+                         *
+                         * 点一下打开画质抽屉。
+                         */
+                        Text(
+                            text = run {
+                                val w = mp4Info?.video?.width ?: videoWidth
+                                when {
+                                    w >= 3800 -> "4K"
+                                    w >= 2500 -> "2K"
+                                    w >= 1900 -> "1080P"
+                                    w >= 1200 -> "720P"
+                                    w > 0 -> "${w}P"
+                                    else -> "画质"
+                                }
+                            },
+                            color = Color(0xFFE8EDF7),
+                            fontSize = 13.sp,
+                            modifier = Modifier
+                                .clickable { showQualityDrawer = !showQualityDrawer }
+                                .padding(start = 4.dp, end = 8.dp),
+                        )
+
                         IconButton(
                             onClick = {
                                 if (isPlaying) player?.pause() else player?.play()
@@ -1830,51 +1858,43 @@ fun VlcPlayerScreen(
                         /*
                          * 画面调整（仅全屏时出现）。
                          *
-                         * 非全屏时屏幕空间本来就小，塞三个按钮会挤爆；
-                         * 而且竖屏看片时用户更可能直接去全屏。
+                         * ## 为什么收敛成一个按钮
+                         *
+                         * 早先是「自适应 / 裁剪 / 拉伸」三个并排的选项，
+                         * 占掉将近三分之一的控制栏宽度，而这三个是
+                         * **互斥单选**——同时展示三个选项，对用户是噪音，
+                         * 真正的信息只有「现在是什么模式」。
+                         *
+                         * 现在一个按钮，显示当前模式，点一下循环切下一档。
+                         * 和旁边的「倍速」是同一套交互，用户不用学两套。
+                         *
+                         * 非全屏时不显示：竖屏空间本来就小，
+                         * 而且小窗下裁剪/拉伸的差异看不出来。
                          */
                         if (isFullscreen) {
-                            VideoScaleMode.entries.forEach { mode ->
-                                Text(
-                                    text = mode.label,
-                                    color = if (scaleMode == mode) {
-                                        Color(0xFF5B6EF5)
-                                    } else {
-                                        Color(0xFFE8EDF7)
-                                    },
-                                    fontSize = 12.sp,
-                                    modifier = Modifier
-                                        .clickable { scaleMode = mode }
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                                )
-                            }
+                            Text(
+                                text = scaleMode.label,
+                                /*
+                                 * 用主题蓝高亮 —— 这个按钮的文案本身就
+                                 * 是「当前状态」，配合可点击的属性，
+                                 * 蓝色让它看起来像个能操作的控件，
+                                 * 而不是一段静态说明文字。
+                                 */
+                                color = Color(0xFF5B6EF5),
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .clickable {
+                                        val all = VideoScaleMode.entries
+                                        val next = all[(scaleMode.ordinal + 1) % all.size]
+                                        scaleMode = next
+                                        android.util.Log.i(
+                                            "VlcPlayer",
+                                            "画面模式 → ${next.label}",
+                                        )
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                            )
                         }
-
-                        // 画质
-                        /*
-                         * 画质按钮。
-                         *
-                         * 文字用当前分辨率的简称（4K / 1080P），
-                         * 比一个抽象图标更直观 —— 用户一眼知道现在什么画质。
-                         */
-                        Text(
-                            text = run {
-                                val w = mp4Info?.video?.width ?: videoWidth
-                                when {
-                                    w >= 3800 -> "4K"
-                                    w >= 2500 -> "2K"
-                                    w >= 1900 -> "1080P"
-                                    w >= 1200 -> "720P"
-                                    w > 0 -> "${w}P"
-                                    else -> "画质"
-                                }
-                            },
-                            color = Color(0xFFE8EDF7),
-                            fontSize = 13.sp,
-                            modifier = Modifier
-                                .clickable { showQualityDrawer = !showQualityDrawer }
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                        )
 
                         // 倍速
                         /*

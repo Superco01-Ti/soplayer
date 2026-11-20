@@ -428,14 +428,47 @@ fun VlcPlayerScreen(
     LaunchedEffect(session.mediaUrl) {
         if (session.totalBytes <= 0L) return@LaunchedEffect
         val info = withContext(Dispatchers.IO) {
-            Mp4Probe.probe(session.totalBytes) { off, len ->
+            /*
+             * 先试 MP4，不行再试 MKV。
+             *
+             * ## 为什么必须两个都试（真机教训）
+             *
+             * 网盘里的 4K 片源**几乎全是 MKV**：
+             *   · VisionQuest...DV.H.265.mkv
+             *   · 2026.2160p.AMZN.WEB-DL...H.265.mkv
+             *   · 夸克云解压/ 下的剧集全是 mkv
+             *
+             * 早先只调 `Mp4Probe`，对这些文件一律返回空
+             * （日志：`找不到 moov box`），于是 HDR 识别
+             * **从来没工作过** —— 用户看到的标永远只有分辨率。
+             *
+             * 两个解析器各读各的容器：MP4 走 box 链，
+             * MKV 走 EBML。探测成本是一次头部读，可接受。
+             */
+            val mp4 = Mp4Probe.probe(session.totalBytes) { off, len ->
                 proxy.readRange(off, len)
+            }
+
+            if (mp4.video != null) {
+                mp4
+            } else {
+                /*
+                 * MP4 解析失败 → 试试 MKV。
+                 *
+                 * 用同一个 `readRange`，所以不需要额外打开文件。
+                 * MkvProbe 返回 null 表示「确实不是 MKV」，
+                 * 这时退回 MP4 的空结果（至少音轨信息一致）。
+                 */
+                val mkv = MkvProbe.probe(session.totalBytes) { off, len ->
+                    proxy.readRange(off, len)
+                }
+                mkv ?: mp4
             }
         }
         mp4Info = info
         android.util.Log.i(
             "VlcPlayer",
-            "MP4 探测：视频=${info.video?.let {
+            "元数据探测：视频=${info.video?.let {
                 "${it.width}x${it.height} ${it.codec} ${it.bitDepth}bit ${it.hdr.label}"
             }} 音轨=${info.audio.size} 条 " +
                 info.audio.joinToString { "${it.language}/${it.codec}/${it.channels}ch" },
@@ -1695,6 +1728,39 @@ fun VlcPlayerScreen(
                  * 把超出的部分裁掉 —— `clipChildren` 就是这个开关。
                  */
                 (lv as android.view.ViewGroup).clipChildren = true
+
+                /*
+                 * ## 持续保证视频层居中
+                 *
+                 * 只在 attachViews 之后设一次是不够的：真机实测
+                 * **一转屏 gravity 就被重置回 -1**（画面重新贴到左上角）：
+                 *
+                 *   竖屏 #0 layout=1280x2772 sv=1280x720 at(0,1026) g17  ✓
+                 *   横屏 #1 layout=2772x1280 sv=2276x1280 at(0,0)  g-1  ✗
+                 *
+                 * 根因：`ViewStub.inflate()` 生成的 LayoutParams 不带
+                 * stub 上写的 `layout_gravity="center"`，尺寸是 VLC 后来
+                 * 算的、位置却始终没有约束。转屏时布局重算，
+                 * LayoutParams 回到默认值，居中就丢了。
+                 *
+                 * 挂在 OnLayoutChangeListener 上做兜底：每次布局变化都
+                 * 检查一次，缺居中就补。改完 gravity 已经是 CENTER，
+                 * 下一轮判定不再进入，不会无限递归。
+                 */
+                lv.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                    runCatching {
+                        val sv = findInternalVideoView(v as
+                            org.videolan.libvlc.util.VLCVideoLayout)
+                        val lp = sv?.layoutParams
+                            as? android.widget.FrameLayout.LayoutParams
+                        if (sv != null && lp != null &&
+                            lp.gravity != android.view.Gravity.CENTER
+                        ) {
+                            lp.gravity = android.view.Gravity.CENTER
+                            sv.layoutParams = lp
+                        }
+                    }
+                }
                 lv
             },
             update = { layout ->
@@ -1705,39 +1771,62 @@ fun VlcPlayerScreen(
                     /*
                      * attachViews(layout, displayManager, subtitles, textureView)
                      *
-                     * ## 第三个参数必须是 false（真机对照验证）
+                     * ## 第三个参数：从 false 改回 true，因为渲染路径变了
                      *
-                     * 做过严格对照：同一片源、同一设备，只改这个参数。
+                     * ### 以前为什么是 false
                      *
-                     * | subtitles | 画面 | 字幕大小 |
-                     * |---|---|---|
-                     * | `true`  | **偏移**（画面偏上、下方黑边变大） | 正常 |
-                     * | `false` | 正常 | 正常 |
+                     * 那时 VLC 走 gles2（GL 渲染），内嵌字幕由 `spu text`
+                     * 的 freetype 模块直接叠在 GL 输出上，不需要字幕
+                     * Surface。而传 true 会 inflate 官方布局里的
+                     * `subtitles_surface_stub` —— 它声明的是 **1dp × 1dp**，
+                     * 一旦参与 `VLCVideoLayout`（FrameLayout）的测量，
+                     * VLC 重算视频区域后画面就偏了（真机对照：偏上、
+                     * 下方黑边变大）。所以当时选 false。
                      *
-                     * ## 为什么 true 会让画面偏移
+                     * ### 为什么现在必须 true
                      *
-                     * 传 true 会 inflate 官方布局里的
-                     * `subtitles_surface_stub` —— 那个 stub 声明的是
-                     * **1dp × 1dp**。它作为 `VLCVideoLayout`（FrameLayout）
-                     * 的子视图参与测量，即使把尺寸改成撑满，也会影响
-                     * 父容器的布局计算，VLC 重算视频尺寸后画面就偏了。
+                     * 杜比视界要它。DV Profile 5 的像素是 IPTPQc2，
+                     * gles2 不认识，画面紫绿。正确路径是 opaque 直通
+                     * （解码器直接写显示 Surface，色彩由硬件还原）。
+                     * 但直通模式下 VLC 拿不到画面帧，没法把字幕混进
+                     * 视频 —— 它需要一块独立的字幕 Surface 来画。
+                     * 没有这块 Surface，VLC 3.0 原本会直接放弃 opaque
+                     * 回退 gles2（就是紫色的来源），我们已在
+                     * `modules/video_output/android/display.c` 里把
+                     * 那个致命退出改成警告，并同步把 AAR 里
+                     * `vlc_video_layout.xml` 的字幕 stub 从 1dp
+                     * 改成 match_parent + center，让字幕层真正可用。
                      *
-                     * ## 为什么 false 也不影响字幕
+                     * ### 如果画面又开始偏移
                      *
-                     * 这个片源的内嵌字幕（MKV 文本轨）由 VLC 的
-                     * **spu text 渲染器**处理，它会自动叠在视频输出上，
-                     * 不需要我们额外提供 surface。真机日志确认：
-                     * `libvlc spu text: using text renderer module "freetype"`
-                     *
-                     * 之前误以为「字幕被烧进 4K 纹理所以极小」，那个判断
-                     * 是错的 —— 字幕大小一直正常，问题只在画面偏移。
-                     *
-                     * ## 结论
-                     *
-                     * 字幕走 VLC 默认路径（不动 surface），画面保持正常。
-                     * 内嵌字幕的字号/位置由 VLC 控制，我们不做像素级干预。
+                     * 先量 `layout.width/height` 与视频可见区域的差，
+                     * 再确认字幕 SurfaceView 的 LayoutParams 是不是被
+                     * VLC 的 Java 层改回 1dp。别急着回退参数 ——
+                     * 回退等于放弃杜比视界色彩。
                      */
-                    mp.attachViews(layout, null, false, false)
+                    mp.attachViews(layout, null, true, false)
+
+                    /*
+                     * ## 不要动 VLC 的 scaleType（保持默认 SURFACE_BEST_FIT）
+                     *
+                     * 试过设成 `SURFACE_FILL`，想让 View 铺满从而「不偏移」，
+                     * 结果画面**变扁**：
+                     *
+                     * opaque 直通模式下解码器是**直接写 Surface**的，
+                     * Surface 多大就铺多满、不做比例适配。`SURFACE_FILL`
+                     * 把 Surface 变成 2772×1280（2.17:1），而片源是
+                     * 3840×2160（16:9），硬件就把 16:9 拉伸成 2.17:1。
+                     *
+                     * 所以 opaque 路径下 Surface 的宽高比**必须等于视频
+                     * 宽高比** —— 这正是默认 `SURFACE_BEST_FIT` 做的：
+                     * 它算出一个 2276×1280 的 View（正好 16:9），
+                     * 配合布局里的 `layout_gravity="center"` 居中显示。
+                     *
+                     * 结论：VLC 的这套布局对 opaque 直通是对的，
+                     * 画面位置/比例都交给它；我们只在 CROP 模式下
+                     * 对视图做**等比**放大（见 applyCropGeometry），
+                     * 不再改 scaleType。
+                     */
                 }.onFailure {
                     android.util.Log.e("VlcPlayer", "attachViews 失败: ${it.message}")
                 }
@@ -2970,28 +3059,38 @@ private fun applyCropGeometry(
     val vw = if (videoWidth > 0) videoWidth.toFloat() else 16f
     val vh = if (videoHeight > 0) videoHeight.toFloat() else 9f
 
-    // 视图当前按 MATCH_PARENT 铺满了，所以它的"基准尺寸"就是父容器
-    // 要盖满就得让「视频内容的渲染区域」超出父容器
-    val videoRatio = vw / vh
-    val parentRatio = parentW / parentH
+    /*
+     * ## 必须用视图自身的实际尺寸，并且**等比**放大
+     *
+     * 这段以前是按「视图被 MATCH_PARENT 铺满、内容被拉伸」来算的，
+     * 于是用了 `sx = ratio / parentRatio` 这种**非等比**缩放 ——
+     * 在 gles2 路径下成立，因为 GL 会在铺满的 Surface 里自己做
+     * letterbox，我们只要把那个"内容区域"拉满就行。
+     *
+     * opaque 直通后不成立了：解码器直接写 Surface，**Surface 多大
+     * 内容就铺多大**，没有中间层做比例适配。此时 VLC 的
+     * `SURFACE_BEST_FIT` 会把 Surface 设成和视频同比例
+     * （3840×2160 → 2276×1280），内容不拉伸。
+     *
+     * 所以这里改成：拿视图当前尺寸当基准，算一个**统一的**放大倍数，
+     * 让缩放后的视图刚好盖住父容器。等比是硬要求 —— 一旦 sx != sy，
+     * 画面立刻变扁/变细。
+     *
+     * 例（2772×1280 的容器、2276×1280 的视图）：
+     *   scale = max(2772/2276, 1280/1280) = max(1.218, 1.0) = 1.218
+     *   → 2772×1559，宽度填满、上下各裁掉约 140px，比例仍是 16:9。
+     */
+    val svW = sv.width.toFloat()
+    val svH = sv.height.toFloat()
+    if (svW <= 0f || svH <= 0f) return
 
-    val sx: Float
-    val sy: Float
-    if (videoRatio > parentRatio) {
-        // 视频更宽 → 高度方向要撑满，宽度溢出被裁
-        sy = 1f
-        sx = videoRatio / parentRatio
-    } else {
-        // 视频更高 → 宽度方向撑满，高度溢出被裁
-        sx = 1f
-        sy = parentRatio / videoRatio
-    }
+    val scale = maxOf(parentW / svW, parentH / svH)
 
-    sv.scaleX = sx
-    sv.scaleY = sy
+    sv.scaleX = scale
+    sv.scaleY = scale
     // 缩放以中心为基准，视觉上就是「从中间放大」
-    sv.pivotX = sv.width / 2f
-    sv.pivotY = sv.height / 2f
+    sv.pivotX = svW / 2f
+    sv.pivotY = svH / 2f
 }
 
 /**

@@ -134,6 +134,38 @@ object VlcEngine {
             )
 
             /*
+             * ## 试过但走不通：隧道播放（--mediacodec-tunneled-playback）
+             *
+             * 杜比视界 Profile 5 在非隧道模式下颜色不对（紫绿）。真机对照
+             * 实验找到了「正确」的路径：
+             *
+             * | 播放器 | 解码器 | 输出队列 | 画面 |
+             * |---|---|---|---|
+             * | Just Player（Media3） | c2.qti.dv.decoder | DQin:0/0 | ✅ 正确 |
+             * | 我们（VLC，非隧道） | c2.qti.dv.decoder | DQin:120/120 | ❌ 紫绿 |
+             *
+             * 差别不在解码器，在输出路径：隧道模式下解码器直连 Surface，
+             * 由 Codec2 的 Dolby filter 还原 IPTPQc2；非隧道下 VLC 拿到
+             * 裸 buffer 但不懂 IPTPQc2（3.0 的 libplacebo 连
+             * `PL_COLOR_SYSTEM_DOLBYVISION` 都没有），只能当 YCbCr 解。
+             *
+             * **但 VLC 3.0 的隧道实现是半成品**，加上这个参数后：
+             *
+             *   VLC: AMediaCodec.configure failed
+             *   VLC: StartMediaCodec failed
+             *
+             * 原因：`mediacodec_ndk.c` 只设了 `feature-tunneled-playback=1`，
+             * 但没有 `audio-session-id`（隧道模式的 A/V 同步靠 AudioTrack
+             * 的 session），也没有 MediaSync 驱动渲染时机 —— 这两块
+             * VideoLAN 在 VLC 4.0 才补齐。所以这条路要通，得自己给
+             * VLC 3.0 补 Java 层 AudioTrack session 传递 + native 侧
+             * setInt32("audio-session-id") + MediaSync，工作量另算。
+             *
+             * 当前选择：不启用隧道，保持可用；DV Profile 5 的色彩问题
+             * 见 docs/杜比视界.md 的「已知边界」。
+             */
+
+            /*
              * 内嵌字幕字号 —— `--freetype-rel-fontsize`。
              *
              * ## 这个值的语义是反的（真机三轮才确认）

@@ -87,9 +87,31 @@ dependencies {
     implementation("androidx.media3:media3-datasource:1.5.1")
     implementation("androidx.media3:media3-common:1.5.1")
 
-    // 播放底座换成 LibVLC（LGPL-2.1，可闭源商用，需保留声明）
-    // 版号 3.7.7 对应 VLC 3.0.x 引擎，与网易爆米花同代
-    implementation("org.videolan.android:libvlc-all:3.7.7")
+    // 播放底座：自编译的 LibVLC（LGPL-2.1，可闭源商用，需保留声明）
+    //
+    // ## 为什么不用 Maven 上的 libvlc-all:3.7.7（重要）
+    //
+    // 官方版**不支持杜比视界**：它的 mediacodec 模块里没有
+    // `video/dolby-vision` 这个 MIME，于是 VLC 只拿 `video/hevc`
+    // 去查解码器，命中的是通用 HEVC 解码器，不处理 DV 的 RPU
+    // 元数据 —— 表现为画面发粉/发绿。
+    //
+    // VLC 4.0.0-eap29 也一样没有（实测查过 .so 的字符串表），
+    // 所以升级版本解决不了。
+    //
+    // 这里用的是自己编译的 libvlc.so，打了 vlc-fel-android 的
+    // 58 个补丁（关键两个）：
+    //   · mediacodec: Dolby Vision decoder（换 MIME 到 video/dolby-vision）
+    //   · mediacodec: the Dolby Vision decoder told the stream's profile
+    //     （把 DV profile 传进 MediaFormat，否则 Codec2 默认当 Profile 5）
+    //
+    // 编译方式见 docs/杜比视界编译.md，产物在 libs/libvlc-dv-3.7.7.aar
+    //
+    // ## 注意
+    //
+    // AAR 里只保留 arm64-v8a（本机是纯 64 位系统，abilist32 为空）。
+    // 若要支持 32 位老设备，需另编一份 armeabi-v7a 并加回来。
+    implementation(files("libs/libvlc-dv-3.7.7.aar"))
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")

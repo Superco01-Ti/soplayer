@@ -54,6 +54,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val shareCrumbs = mutableStateListOf<Pair<String, String>>()
     val driveCrumbs = mutableStateListOf<Pair<String, String>>()
 
+    /**
+     * 我的网盘是否展开「非媒体资源」。
+     *
+     * ## 为什么放在 ViewModel 而不是 DrivePage 里 `remember`
+     *
+     * 用户点开提示条把隐藏项展开后，往往紧接着就点进某个目录去看 ——
+     * 返回时如果状态丢了、又全部收起，就得再点一次，很烦。
+     *
+     * `remember` 只在 DrivePage 参与组合期间有效，页面一离开就重置。
+     * 放到 ViewModel 里，活到进程结束，进目录、切页面、返回都还在。
+     *
+     * 不做到 SharedPreferences 持久化：这是「当前这一会儿想不想看
+     * 噪音」的临时意图，跨进程保留反而奇怪。
+     */
+    var driveShowNonMedia by mutableStateOf(false)
+
     /** 当前页面对应的目录栈。 */
     private fun crumbsOf(current: Screen): MutableList<Pair<String, String>>? =
         when (current) {

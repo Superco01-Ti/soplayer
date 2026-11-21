@@ -115,7 +115,8 @@ fun DrivePage(
     }
 
     /** 是否把「非媒体资源」也摆出来（摆出来但不可点）。 */
-    var showNonMedia by remember { mutableStateOf(false) }
+    val showNonMedia = viewModel.driveShowNonMedia
+    val setShowNonMedia: (Boolean) -> Unit = { viewModel.driveShowNonMedia = it }
 
     val currentFid = crumbs.lastOrNull()?.first ?: "0"
 
@@ -324,7 +325,7 @@ fun DrivePage(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .background(Color(0x14FFFFFF), RoundedCornerShape(6.dp))
-                                    .clickable { showNonMedia = !showNonMedia }
+                                    .clickable { setShowNonMedia(!showNonMedia) }
                                     .padding(horizontal = 10.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {

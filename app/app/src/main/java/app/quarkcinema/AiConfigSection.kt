@@ -3,15 +3,19 @@ package app.quarkcinema
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -26,26 +30,26 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
 /**
- * AI 配置区。
+ * AI 功能配置区（实验性）。
+ *
+ * ## 为什么叫「AI 功能」而不是「AI 辅助刮削」
+ *
+ * 刮削只是第一个用途。之后还要接字幕润色 —— 那时标题就叫
+ * 「AI 辅助刮削」会显得名不副实。
+ *
+ * 现在就叫「AI 功能」，底下小字说明当前和将来的用途。
  *
  * ## 三块
  *
- * 1. **连接**：协议、地址、Key、模型名 + 连通性测试
+ * 1. **连接**：服务商（下拉预设 + 自定义）、Key、模型（可拉取列表）
  * 2. **上下文**：最大 token 数
- * 3. **思考强度**：档位选择（默认值按规则自动算）
- *
- * ## 为什么测试按钮这么重要
- *
- * 用户填的东西有四种可能出错：地址、Key、模型名、网络。
- * 没有测试按钮的话，他只能等到刮削失败才知道，而且不知道错在哪。
- *
- * 测试按钮发一条最小请求，一次验证全部三件事，并把
- * HTTP 401/404/429 翻译成人话。
+ * 3. **思考强度**：英文档位名
  */
 @Composable
 fun AiConfigSection(
@@ -55,6 +59,7 @@ fun AiConfigSection(
     val config = remember(context) { AiConfig(context) }
     val scope = rememberCoroutineScope()
 
+    var provider by remember { mutableStateOf(detectProvider(config.baseUrl)) }
     var protocol by remember { mutableStateOf(config.protocol) }
     var baseUrl by remember { mutableStateOf(config.baseUrl) }
     var apiKey by remember { mutableStateOf(config.apiKey) }
@@ -65,9 +70,14 @@ fun AiConfigSection(
     var effortAuto by remember { mutableStateOf(config.effortIsAuto) }
 
     var editing by remember { mutableStateOf(false) }
+    var showProviderMenu by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
     var testMsg by remember { mutableStateOf<String?>(null) }
     var testOk by remember { mutableStateOf<Boolean?>(null) }
+
+    var loadingModels by remember { mutableStateOf(false) }
+    var modelOptions by remember { mutableStateOf<List<String>>(emptyList()) }
+    var showModelMenu by remember { mutableStateOf(false) }
 
     fun save() {
         config.protocol = protocol
@@ -85,19 +95,46 @@ fun AiConfigSection(
             .background(colors.surface, RoundedCornerShape(12.dp))
             .padding(horizontal = 14.dp, vertical = 14.dp),
     ) {
-        // ------------------------------------------------ 标题行
+        // ------------------------------------------------ 标题
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("AI 辅助刮削", color = colors.textMain, fontSize = 14.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("AI 功能", color = colors.textMain, fontSize = 14.sp)
+                    Spacer(Modifier.width(6.dp))
+                    /*
+                     * 实验性标签。
+                     *
+                     * 这不是免责声明式的敷衍 —— 这功能确实还没跑过
+                     * 完整链路，标出来是对用户诚实。
+                     */
+                    Text(
+                        text = "实验性",
+                        color = colors.warning,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .background(
+                                colors.warning.copy(alpha = 0.12f),
+                                RoundedCornerShape(4.dp),
+                            )
+                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                    )
+                }
                 Spacer(Modifier.height(3.dp))
                 Text(
+                    text = "接入自己的模型 API，辅助刮削与字幕生成",
+                    color = colors.textDim,
+                    fontSize = 10.sp,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
                     text = when {
-                        !config.isReady -> "未配置 · 用你自己的 API Key"
+                        !config.isReady -> "未配置"
                         config.lastTestOk -> "已配置 · 上次测试通过"
                         else -> "已配置 · 建议测一下连通性"
                     },
                     color = if (config.isReady && config.lastTestOk) colors.success else colors.textDim,
-                    fontSize = 11.sp,
+                    fontSize = 10.sp,
                 )
             }
             Text(
@@ -110,6 +147,8 @@ fun AiConfigSection(
                         if (editing) {
                             save()
                             editing = false
+                            showProviderMenu = false
+                            showModelMenu = false
                         } else {
                             editing = true
                         }
@@ -122,61 +161,89 @@ fun AiConfigSection(
 
         Spacer(Modifier.height(12.dp))
 
-        // ------------------------------------------------ 协议
-        FieldLabel("接口协议", colors)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AiConfig.Protocol.entries.forEach { p ->
-                val on = protocol == p
+        // ------------------------------------------------ 服务商
+        FieldLabel("服务商", colors)
+        Box {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceHigh, RoundedCornerShape(8.dp))
+                    .clickable {
+                        showProviderMenu = !showProviderMenu
+                        showModelMenu = false
+                    }
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
-                    text = p.label,
-                    color = if (on) Color.White else colors.textDim,
-                    fontSize = 11.sp,
-                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
-                    modifier = Modifier
-                        .background(
-                            if (on) colors.accent else colors.surfaceHigh,
-                            RoundedCornerShape(8.dp),
-                        )
-                        .clickable {
-                            protocol = p
-                            /*
-                             * 换协议时把地址重置成该协议的默认值 ——
-                             * 否则 OpenAI 的地址会带到 Anthropic 上，必然 404。
-                             *
-                             * 但如果用户改过地址（不是默认值），保留他的。
-                             */
-                            if (baseUrl.isBlank() ||
-                                AiConfig.Protocol.entries.any { it.defaultBaseUrl == baseUrl }
-                            ) {
-                                baseUrl = p.defaultBaseUrl
-                            }
-                            // 档位也重置成该协议的默认集
-                            efforts = when (p) {
-                                AiConfig.Protocol.OPENAI ->
-                                    listOf("minimal", "low", "medium", "high")
-                                AiConfig.Protocol.ANTHROPIC ->
-                                    listOf("off", "low", "medium", "high")
-                            }
-                            effortAuto = true
-                            effort = AiConfig.pickDefaultEffort(efforts)
-                        }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    text = provider.label,
+                    color = colors.textMain,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
                 )
+                Text(
+                    text = if (showProviderMenu) "▲" else "▼",
+                    color = colors.textDim,
+                    fontSize = 9.sp,
+                )
+            }
+
+            if (showProviderMenu) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp)
+                        .padding(top = 34.dp)
+                        .background(colors.surface, RoundedCornerShape(8.dp))
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    AiConfig.Provider.entries.forEach { p ->
+                        val on = p == provider
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    provider = p
+                                    showProviderMenu = false
+                                    if (p != AiConfig.Provider.CUSTOM) {
+                                        baseUrl = p.baseUrl
+                                        protocol = p.protocol
+                                        efforts = defaultEffortsOf(p.protocol)
+                                        effortAuto = true
+                                        effort = AiConfig.pickDefaultEffort(efforts)
+                                    }
+                                    // 换服务商后模型列表作废
+                                    modelOptions = emptyList()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = p.label,
+                                color = if (on) colors.accent else colors.textMain,
+                                fontSize = 12.sp,
+                                fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (on) Text("✓", color = colors.accent, fontSize = 11.sp)
+                        }
+                    }
+                }
             }
         }
 
         Spacer(Modifier.height(10.dp))
 
-        // ------------------------------------------------ 地址
+        // ------------------------------------------------ 地址（可编辑）
         FieldLabel("API 地址", colors)
         AiTextField(
             value = baseUrl,
             onValueChange = { baseUrl = it },
-            hint = protocol.defaultBaseUrl,
+            hint = "https://api.example.com/v1",
             colors = colors,
         )
         Text(
-            text = "国内模型填自己的端点，如 https://api.deepseek.com",
+            text = "已按服务商预填，可自己改",
             color = colors.textDim.copy(alpha = 0.7f),
             fontSize = 9.sp,
             modifier = Modifier.padding(top = 3.dp),
@@ -189,7 +256,7 @@ fun AiConfigSection(
         AiTextField(
             value = apiKey,
             onValueChange = { apiKey = it },
-            hint = if (protocol == AiConfig.Protocol.ANTHROPIC) "sk-ant-..." else "sk-...",
+            hint = "sk-...",
             colors = colors,
             masked = true,
         )
@@ -197,22 +264,73 @@ fun AiConfigSection(
         Spacer(Modifier.height(10.dp))
 
         // ------------------------------------------------ 模型
-        FieldLabel("模型名", colors)
-        AiTextField(
-            value = model,
-            onValueChange = { model = it },
-            hint = when (protocol) {
-                AiConfig.Protocol.OPENAI -> "如 gpt-5、deepseek-chat"
-                AiConfig.Protocol.ANTHROPIC -> "如 claude-sonnet-4-5"
-            },
-            colors = colors,
-        )
-        Text(
-            text = "不预设列表 —— 模型迭代太快，写死的列表半年就过期",
-            color = colors.textDim.copy(alpha = 0.7f),
-            fontSize = 9.sp,
-            modifier = Modifier.padding(top = 3.dp),
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            FieldLabel("模型名", colors)
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = if (loadingModels) "拉取中…" else "拉取列表",
+                color = if (loadingModels) colors.textDim else colors.accent,
+                fontSize = 9.sp,
+                modifier = Modifier
+                    .clickable(enabled = !loadingModels) {
+                        save()
+                        loadingModels = true
+                        scope.launch {
+                            val list = AiClient(config).listModels()
+                            modelOptions = list
+                            loadingModels = false
+                            if (list.isEmpty()) {
+                                testMsg = "这个端点没提供模型列表，请手填模型名"
+                                testOk = null
+                            } else {
+                                showModelMenu = true
+                            }
+                        }
+                    }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+            )
+        }
+        Box {
+            AiTextField(
+                value = model,
+                onValueChange = { model = it },
+                hint = "如 deepseek-chat",
+                colors = colors,
+            )
+            if (showModelMenu && modelOptions.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                        .padding(top = 38.dp)
+                        .background(colors.surface, RoundedCornerShape(8.dp))
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    modelOptions.forEach { m ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    model = m
+                                    showModelMenu = false
+                                }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = m,
+                                color = if (m == model) colors.accent else colors.textMain,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (m == model) Text("✓", color = colors.accent, fontSize = 10.sp)
+                        }
+                    }
+                }
+            }
+        }
 
         Spacer(Modifier.height(10.dp))
 
@@ -226,7 +344,7 @@ fun AiConfigSection(
             numeric = true,
         )
         Text(
-            text = "填 0 用模型默认。同一个模型不同供应商上限不同，猜错会被拒",
+            text = "填 0 用模型默认。同一模型不同供应商上限不同，猜错会被拒",
             color = colors.textDim.copy(alpha = 0.7f),
             fontSize = 9.sp,
             modifier = Modifier.padding(top = 3.dp),
@@ -234,13 +352,13 @@ fun AiConfigSection(
 
         Spacer(Modifier.height(12.dp))
 
-        // ------------------------------------------------ 思考强度
-        FieldLabel("思考强度", colors)
+        // ------------------------------------------------ 思考强度（英文）
+        FieldLabel("Reasoning effort", colors)
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             efforts.forEach { e ->
                 val on = effort == e
                 Text(
-                    text = effortLabelOf(e),
+                    text = e,
                     color = if (on) Color.White else colors.textDim,
                     fontSize = 11.sp,
                     fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
@@ -262,7 +380,7 @@ fun AiConfigSection(
             text = if (effortAuto) {
                 "自动：" + AiConfig.effortHint(efforts, AiConfig.pickDefaultEffort(efforts))
             } else {
-                "已手动选择「${effortLabelOf(effort)}」"
+                "已手动选择 $effort"
             },
             color = colors.textDim,
             fontSize = 9.sp,
@@ -270,7 +388,7 @@ fun AiConfigSection(
 
         Spacer(Modifier.height(14.dp))
 
-        // ------------------------------------------------ 测试按钮
+        // ------------------------------------------------ 测试
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = if (testing) "测试中…" else "测试连通性",
@@ -307,6 +425,19 @@ fun AiConfigSection(
             }
         }
 
+        /*
+         * 消耗提示。
+         *
+         * Master 明确要求告知用户。诚实说明：测试会发一条极小的
+         * 真实请求（约 10 token），而不是假装它免费。
+         */
+        Text(
+            text = "测试会发一条极小请求，消耗约 10 token",
+            color = colors.textDim.copy(alpha = 0.7f),
+            fontSize = 9.sp,
+            modifier = Modifier.padding(top = 6.dp),
+        )
+
         testMsg?.let { msg ->
             Spacer(Modifier.height(8.dp))
             Text(
@@ -321,6 +452,19 @@ fun AiConfigSection(
             )
         }
     }
+}
+
+/** 按地址反推是哪家服务商。 */
+private fun detectProvider(baseUrl: String): AiConfig.Provider {
+    if (baseUrl.isBlank()) return AiConfig.Provider.DEEPSEEK
+    return AiConfig.Provider.entries.firstOrNull {
+        it != AiConfig.Provider.CUSTOM && it.baseUrl.isNotBlank() && it.baseUrl == baseUrl
+    } ?: AiConfig.Provider.CUSTOM
+}
+
+private fun defaultEffortsOf(protocol: AiConfig.Protocol): List<String> = when (protocol) {
+    AiConfig.Protocol.OPENAI -> listOf("minimal", "low", "medium", "high")
+    AiConfig.Protocol.ANTHROPIC -> listOf("off", "low", "medium", "high")
 }
 
 @Composable
@@ -346,10 +490,7 @@ private fun AiTextField(
         value = value,
         onValueChange = onValueChange,
         singleLine = true,
-        textStyle = TextStyle(
-            color = colors.textMain,
-            fontSize = 12.sp,
-        ),
+        textStyle = TextStyle(color = colors.textMain, fontSize = 12.sp),
         cursorBrush = SolidColor(colors.accent),
         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
             keyboardType = if (numeric) {
@@ -357,10 +498,6 @@ private fun AiTextField(
             } else {
                 androidx.compose.ui.text.input.KeyboardType.Text
             },
-            /*
-             * Key 输入框关掉自动纠错和联想 ——
-             * 键盘把 `sk-xxx` 自动改成 `Sk-xxx` 会直接导致 401。
-             */
             autoCorrectEnabled = !masked,
         ),
         modifier = Modifier
@@ -374,15 +511,4 @@ private fun AiTextField(
             inner()
         },
     )
-}
-
-/** 档位名的中文显示。 */
-private fun effortLabelOf(e: String): String = when (e.lowercase()) {
-    "off", "none", "disabled" -> "关思考"
-    "minimal" -> "极低"
-    "low" -> "低"
-    "medium", "mid" -> "中"
-    "high" -> "高"
-    "max" -> "最高"
-    else -> e
 }

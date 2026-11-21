@@ -54,7 +54,17 @@ class AiConfig(context: Context) {
      * 只填到域名（含可选的路径前缀），具体端点由协议决定。
      */
     var baseUrl: String
-        get() = prefs.getString(KEY_BASE_URL, "").orEmpty().ifBlank { protocol.defaultBaseUrl }
+        get() {
+            val saved = prefs.getString(KEY_BASE_URL, "").orEmpty()
+            if (saved.isBlank()) return protocol.defaultBaseUrl
+            /*
+             * 读的时候顺手迁移旧值。
+             *
+             * 不写在 setter 里是因为旧值可能来自更早的版本，
+             * setter 那次执行时还不存在新预设 —— 只能读时兜。
+             */
+            return migrateLegacyBaseUrl(saved)
+        }
         set(v) = prefs.edit { putString(KEY_BASE_URL, v.trim().trimEnd('/')) }
 
     /** API Key。 */
@@ -154,8 +164,58 @@ class AiConfig(context: Context) {
     // ============================================================ 枚举
 
     enum class Protocol(val id: String, val label: String, val defaultBaseUrl: String) {
-        OPENAI("openai", "OpenAI 兼容", "https://api.openai.com"),
+        OPENAI("openai", "OpenAI 兼容", "https://api.openai.com/v1"),
         ANTHROPIC("anthropic", "Anthropic", "https://api.anthropic.com"),
+    }
+
+    /**
+     * 各家服务商的预设端点。
+     *
+     * ## 数据来源
+     *
+     * **不是猜的** —— 全部抄自 DSH 自己的 provider 预设表
+     * （`app.asar` 里的 `defaultBaseURL`），那是经过实际使用验证的。
+     *
+     * 早先我按印象写过 `https://open.bigmodel.cn/api/paas/v4`，
+     * 查了才发现智谱的编程端点其实是 `/api/coding/paas/v4` ——
+     * 差一个 `coding` 段。
+     *
+     * ## 关于「base 是否已含版本号」
+     *
+     * 各家不统一，这是最容易错的地方：
+     *
+     * ```
+     * OpenAI      https://api.openai.com/v1        ← 已含 /v1
+     * 智谱         https://open.bigmodel.cn/api/coding/paas/v4   ← 已含 /v4
+     * Anthropic   https://api.anthropic.com        ← 不含版本
+     * ```
+     *
+     * 所以不能盲目拼 `/v1/chat/completions` —— 见 [endpointOf]。
+     */
+    enum class Provider(
+        val label: String,
+        val baseUrl: String,
+        val protocol: Protocol,
+        /** 模型列表接口是否可用（不是所有兼容实现都实现了 /models）。 */
+        val supportsModelList: Boolean = true,
+    ) {
+        OPENAI("OpenAI 官方", "https://api.openai.com/v1", Protocol.OPENAI),
+        ANTHROPIC("Anthropic 官方", "https://api.anthropic.com", Protocol.ANTHROPIC),
+
+        DEEPSEEK("DeepSeek", "https://api.deepseek.com", Protocol.OPENAI),
+        ZHIPU("智谱 GLM", "https://open.bigmodel.cn/api/coding/paas/v4", Protocol.OPENAI),
+        MOONSHOT("月之暗面 Kimi", "https://api.moonshot.cn/v1", Protocol.OPENAI),
+        MINIMAX("MiniMax", "https://api.minimaxi.com/v1", Protocol.OPENAI),
+        STEPFUN("阶跃星辰", "https://api.stepfun.com/v1", Protocol.OPENAI),
+
+        /*
+         * 聚合平台 —— 一个 key 用多家模型，对用户来说最省事。
+         */
+        SILICONFLOW("硅基流动", "https://api.siliconflow.cn/v1", Protocol.OPENAI),
+        OPENROUTER("OpenRouter", "https://openrouter.ai/api/v1", Protocol.OPENAI),
+
+        /** 用户自己填。 */
+        CUSTOM("自定义", "", Protocol.OPENAI),
     }
 
     companion object {
@@ -172,6 +232,93 @@ class AiConfig(context: Context) {
 
         /** 保守的上下文默认值。够跑一轮刮削，又不会被大多数模型拒绝。 */
         const val DEFAULT_CONTEXT = 32_000
+
+        /**
+         * 把旧版保存的地址升级成新版预设。
+         *
+         * ## 为什么需要
+         *
+         * 早期版本的预设表里 OpenAI 是 `https://api.openai.com`
+         * （不带 `/v1`），后来改成 `https://api.openai.com/v1`。
+         *
+         * 用户设备上存的是旧值 —— 反推服务商时匹配不上，
+         * 界面显示「自定义」，而且端点拼装会多补一个 `/v1`
+         * （虽然结果碰巧正确，但语义已经乱了）。
+         *
+         * ## 怎么迁移
+         *
+         * 只认「去掉末尾 /v数字 后与某个预设相同」的情况。
+         * 用户手动改过的地址不会被误伤 —— 它匹配不上任何预设。
+         */
+        fun migrateLegacyBaseUrl(saved: String): String {
+            val s = saved.trim().trimEnd('/')
+            if (s.isBlank()) return saved
+
+            // 已经是新预设，原样返回
+            if (Provider.entries.any { it.baseUrl.isNotBlank() && it.baseUrl == s }) return s
+
+            // 去掉末尾版本号后再匹配
+            val withoutVersion = s.replace(Regex("""/v\d+$"""), "")
+            val match = Provider.entries.firstOrNull {
+                it != Provider.CUSTOM && it.baseUrl.isNotBlank() &&
+                    it.baseUrl.trimEnd('/').replace(Regex("""/v\d+$"""), "") == withoutVersion
+            } ?: return saved
+
+            return match.baseUrl
+        }
+
+        /**
+         * 拼出完整的 API 端点。
+         *
+         * ## 为什么要判断 base 里有没有版本号
+         *
+         * 各家不统一：
+         *
+         * ```
+         * OpenAI      base = https://api.openai.com/v1
+         *              → https://api.openai.com/v1/chat/completions
+         *
+         * 智谱         base = https://open.bigmodel.cn/api/coding/paas/v4
+         *              → https://open.bigmodel.cn/api/coding/paas/v4/chat/completions
+         *              （**不能**再拼 /v1，否则 404）
+         *
+         * Anthropic   base = https://api.anthropic.com
+         *              → https://api.anthropic.com/v1/messages
+         * ```
+         *
+         * 判断依据：base 末尾是否已经有 `v数字` 段。
+         * 有就当已含版本，没有才补。
+         */
+        fun endpointOf(baseUrl: String, protocol: Protocol): String {
+            val base = baseUrl.trim().trimEnd('/')
+            if (base.isBlank()) return ""
+
+            val hasVersion = Regex("""/v\d+$""").containsMatchIn(base)
+
+            return when (protocol) {
+                Protocol.OPENAI -> {
+                    val path = if (hasVersion) "chat/completions" else "v1/chat/completions"
+                    "$base/$path"
+                }
+                Protocol.ANTHROPIC -> {
+                    val path = if (hasVersion) "messages" else "v1/messages"
+                    "$base/$path"
+                }
+            }
+        }
+
+        /**
+         * 模型列表端点。
+         *
+         * 只对 OpenAI 兼容协议有意义 —— Anthropic 也有 `/v1/models`
+         * 但返回格式不同，暂时不用。
+         */
+        fun modelsEndpointOf(baseUrl: String): String {
+            val base = baseUrl.trim().trimEnd('/')
+            if (base.isBlank()) return ""
+            val hasVersion = Regex("""/v\d+$""").containsMatchIn(base)
+            return if (hasVersion) "$base/models" else "$base/v1/models"
+        }
 
         /**
          * 按规则挑默认思考档位。

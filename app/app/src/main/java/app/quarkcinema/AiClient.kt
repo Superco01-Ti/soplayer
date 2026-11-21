@@ -4,6 +4,7 @@ import app.quarkcinema.AiConfig.Companion.isOffLabel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -140,6 +141,91 @@ class AiClient(
         }
     }
 
+    // ============================================================ 拉模型列表
+
+    /**
+     * 拉取这个端点支持的模型。
+     *
+     * ## 为什么值得做
+     *
+     * 用户不知道模型 id 叫什么（`deepseek-chat`？`deepseek-v4-pro`？）。
+     * 让他去翻文档再抄过来，体验很差，而且抄错就是 404。
+     *
+     * 直接拉列表让他选，一劳永逸。
+     *
+     * ## 不消耗 token
+     *
+     * `/models` 是元数据接口，不产生推理费用。
+     *
+     * ## 不是所有实现都支持
+     *
+     * OpenAI 兼容协议里 `/models` 是**可选**的。有些代理没实现，
+     * 返回 404。那时返回空列表，让用户手填 —— 不能因此判定
+     * 「配置有错」。
+     */
+    suspend fun listModels(): List<String> = withContext(Dispatchers.IO) {
+        val url = AiConfig.modelsEndpointOf(config.baseUrl)
+        if (url.isBlank()) return@withContext emptyList()
+
+        val req = Request.Builder()
+            .url(url)
+            .apply {
+                when (config.protocol) {
+                    AiConfig.Protocol.OPENAI ->
+                        header("Authorization", "Bearer ${config.apiKey}")
+                    AiConfig.Protocol.ANTHROPIC -> {
+                        header("x-api-key", config.apiKey)
+                        header("anthropic-version", "2023-06-01")
+                    }
+                }
+            }
+            .get()
+            .build()
+
+        try {
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    android.util.Log.w("Scrape", "拉模型列表失败 HTTP ${resp.code}")
+                    return@withContext emptyList()
+                }
+                parseModelList(body)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("Scrape", "拉模型列表失败：${e.message}")
+            emptyList()
+        }
+    }
+
+    /**
+     * 解析模型列表。
+     *
+     * OpenAI 格式：`{"data":[{"id":"gpt-5",...},...]}`
+     * 有些兼容实现直接返回数组，两种都收。
+     */
+    internal fun parseModelList(json: String): List<String> {
+        val out = ArrayList<String>()
+        try {
+            val trimmed = json.trim()
+            val arr = if (trimmed.startsWith("[")) {
+                JSONArray(trimmed)
+            } else {
+                JSONObject(trimmed).optJSONArray("data")
+            } ?: return emptyList()
+
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id").ifBlank { o.optString("name") }
+                if (id.isNotBlank()) out.add(id)
+            }
+        } catch (e: Exception) {
+            return emptyList()
+        }
+        return out.sorted()
+    }
+
     // ============================================================ 补全
 
     /**
@@ -182,28 +268,15 @@ class AiClient(
         maxTokens: Int,
         temperature: Double,
     ): Triple<HttpUrl, String, Request> {
-        val base = config.baseUrl.trimEnd('/')
-        val url = HttpUrl.Builder()
-            .scheme(if (base.startsWith("https")) "https" else "http")
-            .host(base.removePrefix("https://").removePrefix("http://").substringBefore('/'))
-            .apply {
-                /*
-                 * 保留 baseUrl 里的路径前缀。
-                 *
-                 * 通义千问的兼容端点是
-                 * `https://dashscope.aliyuncs.com/compatible-mode` ——
-                 * 那个 `/compatible-mode` 必须带上，否则 404。
-                 */
-                val path = base.removePrefix("https://").removePrefix("http://")
-                    .substringAfter('/', "")
-                if (path.isNotBlank()) {
-                    path.split('/').filter { it.isNotBlank() }.forEach { addPathSegment(it) }
-                }
-            }
-            .addPathSegment("v1")
-            .addPathSegment("chat")
-            .addPathSegment("completions")
-            .build()
+        /*
+         * 端点由 [AiConfig.endpointOf] 统一算 —— 它知道各家 base 是否
+         * 已含版本号（智谱的 `/api/coding/paas/v4` 不能再拼 /v1）。
+         */
+        val url = try {
+            AiConfig.endpointOf(config.baseUrl, AiConfig.Protocol.OPENAI).toHttpUrl()
+        } catch (e: Exception) {
+            error("API 地址不合法：${config.baseUrl}")
+        }
 
         val arr = JSONArray()
         for (m in messages) {
@@ -265,13 +338,11 @@ class AiClient(
         maxTokens: Int,
         temperature: Double,
     ): Triple<HttpUrl, String, Request> {
-        val base = config.baseUrl.trimEnd('/')
-        val url = HttpUrl.Builder()
-            .scheme(if (base.startsWith("https")) "https" else "http")
-            .host(base.removePrefix("https://").removePrefix("http://").substringBefore('/'))
-            .addPathSegment("v1")
-            .addPathSegment("messages")
-            .build()
+        val url = try {
+            AiConfig.endpointOf(config.baseUrl, AiConfig.Protocol.ANTHROPIC).toHttpUrl()
+        } catch (e: Exception) {
+            error("API 地址不合法：${config.baseUrl}")
+        }
 
         /*
          * Anthropic 的 system 是独立字段，不能放在 messages 里。

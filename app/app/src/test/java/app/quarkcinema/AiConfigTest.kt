@@ -111,7 +111,11 @@ class AiConfigTest {
 
     @Test
     fun `协议 默认端点正确`() {
-        assertEquals("https://api.openai.com", AiConfig.Protocol.OPENAI.defaultBaseUrl)
+        /*
+         * OpenAI 的默认地址现在含 /v1 —— 因为大部分兼容实现的 base
+         * 都写到版本号为止，[AiConfig.endpointOf] 靠这个判断要不要补。
+         */
+        assertEquals("https://api.openai.com/v1", AiConfig.Protocol.OPENAI.defaultBaseUrl)
         assertEquals("https://api.anthropic.com", AiConfig.Protocol.ANTHROPIC.defaultBaseUrl)
     }
 
@@ -124,41 +128,239 @@ class AiConfigTest {
     // ============================================================ 端点拼装
 
     @Test
-    fun `端点 OpenAI 拼装`() {
+    fun `端点 base 已含版本号时不重复拼`() {
         /*
-         * 这个测试守的是一个真实坑：通义千问的兼容端点是
-         * `https://dashscope.aliyuncs.com/compatible-mode` ——
-         * 那个路径前缀必须带上，否则 404。
+         * ## 这是最容易错的地方（真实踩过）
+         *
+         * 各家 base 是否含版本号不统一：
+         *
+         * ```
+         * OpenAI   https://api.openai.com/v1              已含 /v1
+         * 智谱      https://open.bigmodel.cn/api/coding/paas/v4  已含 /v4
+         * Anthropic https://api.anthropic.com              不含
+         * ```
+         *
+         * 早先我按印象写死拼 `/v1/chat/completions`，
+         * 智谱就变成 `.../paas/v4/v1/chat/completions` —— 404。
          */
         val cases = listOf(
-            "https://api.openai.com" to "https://api.openai.com/v1/chat/completions",
-            "https://api.deepseek.com" to "https://api.deepseek.com/v1/chat/completions",
-            "https://dashscope.aliyuncs.com/compatible-mode" to
-                "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+            // 已含 /v1 → 直接拼 chat/completions
+            Triple(
+                "https://api.openai.com/v1",
+                AiConfig.Protocol.OPENAI,
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            // 已含 /v4 → 直接拼
+            Triple(
+                "https://open.bigmodel.cn/api/coding/paas/v4",
+                AiConfig.Protocol.OPENAI,
+                "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions",
+            ),
+            // 不含版本 → 补 /v1
+            Triple(
+                "https://api.deepseek.com",
+                AiConfig.Protocol.OPENAI,
+                "https://api.deepseek.com/v1/chat/completions",
+            ),
+            // Anthropic 不含版本 → 补 /v1/messages
+            Triple(
+                "https://api.anthropic.com",
+                AiConfig.Protocol.ANTHROPIC,
+                "https://api.anthropic.com/v1/messages",
+            ),
             // 末尾斜杠要能处理
-            "https://api.openai.com/" to "https://api.openai.com/v1/chat/completions",
+            Triple(
+                "https://api.moonshot.cn/v1/",
+                AiConfig.Protocol.OPENAI,
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
         )
-        for ((base, expected) in cases) {
-            assertEquals(expected, openAiUrlOf(base))
+
+        for ((base, protocol, expected) in cases) {
+            assertEquals(expected, AiConfig.endpointOf(base, protocol))
         }
     }
 
-    /**
-     * 复刻 [AiClient.buildOpenAi] 的 URL 拼装逻辑，用于测试。
-     *
-     * 不复刻的话就得构造真的 OkHttpClient 去发请求 ——
-     * 那需要网络，不能进单测。
-     */
-    private fun openAiUrlOf(baseUrl: String): String {
-        val base = baseUrl.trimEnd('/')
-        val host = base.removePrefix("https://").removePrefix("http://").substringBefore('/')
-        val path = base.removePrefix("https://").removePrefix("http://").substringAfter('/', "")
-        val scheme = if (base.startsWith("https")) "https" else "http"
-        return buildString {
-            append(scheme).append("://").append(host)
-            if (path.isNotBlank()) append('/').append(path)
-            append("/v1/chat/completions")
+    @Test
+    fun `端点 空地址返回空`() {
+        assertEquals("", AiConfig.endpointOf("", AiConfig.Protocol.OPENAI))
+        assertEquals("", AiConfig.endpointOf("   ", AiConfig.Protocol.OPENAI))
+    }
+
+    @Test
+    fun `模型列表端点 同样处理版本号`() {
+        assertEquals(
+            "https://api.openai.com/v1/models",
+            AiConfig.modelsEndpointOf("https://api.openai.com/v1"),
+        )
+        assertEquals(
+            "https://api.deepseek.com/v1/models",
+            AiConfig.modelsEndpointOf("https://api.deepseek.com"),
+        )
+        assertEquals(
+            "https://open.bigmodel.cn/api/coding/paas/v4/models",
+            AiConfig.modelsEndpointOf("https://open.bigmodel.cn/api/coding/paas/v4"),
+        )
+    }
+
+    // ============================================================ 预设表
+
+    @Test
+    fun `预设 每家地址非空且是 https`() {
+        /*
+         * ## 这份表的数据来源
+         *
+         * 不是凭印象写的 —— 全部抄自 DSH 自己的 provider 预设表
+         * （`app.asar` 里的 `defaultBaseURL`），经过实际使用验证。
+         *
+         * 早先我按印象写过智谱的 `https://open.bigmodel.cn/api/paas/v4`，
+         * 查了才发现编程端点其实是 `/api/coding/paas/v4`。
+         */
+        AiConfig.Provider.entries
+            .filter { it != AiConfig.Provider.CUSTOM }
+            .forEach { p ->
+                assertTrue("${p.label} 的地址不该为空", p.baseUrl.isNotBlank())
+                assertTrue("${p.label} 应该用 https", p.baseUrl.startsWith("https://"))
+            }
+    }
+
+    @Test
+    fun `预设 地址不重复`() {
+        val urls = AiConfig.Provider.entries
+            .filter { it != AiConfig.Provider.CUSTOM }
+            .map { it.baseUrl }
+        assertEquals("不该有两个服务商共用同一地址", urls.size, urls.distinct().size)
+    }
+
+    @Test
+    fun `预设 包含主流国内外服务商`() {
+        val labels = AiConfig.Provider.entries.map { it.label }
+        listOf(
+            "DeepSeek", "智谱 GLM", "月之暗面 Kimi", "MiniMax", "阶跃星辰",
+            "OpenAI 官方", "Anthropic 官方",
+        ).forEach {
+            assertTrue("应该有「$it」", labels.contains(it))
         }
+    }
+
+    @Test
+    fun `预设 每家的端点能正常拼出来`() {
+        // 这条守的是「预设表 + endpointOf」的配合
+        AiConfig.Provider.entries
+            .filter { it != AiConfig.Provider.CUSTOM }
+            .forEach { p ->
+                val url = AiConfig.endpointOf(p.baseUrl, p.protocol)
+                assertTrue("${p.label} 的端点不该为空", url.isNotBlank())
+                assertTrue(
+                    "${p.label} 的端点不该有重复的版本段：$url",
+                    !Regex("""/v\d+/v\d+/""").containsMatchIn(url),
+                )
+            }
+    }
+
+    // ============================================================ 模型列表解析
+
+    @Test
+    fun `模型列表 解析 OpenAI 格式`() {
+        val json = """{"object":"list","data":[
+            {"id":"gpt-5","object":"model"},
+            {"id":"gpt-5-mini","object":"model"}
+        ]}"""
+        val list = parseModels(json)
+        assertEquals(listOf("gpt-5", "gpt-5-mini"), list)
+    }
+
+    @Test
+    fun `模型列表 兼容直接返回数组`() {
+        val json = """[{"id":"deepseek-chat"},{"id":"deepseek-reasoner"}]"""
+        assertEquals(listOf("deepseek-chat", "deepseek-reasoner"), parseModels(json))
+    }
+
+    @Test
+    fun `模型列表 坏 JSON 返回空`() {
+        assertEquals(emptyList<String>(), parseModels("{ 坏掉"))
+        assertEquals(emptyList<String>(), parseModels(""))
+    }
+
+    @Test
+    fun `模型列表 结果排序`() {
+        val json = """{"data":[{"id":"z-model"},{"id":"a-model"}]}"""
+        assertEquals(listOf("a-model", "z-model"), parseModels(json))
+    }
+
+    /** 复刻 [AiClient.parseModelList]。 */
+    private fun parseModels(json: String): List<String> {
+        val out = ArrayList<String>()
+        try {
+            val trimmed = json.trim()
+            if (trimmed.isEmpty()) return emptyList()
+            val arr = if (trimmed.startsWith("[")) {
+                org.json.JSONArray(trimmed)
+            } else {
+                org.json.JSONObject(trimmed).optJSONArray("data")
+            } ?: return emptyList()
+
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id").ifBlank { o.optString("name") }
+                if (id.isNotBlank()) out.add(id)
+            }
+        } catch (e: Exception) {
+            return emptyList()
+        }
+        return out.sorted()
+    }
+
+    @Test
+    fun `迁移 旧版地址升级成新预设`() {
+        /*
+         * ## 真实场景
+         *
+         * 早期版本 OpenAI 预设是 `https://api.openai.com`（不带 /v1），
+         * 后来改成带 /v1。用户设备上存的是旧值 ——
+         * 不迁移的话反推服务商会失败，界面显示「自定义」。
+         *
+         * 真机上就踩到了：设备存 `https://api.openai.com`，
+         * 界面显示「自定义」而不是「OpenAI 官方」。
+         */
+        assertEquals(
+            "https://api.openai.com/v1",
+            AiConfig.migrateLegacyBaseUrl("https://api.openai.com"),
+        )
+        assertEquals(
+            "https://api.openai.com/v1",
+            AiConfig.migrateLegacyBaseUrl("https://api.openai.com/"),
+        )
+    }
+
+    @Test
+    fun `迁移 已是新预设时原样返回`() {
+        assertEquals(
+            "https://api.deepseek.com",
+            AiConfig.migrateLegacyBaseUrl("https://api.deepseek.com"),
+        )
+        assertEquals(
+            "https://open.bigmodel.cn/api/coding/paas/v4",
+            AiConfig.migrateLegacyBaseUrl("https://open.bigmodel.cn/api/coding/paas/v4"),
+        )
+    }
+
+    @Test
+    fun `迁移 用户自定义地址不误伤`() {
+        /*
+         * 用户自己填的地址匹配不上任何预设，必须原样保留 ——
+         * 迁移不能把自定义端点改掉。
+         */
+        val custom = "https://my-own-proxy.example.com/v1"
+        assertEquals(custom, AiConfig.migrateLegacyBaseUrl(custom))
+
+        val another = "https://llm.internal.company.com/api"
+        assertEquals(another, AiConfig.migrateLegacyBaseUrl(another))
+    }
+
+    @Test
+    fun `迁移 空值不炸`() {
+        assertEquals("", AiConfig.migrateLegacyBaseUrl(""))
     }
 
     // ============================================================ 思考预算映射

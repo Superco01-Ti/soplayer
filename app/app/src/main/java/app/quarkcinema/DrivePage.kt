@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -185,7 +186,20 @@ fun DrivePage(
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize().background(DpBg)) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(DpBg)
+            /*
+             * 让开系统状态栏。
+             *
+             * `enableEdgeToEdge()` 是全局开的，内容会铺到状态栏底下。
+             * 不退避的话标题和返回键会被信号/电量压住 —— 实测就是这样。
+             *
+             * 播放器是唯一例外：它自己隐藏系统栏做沉浸式，不走这里。
+             */
+            .statusBarsPadding(),
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(top = 8.dp, start = 4.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,

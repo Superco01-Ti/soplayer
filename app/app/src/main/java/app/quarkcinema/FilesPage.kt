@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -158,7 +159,18 @@ fun FilesPage(
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize().background(FpBg)) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(FpBg)
+            /*
+             * 让开系统状态栏。
+             *
+             * 和 DrivePage 同一个理由：`enableEdgeToEdge()` 全局开着，
+             * 不退避的话顶栏「返回 + 标题」会被状态栏压住。
+             */
+            .statusBarsPadding(),
+    ) {
         // 顶栏：返回 + 标题 + 转存全部
         Row(
             modifier = Modifier.fillMaxWidth().padding(top = 8.dp, start = 4.dp, end = 12.dp),

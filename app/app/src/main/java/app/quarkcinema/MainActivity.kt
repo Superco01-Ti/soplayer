@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
@@ -486,10 +487,21 @@ private fun SearchPage(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            /*
+             * 让开系统状态栏。
+             *
+             * `enableEdgeToEdge()` 让内容铺到状态栏底下，不退避的话
+             * 标题会被信号/电量压住，刘海屏上还会被挖孔切掉。
+             *
+             * 用 `statusBarsPadding()` 而不是写死一个 Spacer 高度：
+             * 状态栏高度在不同设备/不同系统版本上差别不小（刘海、
+             * 挖孔、平板），读真实 inset 才不会错位。
+             */
+            .statusBarsPadding()
             .imePadding()
             .padding(horizontal = 16.dp)
     ) {
-        Spacer(Modifier.height(48.dp))
+        Spacer(Modifier.height(12.dp))
 
         Text("夸克影视", color = TextMain, fontSize = 26.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(4.dp))

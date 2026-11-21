@@ -416,14 +416,27 @@ class AiClient(
      * |---|---|---|
      * | low | 1024 | 想一下 |
      * | medium | 4096 | 认真想 |
-     * | high | 16384 | 使劲想 |
+     * | high | **12000** | 使劲想（上限） |
      *
-     * 最小值 1024 是 Anthropic 的硬下限，不能更小。
+     * ## 为什么 high 封顶 12000（Master 定的）
+     *
+     * 早先是 16384。那个值对刮削任务太重 —— 刮削做的是
+     * 「从几个候选里挑一个」，不是数学证明。
+     *
+     * 而且思考 token 会**挤占输出空间**：Anthropic 要求
+     * `max_tokens > budget_tokens`，预算越大，留给正文的越少，
+     * 成本也越高。
+     *
+     * 12000 足够复杂判断用，又不会失控。
+     *
+     * ## 最小值
+     *
+     * 1024 是 Anthropic 的硬下限，不能更小。
      */
     private fun budgetOf(effort: String): Int = when (effort.lowercase()) {
         "low", "minimal" -> 1024
         "medium", "mid" -> 4096
-        "high", "max" -> 16384
+        "high", "max" -> 12_000
         else -> 4096
     }
 

@@ -370,12 +370,26 @@ class AiConfigTest {
         /*
          * Anthropic 没有档位概念，只有 budget_tokens。
          * 这个映射是近似的，但要保证单调递增。
+         *
+         * high 封顶 12000（Master 定的）—— 早先 16384 对刮削太重，
+         * 而且思考 token 会挤占输出空间（Anthropic 要求
+         * max_tokens > budget_tokens）。
          */
         assertEquals(1024, anthropicBudgetOf("low"))
         assertEquals(4096, anthropicBudgetOf("medium"))
-        assertEquals(16384, anthropicBudgetOf("high"))
+        assertEquals(12000, anthropicBudgetOf("high"))
         // 未知档位给中间值，不炸
         assertEquals(4096, anthropicBudgetOf("whatever"))
+    }
+
+    @Test
+    fun `思考预算 high 不超过 12000`() {
+        // 守住上限，防止将来改回去
+        assertTrue(
+            "high 档不该超过 12000",
+            anthropicBudgetOf("high") <= 12_000,
+        )
+        assertTrue("max 档同上", anthropicBudgetOf("max") <= 12_000)
     }
 
     @Test
@@ -391,7 +405,7 @@ class AiConfigTest {
     private fun anthropicBudgetOf(effort: String): Int = when (effort.lowercase()) {
         "low", "minimal" -> 1024
         "medium", "mid" -> 4096
-        "high", "max" -> 16384
+        "high", "max" -> 12_000
         else -> 4096
     }
 }

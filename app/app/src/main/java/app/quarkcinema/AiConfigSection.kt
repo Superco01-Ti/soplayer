@@ -64,10 +64,45 @@ fun AiConfigSection(
     var baseUrl by remember { mutableStateOf(config.baseUrl) }
     var apiKey by remember { mutableStateOf(config.apiKey) }
     var model by remember { mutableStateOf(config.model) }
-    var maxContext by remember { mutableStateOf(config.maxContext) }
+
+    /*
+     * ## 为什么这里存 String 而不是 Int（真机 bug）
+     *
+     * 早先是 `var maxContext by remember { mutableStateOf(config.maxContext) }`，
+     * 然后在 onValueChange 里 `it.toIntOrNull() ?: DEFAULT`。
+     *
+     * 后果：用户想把 32000 改成 64000，先删掉几个字符 → 变成 `320`，
+     * 再删 → `""` → `toIntOrNull()` 返回 null → 立刻跳回 32000。
+     * **输入框被锁死，一个字都改不了。**
+     *
+     * 输入框的状态必须是「用户打出来的原始文本」，不是解析后的值。
+     * 解析只发生在保存和失焦时。
+     */
+    var maxContextText by remember { mutableStateOf(config.maxContext.toString()) }
     var efforts by remember { mutableStateOf(config.effortOptions) }
-    var effort by remember { mutableStateOf(config.effort) }
+
+    /*
+     * 思考强度也存 String。
+     *
+     * 理由同 maxContextText：手动输入时用户可能先删空再重打，
+     * 存解析后的值会让输入框跳回旧内容。
+     *
+     * ## 为什么不再是「一组档位按钮」
+     *
+     * 档位名因模型而异 —— 有的叫 `max`，有的叫 `xhigh`，
+     * 有的只认 `none`。写死一组按钮必然有模型对不上。
+     *
+     * 所以收敛成「自动 / 手动输入」两选一：
+     * 自动按规则从预设里挑，手动填什么就传什么。
+     */
+    var effortText by remember { mutableStateOf(config.effort) }
     var effortAuto by remember { mutableStateOf(config.effortIsAuto) }
+
+    /* Key 默认隐藏，用户可临时显示来核对。 */
+    var keyVisible by remember { mutableStateOf(false) }
+
+    /* 保存后的短暂反馈。 */
+    var savedTip by remember { mutableStateOf(false) }
 
     var editing by remember { mutableStateOf(false) }
     var showProviderMenu by remember { mutableStateOf(false) }
@@ -84,9 +119,15 @@ fun AiConfigSection(
         config.baseUrl = baseUrl
         config.apiKey = apiKey
         config.model = model
-        config.maxContext = maxContext
+        /*
+         * 解析放在保存时。
+         *
+         * 空串或非法值回落到默认，但不改输入框里的文本 ——
+         * 用户可能只是想清空重打。
+         */
+        config.maxContext = maxContextText.toIntOrNull() ?: AiConfig.DEFAULT_CONTEXT
         config.effortOptions = efforts
-        config.effort = if (effortAuto) "" else effort
+        config.effort = if (effortAuto) "" else effortText
     }
 
     Column(
@@ -210,7 +251,7 @@ fun AiConfigSection(
                                         protocol = p.protocol
                                         efforts = defaultEffortsOf(p.protocol)
                                         effortAuto = true
-                                        effort = AiConfig.pickDefaultEffort(efforts)
+                                        effortText = AiConfig.pickDefaultEffort(efforts)
                                     }
                                     // 换服务商后模型列表作废
                                     modelOptions = emptyList()
@@ -252,13 +293,31 @@ fun AiConfigSection(
         Spacer(Modifier.height(10.dp))
 
         // ------------------------------------------------ Key
-        FieldLabel("API Key", colors)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            FieldLabel("API Key", colors)
+            Spacer(Modifier.weight(1f))
+            /*
+             * 显示/隐藏开关。
+             *
+             * 默认隐藏（防止旁人瞥见），但给用户核对的能力 ——
+             * 贴错一个字符的 key 报 401，看不到就没法自查。
+             */
+            Text(
+                text = if (keyVisible) "隐藏" else "显示",
+                color = colors.accent,
+                fontSize = 9.sp,
+                modifier = Modifier
+                    .clickable { keyVisible = !keyVisible }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+            )
+        }
         AiTextField(
             value = apiKey,
             onValueChange = { apiKey = it },
             hint = "sk-...",
             colors = colors,
             masked = true,
+            visible = keyVisible,
         )
 
         Spacer(Modifier.height(10.dp))
@@ -337,8 +396,8 @@ fun AiConfigSection(
         // ------------------------------------------------ 上下文
         FieldLabel("最大上下文（token）", colors)
         AiTextField(
-            value = maxContext.toString(),
-            onValueChange = { maxContext = it.toIntOrNull() ?: AiConfig.DEFAULT_CONTEXT },
+            value = maxContextText,
+            onValueChange = { maxContextText = it.filter { c -> c.isDigit() } },
             hint = AiConfig.DEFAULT_CONTEXT.toString(),
             colors = colors,
             numeric = true,
@@ -352,44 +411,115 @@ fun AiConfigSection(
 
         Spacer(Modifier.height(12.dp))
 
-        // ------------------------------------------------ 思考强度（英文）
+        // ------------------------------------------------ 思考强度
+        /*
+         * ## 为什么收敛成「自动 / 手动输入」
+         *
+         * 早先是把档位名做成一组按钮（minimal / low / medium / high）。
+         * 问题：档位名因模型而异 —— 有的叫 `max`，有的叫 `xhigh`，
+         * 有的只认 `none`。写死一组按钮必然有模型对不上。
+         *
+         * 改成：默认「自动」（按规则从预设里挑），
+         * 需要精确控制时手动填 —— 填什么就传什么，不猜。
+         */
         FieldLabel("Reasoning effort", colors)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            efforts.forEach { e ->
-                val on = effort == e
-                Text(
-                    text = e,
-                    color = if (on) Color.White else colors.textDim,
-                    fontSize = 11.sp,
-                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
-                    modifier = Modifier
-                        .background(
-                            if (on) colors.accent else colors.surfaceHigh,
-                            RoundedCornerShape(8.dp),
-                        )
-                        .clickable {
-                            effort = e
-                            effortAuto = false
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "自动",
+                color = if (effortAuto) Color.White else colors.textDim,
+                fontSize = 11.sp,
+                fontWeight = if (effortAuto) FontWeight.SemiBold else FontWeight.Normal,
+                modifier = Modifier
+                    .background(
+                        if (effortAuto) colors.accent else colors.surfaceHigh,
+                        RoundedCornerShape(8.dp),
+                    )
+                    .clickable {
+                        effortAuto = true
+                        effortText = AiConfig.pickDefaultEffort(efforts)
+                    }
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+            )
+            Text(
+                text = "手动输入",
+                color = if (!effortAuto) Color.White else colors.textDim,
+                fontSize = 11.sp,
+                fontWeight = if (!effortAuto) FontWeight.SemiBold else FontWeight.Normal,
+                modifier = Modifier
+                    .background(
+                        if (!effortAuto) colors.accent else colors.surfaceHigh,
+                        RoundedCornerShape(8.dp),
+                    )
+                    .clickable {
+                        effortAuto = false
+                        if (effortText.isBlank()) {
+                            effortText = AiConfig.pickDefaultEffort(efforts)
                         }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                )
-            }
+                    }
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+            )
         }
-        Spacer(Modifier.height(4.dp))
-        Text(
-            text = if (effortAuto) {
-                "自动：" + AiConfig.effortHint(efforts, AiConfig.pickDefaultEffort(efforts))
-            } else {
-                "已手动选择 $effort"
-            },
-            color = colors.textDim,
-            fontSize = 9.sp,
-        )
+
+        Spacer(Modifier.height(6.dp))
+
+        if (effortAuto) {
+            Text(
+                text = AiConfig.effortHint(efforts, AiConfig.pickDefaultEffort(efforts)),
+                color = colors.textDim,
+                fontSize = 9.sp,
+            )
+        } else {
+            AiTextField(
+                value = effortText,
+                onValueChange = { effortText = it.trim() },
+                hint = "如 high、max、xhigh",
+                colors = colors,
+            )
+            Text(
+                text = "填什么就传什么。留空则不传这个参数",
+                color = colors.textDim.copy(alpha = 0.7f),
+                fontSize = 9.sp,
+                modifier = Modifier.padding(top = 3.dp),
+            )
+        }
 
         Spacer(Modifier.height(14.dp))
 
-        // ------------------------------------------------ 测试
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        // ------------------------------------------------ 保存 + 测试
+        /*
+         * ## 为什么要有显式的保存按钮
+         *
+         * 早先只靠「收起」隐式保存 —— 用户填完不知道有没有存上，
+         * 也不敢收起（怕丢），于是停在那里反复确认。
+         *
+         * 显式保存给一个确定的反馈。保存后提示一下，
+         * 让他知道「可以了」。
+         */
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (savedTip) "已保存" else "保存",
+                color = if (savedTip) colors.success else Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .background(
+                        if (savedTip) colors.success.copy(alpha = 0.15f) else colors.accent,
+                        RoundedCornerShape(8.dp),
+                    )
+                    .clickable {
+                        save()
+                        savedTip = true
+                        scope.launch {
+                            kotlinx.coroutines.delay(1600)
+                            savedTip = false
+                        }
+                    }
+                    .padding(horizontal = 18.dp, vertical = 9.dp),
+            )
+
             Text(
                 text = if (testing) "测试中…" else "测试连通性",
                 color = if (testing) colors.textDim else colors.accent,
@@ -412,7 +542,7 @@ fun AiConfigSection(
                             testing = false
                         }
                     }
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
             )
 
             if (testing) {
@@ -432,7 +562,7 @@ fun AiConfigSection(
          * 真实请求（约 10 token），而不是假装它免费。
          */
         Text(
-            text = "测试会发一条极小请求，消耗约 10 token",
+            text = "测试会发一条极小请求，仅消耗少量 token",
             color = colors.textDim.copy(alpha = 0.7f),
             fontSize = 9.sp,
             modifier = Modifier.padding(top = 6.dp),
@@ -485,19 +615,42 @@ private fun AiTextField(
     colors: AppColors,
     masked: Boolean = false,
     numeric: Boolean = false,
+    visible: Boolean = true,
 ) {
+    /*
+     * ## masked 的真正实现（之前是假的）
+     *
+     * 早先 `masked = true` 只做了 `autoCorrectEnabled = false` ——
+     * 那只是关掉键盘自动纠错，**字符照样明文显示**。
+     *
+     * 真机上填完 key 一眼能看到整串，旁边的人扫一眼就记住了。
+     *
+     * 现在：masked 时把字符替换成圆点，配 `visualTransformation`。
+     * 另外给个「显示/隐藏」开关，让用户能核对有没有贴错。
+     */
+    val transformation = if (masked && !visible) {
+        androidx.compose.ui.text.input.PasswordVisualTransformation()
+    } else {
+        androidx.compose.ui.text.input.VisualTransformation.None
+    }
+
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
         singleLine = true,
         textStyle = TextStyle(color = colors.textMain, fontSize = 12.sp),
         cursorBrush = SolidColor(colors.accent),
+        visualTransformation = transformation,
         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
             keyboardType = if (numeric) {
                 androidx.compose.ui.text.input.KeyboardType.Number
             } else {
                 androidx.compose.ui.text.input.KeyboardType.Text
             },
+            /*
+             * 密码框关掉自动纠错和联想 ——
+             * 键盘把 `sk-xxx` 自动改成 `Sk-xxx` 会直接导致 401。
+             */
             autoCorrectEnabled = !masked,
         ),
         modifier = Modifier

@@ -259,20 +259,70 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
         }
     }
 
+    /**
+     * 当前正在跑的搜索任务。
+     *
+     * ## 为什么必须留一个引用
+     *
+     * 流式搜索会持续几十秒。用户中途改词再搜一次，旧任务不会自己停 ——
+     * 两个流同时往同一个 `searchState` 里写，界面就会来回跳，
+     * 最后停在谁那儿全看时序。
+     *
+     * 这是流式改造**之前**就存在的隐患（只是当时搜索是一次性的、
+     * 窗口很短），流式把它放大了。
+     */
+    var searchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
     fun runSearch() {
         val term = viewModel.keyword.trim()
         if (term.isEmpty()) return
-        scope.launch {
+        /*
+         * 先取消上一个 —— 见 searchJob 的说明。
+         * 取消要在 scope.launch 之前，否则新旧会短暂并存。
+         */
+        searchJob?.cancel()
+        searchJob = scope.launch {
             viewModel.updateSearchState(SearchState.Loading)
             transientError = null
             val started = System.currentTimeMillis()
             try {
-                val hits = kuakeku.search(term)
+                val hits = kuakeku.search(term) { partial ->
+                    /*
+                     * 收到一批就上屏。
+                     *
+                     * 用 `Success(streaming = true)` 而不是 `Loading`：
+                     * Loading 会把已有结果清空，用户就会看到列表
+                     * 「出来→消失→再出来」的闪动。
+                     *
+                     * 回调在 IO 线程，但 Compose 的 MutableState 写入
+                     * 本身线程安全，且这里只写不读，切主线程没必要。
+                     */
+                    viewModel.updateSearchState(
+                        SearchState.Success(
+                            hits = partial,
+                            elapsedMs = System.currentTimeMillis() - started,
+                            streaming = true,
+                        )
+                    )
+                }
+                // 流结束：标记完成
                 viewModel.updateSearchState(
-                    SearchState.Success(hits, System.currentTimeMillis() - started)
+                    SearchState.Success(
+                        hits = hits,
+                        elapsedMs = System.currentTimeMillis() - started,
+                        streaming = false,
+                    )
                 )
                 // 落盘，供切后台被回收后恢复
                 viewModel.rememberSearch(term, hits)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                /*
+                 * 被新搜索顶掉了，正常情况。
+                 *
+                 * 必须重新抛出 —— 吞掉会让协程以为正常结束，
+                 * 上层结构化的取消语义就断了。
+                 */
+                throw e
             } catch (e: Exception) {
                 viewModel.updateSearchState(SearchState.Failure(e.message ?: "搜索失败"))
             }
@@ -646,6 +696,22 @@ private fun SearchPage(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("${state.hits.size} 个资源", color = TextDim, fontSize = 12.sp)
+                        /*
+                         * 流式进行中：显示「仍在加载」。
+                         *
+                         * 没有这句的话，用户看到 20 条就以为搜完了，
+                         * 结果列表还在往下长，会觉得界面在乱跳。
+                         */
+                        if (state.streaming) {
+                            Spacer(Modifier.width(8.dp))
+                            CircularProgressIndicator(
+                                color = Accent,
+                                strokeWidth = 1.5.dp,
+                                modifier = Modifier.size(11.dp),
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text("仍在加载", color = Accent, fontSize = 11.sp)
+                        }
                         Spacer(Modifier.weight(1f))
                         Text("${state.elapsedMs / 1000.0}s", color = TextDim, fontSize = 12.sp)
                     }

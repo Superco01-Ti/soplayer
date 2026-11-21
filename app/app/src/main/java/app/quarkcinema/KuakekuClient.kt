@@ -34,7 +34,29 @@ class KuakekuClient(
     private val client: OkHttpClient = defaultClient(),
 ) {
 
-    suspend fun search(keyword: String): List<SearchHit> = withContext(Dispatchers.IO) {
+    /**
+     * 流式搜索。
+     *
+     * ## 为什么要回调而不是返回 Flow
+     *
+     * 调用方只有一个（`runSearch`），用回调节省一层 Flow 收集的样板。
+     * 真出现第二个调用方时再改 Flow 不迟。
+     *
+     * ## onProgress 的语义
+     *
+     * 每收到上游一批新结果就回调一次，**传的是当前累计的全量列表**
+     * 而不是增量 —— 调用方直接 `setState` 就行，不用自己合并。
+     *
+     * 已做节流（见 [PROGRESS_THROTTLE_MS]），不会因为上游推得密
+     * 就把重组打成幻灯片。
+     *
+     * @param onProgress 有新增时回调，参数是当前累计结果
+     * @return 全部结果（已排序），流结束后返回
+     */
+    suspend fun search(
+        keyword: String,
+        onProgress: ((List<SearchHit>) -> Unit)? = null,
+    ): List<SearchHit> = withContext(Dispatchers.IO) {
         val trimmed = keyword.trim()
         if (trimmed.isEmpty()) return@withContext emptyList()
 
@@ -48,6 +70,28 @@ class KuakekuClient(
             .build()
 
         val hits = LinkedHashMap<String, SearchHit>()
+        /*
+         * 耗时分段计时。
+         *
+         * 真机实测「上游 2.2 秒推完、界面 17.5 秒才出」，差了 15 秒。
+         * 光看结果时间说不清慢在哪一段，所以把三个节点各记一笔：
+         *
+         *   · connect  —— DNS + TCP + TLS，公共网络下波动最大
+         *   · firstByte —— 首帧到达，上游自己的排队时间
+         *   · done     —— 流结束
+         */
+        val t0 = System.currentTimeMillis()
+        var tFirstByte = 0L
+
+        /*
+         * 上一次回调的时间戳。
+         *
+         * 上游一批可能推几十条、也可能一秒推好几批。不节流的话
+         * 每次新增都 setState → 重组，几十次下来界面反而更卡。
+         * 400ms 是「肉眼感觉连贯、又不浪费」的折中。
+         */
+        var lastEmitAt = 0L
+        var lastEmitCount = 0
 
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
@@ -72,6 +116,14 @@ class KuakekuClient(
 
                     if (frame.optString("type") == "end") break
 
+                    if (tFirstByte == 0L) {
+                        tFirstByte = System.currentTimeMillis()
+                        android.util.Log.i(
+                            "Kuakeku",
+                            "首帧 ${tFirstByte - t0}ms",
+                        )
+                    }
+
                     val results = frame.optJSONArray("results") ?: continue
                     for (i in 0 until results.length()) {
                         val item = results.optJSONArray(i) ?: continue
@@ -88,13 +140,46 @@ class KuakekuClient(
                             hits[hit.shareUrl] = hit
                         }
                     }
+
+                    /*
+                     * 节流后回调。
+                     *
+                     * 两个条件都要满足才吐：距上次够久、且确实有新增。
+                     * 只看时间不看数量的话，上游发一堆重复 URL 时会
+                     * 白回调好几次（列表内容没变，却触发重组）。
+                     */
+                    if (onProgress != null && hits.size > lastEmitCount) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitAt >= PROGRESS_THROTTLE_MS) {
+                            lastEmitAt = now
+                            lastEmitCount = hits.size
+                            onProgress(sortHits(hits.values))
+                        }
+                    }
                 }
             }
         }
 
-        // 热词优先，其余保持上游顺序。
-        hits.values.sortedByDescending { it.curated }
+        val all = sortHits(hits.values)
+        /*
+         * 流结束后再补一次 —— 节流可能把最后几批吞掉了。
+         * 不补的话用户会看到「还在加载」然后突然全出来，
+         * 丢失了流式本该有的收尾感。
+         */
+        if (onProgress != null && all.size > lastEmitCount) {
+            onProgress(all)
+        }
+        android.util.Log.i(
+            "Kuakeku",
+            "完成：共 ${all.size} 条，总 ${System.currentTimeMillis() - t0}ms，" +
+                "首帧 ${if (tFirstByte > 0) tFirstByte - t0 else -1}ms",
+        )
+        all
     }
+
+    /** 热词优先，其余保持上游顺序。流式过程中也会调用，必须轻量。 */
+    private fun sortHits(values: Collection<SearchHit>): List<SearchHit> =
+        values.sortedByDescending { it.curated }
 
     /** 只收 pan.quark.cn/s/xxx，其余丢弃。 */
     private fun normalize(tag: String, rawTitle: String, rawLink: String): SearchHit? {
@@ -122,6 +207,14 @@ class KuakekuClient(
     companion object {
         const val UPSTREAM = "https://www.kuakeku.com"
         const val USER_AGENT = "quarkcinema/0.1 (android)"
+
+        /**
+         * 流式回调的最小间隔。
+         *
+         * 上游一批可能推几十条、也可能一秒推好几批。不节流的话
+         * 每次新增都 setState → 重组，几十次下来界面反而更卡。
+         */
+        private const val PROGRESS_THROTTLE_MS = 400L
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(30, TimeUnit.SECONDS)

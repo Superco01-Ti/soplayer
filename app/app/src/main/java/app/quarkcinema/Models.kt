@@ -212,7 +212,23 @@ data class PlaySession(
 sealed interface SearchState {
     data object Idle : SearchState
     data object Loading : SearchState
-    data class Success(val hits: List<SearchHit>, val elapsedMs: Long) : SearchState
+
+    /**
+     * 有结果了。
+     *
+     * @param streaming 是否还在接收上游 —— 流式搜索时会先给一批结果
+     *   让用户马上能点，随后继续追加。
+     *
+     *   为什么用同一个 `Success` 而不是单开一个 `Streaming` 状态：
+     *   两者的渲染逻辑**完全一样**（都是列表），只差标题栏一句提示。
+     *   单开状态会让 UI 里出现两个几乎相同的分支，改一处漏一处。
+     */
+    data class Success(
+        val hits: List<SearchHit>,
+        val elapsedMs: Long,
+        val streaming: Boolean = false,
+    ) : SearchState
+
     data class Failure(val message: String) : SearchState
 }
 

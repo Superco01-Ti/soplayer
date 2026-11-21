@@ -1,6 +1,14 @@
 package app.quarkcinema
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -122,6 +130,171 @@ fun SettingsPage(
                         .padding(horizontal = 6.dp, vertical = 4.dp),
                 )
             }
+
+            // ------------------------------------------------ 刮削
+            Spacer(Modifier.height(6.dp))
+            SectionTitle("影视识别（刮削）")
+
+            TmdbKeySection(context, colors)
+        }
+    }
+}
+
+/**
+ * TMDB Key 配置区。
+ *
+ * ## 为什么做成长按编辑而不是常驻输入框
+ *
+ * 这个输入框填一次就不动了。常驻一个带光标的输入框在设置列表里
+ * 很碍眼，还容易被误触改掉 —— 而且它占一行高度，列表里其他项
+ * 都是紧凑的。
+ *
+ * 平时只显示状态（已配置 / 未配置），点一下才展开编辑。
+ *
+ * ## 为什么这里用 BasicTextField 而不是给用户跳浏览器
+ *
+ * 不能让用户在设置页里跳出去申请 —— 那会丢掉当前状态。
+ * 所以只给说明文字和链接提示，用户自己去申请，回来粘贴。
+ */
+@Composable
+private fun TmdbKeySection(
+    context: android.content.Context,
+    colors: AppColors,
+) {
+    val config = remember(context) { ScrapeConfig(context) }
+    var key by remember { mutableStateOf(config.tmdbApiKey) }
+    var editing by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    val configured = key.isNotBlank()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surface, RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 14.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("TMDB API Key", color = colors.textMain, fontSize = 14.sp)
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = if (configured) {
+                        "已配置 · 刮削功能可用"
+                    } else {
+                        "未配置 · 影视识别不可用（不影响播放）"
+                    },
+                    color = if (configured) colors.success else colors.textDim,
+                    fontSize = 11.sp,
+                )
+            }
+            Text(
+                text = if (editing) "取消" else if (configured) "修改" else "填写",
+                color = colors.accent,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clickable {
+                        editing = !editing
+                        error = null
+                        if (editing) key = config.tmdbApiKey
+                    }
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+            )
+        }
+
+        if (editing) {
+            Spacer(Modifier.height(12.dp))
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.bg, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 12.dp, vertical = 11.dp),
+            ) {
+                BasicTextField(
+                    value = key,
+                    onValueChange = {
+                        key = it
+                        error = null
+                    },
+                    textStyle = TextStyle(color = colors.textMain, fontSize = 13.sp),
+                    cursorBrush = SolidColor(colors.accent),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (key.isEmpty()) {
+                    Text(
+                        "粘贴 32 位 API Key",
+                        color = colors.textDim.copy(alpha = 0.6f),
+                        fontSize = 13.sp,
+                    )
+                }
+            }
+
+            error?.let {
+                Spacer(Modifier.height(6.dp))
+                Text(it, color = colors.danger, fontSize = 11.sp)
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .background(colors.accent, RoundedCornerShape(7.dp))
+                        .clickable {
+                            val k = key.trim()
+                            when {
+                                k.isEmpty() -> {
+                                    config.tmdbApiKey = ""
+                                    editing = false
+                                }
+                                !config.looksValid(k) -> {
+                                    error = "格式不对：应为 32 位十六进制。" +
+                                        "如果你拿到的是 eyJ 开头的长串，那是 v4 token，" +
+                                        "请在 TMDB 页面改用 API Key (v3 auth)"
+                                }
+                                else -> {
+                                    config.tmdbApiKey = k
+                                    editing = false
+                                }
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    Text("保存", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+
+                Spacer(Modifier.width(12.dp))
+
+                Text(
+                    text = "免费申请：themoviedb.org → 设置 → API",
+                    color = colors.textDim,
+                    fontSize = 10.sp,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        /*
+         * 署名声明。
+         *
+         * TMDB 条款第 3 条是**硬要求**，不是「最好有」：
+         *
+         *   This [website, program, service, application, product] uses
+         *   TMDB and the TMDB APIs but is not endorsed, certified, or
+         *   otherwise approved by TMDB.
+         *
+         * 只在配置了 key 之后显示 —— 没启用这个功能时说这句反而莫名其妙。
+         */
+        if (configured) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = TmdbClient.ATTRIBUTION,
+                color = colors.textDim.copy(alpha = 0.7f),
+                fontSize = 9.sp,
+            )
         }
     }
 }

@@ -246,7 +246,9 @@ class ScrapeTools(
      *
      * @param groupName 规范名，如「幻视任务 (2026)」
      * @param memberFids 要收进来的真实节点 fid
-     * @param tmdbId 对应的 TMDB 条目
+     * @param tmdbId 对应的 TMDB 条目。**0 表示没有验证过** ——
+     *        TMDB 不可用时 AI 靠自己的知识判断，那种情况下
+     *        不知道 tmdbId，填 0。
      * @param reason 为什么这么聚合（给用户看的）
      */
     data class GroupProposal(
@@ -257,7 +259,20 @@ class ScrapeTools(
         val reason: String,
         /** AI 自评的把握程度 0..1。低于 0.6 的不该自动应用。 */
         val confidence: Float,
-    )
+    ) {
+        /**
+         * 这条提议有没有 TMDB 验证。
+         *
+         * ## 为什么需要区分
+         *
+         * TMDB 在国内需要代理。无代理时 AI 只能靠自己的知识判断 ——
+         * 那可能对，也可能是幻觉。
+         *
+         * 界面要把这两种提议分开展示：验证过的可以直接用，
+         * 未验证的要用户自己看文件名确认。
+         */
+        val isVerified: Boolean get() = tmdbId > 0
+    }
 
     private val proposals = ArrayList<GroupProposal>()
     private var budget: Budget? = null

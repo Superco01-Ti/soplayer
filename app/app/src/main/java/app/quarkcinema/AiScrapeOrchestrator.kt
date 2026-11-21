@@ -400,12 +400,33 @@ class AiScrapeOrchestrator(
                         val body = line.substringAfter("GROUP").trim().trim(':', '：').trim()
                         val parts = body.split('|').map { it.trim() }
                         if (parts.size >= 4) {
-                            val id = parts[1].toIntOrNull()
+                            /*
+                             * tmdbId 允许 0，但不允许非数字。
+                             *
+                             * ## 两者的区别很重要
+                             *
+                             * `0` = AI 明确表示「没有 TMDB 验证」
+                             *      （TMDB 不可用时的正常情况）
+                             * `abc` = 垃圾输出，解析失败
+                             *
+                             * 早先用 `toIntOrNull() ?: 0` 把两者混为一谈 ——
+                             * 垃圾输出会被当成「未验证提议」接受，
+                             * 用户会看到一堆莫名其妙的合并。
+                             *
+                             * 所以这里必须区分：`toIntOrNull()` 返回 null
+                             * 就整条丢弃，只有真的是 0 才当未验证。
+                             */
+                            val rawId = parts[1]
+                            val id = rawId.toIntOrNull()
+                            if (id == null) {
+                                // 不是数字 → 垃圾输出，丢弃
+                                continue
+                            }
                             val type = parts[2].toIntOrNull() ?: 3
                             val fids = parts[3].split(',')
                                 .map { it.trim() }
                                 .filter { it.isNotBlank() }
-                            if (id != null && id > 0 && fids.isNotEmpty()) {
+                            if (id >= 0 && fids.isNotEmpty()) {
                                 out.add(
                                     Action.Group(
                                         name = parts[0],
@@ -450,6 +471,7 @@ LOOK <fid>
 
 SEARCH <关键词> | tv 或 movie | <年份或留空>
   搜索 TMDB。中文名和英文名都值得试。
+  注意：这个工具可能因为网络原因失败，那时会返回错误信息。
 
 DETAIL <tmdbId> | <2=电影 3=剧集>
   拉详情（年份、集数、简介）
@@ -459,6 +481,22 @@ GROUP <规范名> | <tmdbId> | <2或3> | <fid1,fid2> | <把握度0-1> | <理由>
 
 DONE
   判断完了
+
+## 重要：TMDB 可能不可用
+
+SEARCH 和 DETAIL 可能返回「网络失败」或「没有配置」。
+
+**这种情况下不要放弃** —— 用你自己的知识判断：
+
+- 你认识这部作品 → 照样输出 GROUP，把握度给 0.5~0.7
+- 你不认识 → 看目录结构和文件名形态判断是不是同一部，
+  把握度给 0.3~0.5，理由里写明「仅凭文件名结构推断，未验证」
+
+**但 tmdbId 字段不能瞎填。** 没有 TMDB 结果时：
+- 你确定知道它的 TMDB id → 填
+- 不确定 → 填 0，并在理由里说明「无 TMDB 条目」
+
+填 0 的提议会被单独标记，用户能看到「这条没验证过」。
 
 ## 判断要点
 
@@ -475,7 +513,7 @@ DONE
    如果有 18、19、20，那它是集号；如果只有一个，那是片名。
 
 4. **不确定就搜** —— 你的知识有截止时间，2026 年的新片你可能不认识。
-   搜 TMDB 比凭记忆猜准。
+   搜 TMDB 比凭记忆猜准。但如果搜索不可用，就靠文件名结构判断。
 
 5. **拿不准就不要提 GROUP** —— 宁可漏掉，不要归错。
    归错会让用户看到完全不相干的片子。
@@ -484,6 +522,7 @@ DONE
 
 `片名 (年份)` —— 例如 `幻视任务 (2026)`、`伟大的长征 (2026)`。
 不要带画质、来源、集数信息。
+年份不确定时可以省略，写成 `片名`。
 """.trimIndent()
     }
 }

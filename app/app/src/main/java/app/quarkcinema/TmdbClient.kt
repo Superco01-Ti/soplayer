@@ -64,9 +64,46 @@ class TmdbClient(
     /** v3 的 32 位十六进制 key，或 v4 的 `eyJ` 开头 token。两种都接受。 */
     credential: String,
     private val client: OkHttpClient = defaultClient(),
+    /**
+     * API 主机列表，按优先级排列。
+     *
+     * ## 为什么要多个（真机实测 2026-11）
+     *
+     * TMDB 有**两个官方域名**，国内可达性完全不同：
+     *
+     * | 域名 | 无代理实测 |
+     * |---|---|
+     * | `api.tmdb.org` | ✅ 200，1.1 秒 |
+     * | `api.themoviedb.org` | ❌ 超时 15 秒 |
+     *
+     * 早先硬编码 `api.themoviedb.org` —— 关掉代理后整个刮削不可用。
+     *
+     * ## 降级策略
+     *
+     * 按顺序试，第一个成功的就用它，并**记住**（后续请求直接走它，
+     * 不用每次都等超时）。失败的会被跳过，但不会永久拉黑 ——
+     * 网络环境会变（开关代理），下次会话重新试。
+     */
+    hosts: List<String> = DEFAULT_HOSTS,
 ) {
 
     private val apiKey: String = credential.trim()
+
+    /**
+     * 候选主机。
+     *
+     * 用户可以通过 [ScrapeConfig.tmdbHost] 覆盖，比如填自己的反代。
+     */
+    private val candidateHosts: List<String> = hosts.ifEmpty { DEFAULT_HOSTS }
+
+    /**
+     * 当前选中的主机。null 表示还没试出来。
+     *
+     * 用 `@Volatile` 是因为它被多个协程读写（搜索是并发跑的），
+     * 需要保证可见性。
+     */
+    @Volatile
+    private var activeHost: String? = null
 
     /**
      * 是不是 v4 的 Bearer token。
@@ -105,6 +142,80 @@ class TmdbClient(
         }
 
         return req.url(url).get().build()
+    }
+
+    /**
+     * 按候选顺序发请求，第一个成功的就用它。
+     *
+     * ## 为什么不只是「换个域名重试」
+     *
+     * 这个降级有两层意义：
+     *
+     * 1. **容错**：某个域名在当前网络下不通（DNS 污染、超时）
+     * 2. **选优**：记住第一个成功的，后续请求直接走它，
+     *    不用每次都先等 15 秒超时
+     *
+     * ## 失败的定义
+     *
+     * 只看「有没有拿到 HTTP 响应」：
+     *   · 连不上 / 超时 / DNS 失败 → 换下一个域名
+     *   · 拿到 401 / 404 这类**业务错误** → 不再换
+     *     （换域名也一样，key 不对就是不对）
+     *
+     * @param pathBuilder 给定 host 后构造完整 URL
+     * @param onBody 拿到成功响应后的解析
+     */
+    private suspend fun <T> requestWithFallback(
+        pathBuilder: (host: String) -> HttpUrl.Builder,
+        onBody: (body: String) -> T,
+    ): T? = withContext(Dispatchers.IO) {
+        /*
+         * 先试当前选中的主机。
+         *
+         * 选出来之后就固定用它 —— 不再每次遍历候选列表，
+         * 否则每次请求都要先等第一个域名超时。
+         */
+        val current = activeHost
+        val order = if (current != null) {
+            listOf(current) + candidateHosts.filter { it != current }
+        } else {
+            candidateHosts
+        }
+
+        for (host in order) {
+            val req = buildRequest(pathBuilder(host))
+            try {
+                client.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+
+                    if (resp.isSuccessful) {
+                        activeHost = host
+                        return@withContext onBody(body)
+                    }
+
+                    /*
+                     * 4xx/5xx：域名是通的，是业务层面的错。
+                     *
+                     * 不换域名重试 —— 换一个也是同样的错，
+                     * 只会让用户多等几轮。
+                     */
+                    android.util.Log.w(
+                        "Scrape",
+                        "TMDB $host 返回 HTTP ${resp.code}：${body.take(120)}",
+                    )
+                    return@withContext null
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                /*
+                 * 网络层失败（DNS / 超时 / 连接重置）→ 换下一个域名。
+                 */
+                android.util.Log.w("Scrape", "TMDB $host 不可达：${e.message}")
+            }
+        }
+
+        null
     }
 
     // ============================================================ 数据模型
@@ -229,36 +340,37 @@ class TmdbClient(
         tv: Boolean,
         year: Int?,
         language: String = "zh-CN",
-    ): List<Candidate> = withContext(Dispatchers.IO) {
-        val builder = HttpUrl.Builder()
-            .scheme("https")
-            .host("api.themoviedb.org")
-            .addPathSegment("3")
-            .addPathSegment("search")
-            .addPathSegment(if (tv) "tv" else "movie")
-            .addQueryParameter("query", query)
-            .addQueryParameter("language", language)
-            .addQueryParameter("include_adult", "false")
-            .apply {
-                if (year != null) {
-                    // 剧集用 first_air_date_year，电影用 year —— TMDB 的两个接口
-                    // 参数名不一样，混用会静默失效（不报错，只是筛不掉）
-                    if (tv) addQueryParameter("first_air_date_year", year.toString())
-                    else addQueryParameter("year", year.toString())
-                }
-            }
+    ): List<Candidate> {
+        val found = requestWithFallback(
+            pathBuilder = { host ->
+                HttpUrl.Builder()
+                    .scheme("https")
+                    .host(host)
+                    .addPathSegment("3")
+                    .addPathSegment("search")
+                    .addPathSegment(if (tv) "tv" else "movie")
+                    .addQueryParameter("query", query)
+                    .addQueryParameter("language", language)
+                    .addQueryParameter("include_adult", "false")
+                    .apply {
+                        if (year != null) {
+                            // 剧集用 first_air_date_year，电影用 year —— TMDB 的两个接口
+                            // 参数名不一样，混用会静默失效（不报错，只是筛不掉）
+                            if (tv) addQueryParameter("first_air_date_year", year.toString())
+                            else addQueryParameter("year", year.toString())
+                        }
+                    }
+            },
+            onBody = { body -> parseSearch(body, if (tv) 3 else 2) },
+        )
 
-        val req = buildRequest(builder)
-
-        client.newCall(req).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw java.io.IOException(
-                    "TMDB ${if (tv) "search/tv" else "search/movie"} 失败 HTTP ${resp.code}",
-                )
-            }
-            parseSearch(body, if (tv) 3 else 2)
-        }
+        /*
+         * 全都不通时返回空列表而不是抛异常。
+         *
+         * 调用方（刮削降级链）本来就把「搜不到」和「网络挂了」
+         * 当成同一件事处理 —— 都是「这一级没结果，往下走」。
+         */
+        return found ?: emptyList()
     }
 
     /**
@@ -403,25 +515,18 @@ class TmdbClient(
      * 所有季的概要，够用来判断「有没有这一季」。
      */
     suspend fun tvSeasons(tvId: Int, language: String = "zh-CN"): List<SeasonInfo> =
-        withContext(Dispatchers.IO) {
-            val builder = HttpUrl.Builder()
-                .scheme("https")
-                .host("api.themoviedb.org")
-                .addPathSegment("3")
-                .addPathSegment("tv")
-                .addPathSegment(tvId.toString())
-                .addQueryParameter("language", language)
-
-            // 复用 buildRequest —— 认证方式（v3 参数 / v4 头）在这里统一决定，
-            // 不要每个请求点各写一份，否则加第三种认证时要改 N 处
-            val req = buildRequest(builder)
-
-            client.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) return@withContext emptyList()
-                parseSeasons(body)
-            }
-        }
+        requestWithFallback(
+            pathBuilder = { host ->
+                HttpUrl.Builder()
+                    .scheme("https")
+                    .host(host)
+                    .addPathSegment("3")
+                    .addPathSegment("tv")
+                    .addPathSegment(tvId.toString())
+                    .addQueryParameter("language", language)
+            },
+            onBody = { body -> parseSeasons(body) },
+        ) ?: emptyList()
 
     data class SeasonInfo(val number: Int, val episodeCount: Int, val name: String)
 
@@ -460,35 +565,20 @@ class TmdbClient(
         tvId: Int,
         seasonNumber: Int,
         language: String = "zh-CN",
-    ): List<EpisodeInfo> = withContext(Dispatchers.IO) {
-        val builder = HttpUrl.Builder()
-            .scheme("https")
-            .host("api.themoviedb.org")
-            .addPathSegment("3")
-            .addPathSegment("tv")
-            .addPathSegment(tvId.toString())
-            .addPathSegment("season")
-            .addPathSegment(seasonNumber.toString())
-            .addQueryParameter("language", language)
-
-        val req = buildRequest(builder)
-
-        try {
-            client.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    android.util.Log.w("Scrape", "TMDB 季 $tvId/$seasonNumber 失败 HTTP ${resp.code}")
-                    return@withContext emptyList()
-                }
-                parseEpisodes(body)
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            android.util.Log.w("Scrape", "TMDB 季 $tvId/$seasonNumber 请求失败：${e.message}")
-            emptyList()
-        }
-    }
+    ): List<EpisodeInfo> = requestWithFallback(
+        pathBuilder = { host ->
+            HttpUrl.Builder()
+                .scheme("https")
+                .host(host)
+                .addPathSegment("3")
+                .addPathSegment("tv")
+                .addPathSegment(tvId.toString())
+                .addPathSegment("season")
+                .addPathSegment(seasonNumber.toString())
+                .addQueryParameter("language", language)
+        },
+        onBody = { body -> parseEpisodes(body) },
+    ) ?: emptyList()
 
     internal fun parseEpisodes(json: String): List<EpisodeInfo> {
         val root = try {
@@ -578,33 +668,18 @@ class TmdbClient(
         id: Int,
         mediaType: Int,
         language: String = "zh-CN",
-    ): Detail? = withContext(Dispatchers.IO) {
-        val builder = HttpUrl.Builder()
-            .scheme("https")
-            .host("api.themoviedb.org")
-            .addPathSegment("3")
-            .addPathSegment(if (mediaType == 3) "tv" else "movie")
-            .addPathSegment(id.toString())
-            .addQueryParameter("language", language)
-
-        val req = buildRequest(builder)
-
-        try {
-            client.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    android.util.Log.w("Scrape", "TMDB 详情 $id 失败 HTTP ${resp.code}")
-                    return@withContext null
-                }
-                parseDetail(body, mediaType)
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            android.util.Log.w("Scrape", "TMDB 详情 $id 请求失败：${e.message}")
-            null
-        }
-    }
+    ): Detail? = requestWithFallback(
+        pathBuilder = { host ->
+            HttpUrl.Builder()
+                .scheme("https")
+                .host(host)
+                .addPathSegment("3")
+                .addPathSegment(if (mediaType == 3) "tv" else "movie")
+                .addPathSegment(id.toString())
+                .addQueryParameter("language", language)
+        },
+        onBody = { body -> parseDetail(body, mediaType) },
+    )
 
     internal fun parseDetail(json: String, mediaType: Int): Detail? {
         val o = try {
@@ -664,6 +739,35 @@ class TmdbClient(
     // ============================================================ 公司
 
     companion object {
+        /**
+         * 默认 API 主机，按优先级排列。
+         *
+         * ## 顺序为什么是这个（2026-11 真机实测，无代理）
+         *
+         * | 域名 | 结果 |
+         * |---|---|
+         * | `api.tmdb.org` | ✅ 200，1.1 秒 |
+         * | `api.themoviedb.org` | ❌ 超时 15 秒 |
+         *
+         * `api.tmdb.org` 是 TMDB 的**官方域名之一**，返回的数据和
+         * `api.themoviedb.org` 完全一样 —— 不是第三方镜像，
+         * 所以不存在「镜像数据过期」的风险。
+         *
+         * 国内无代理时只有前者通，所以它排第一。
+         * 后者留作备选：有代理的环境下两者都通。
+         *
+         * 实测命令（手机直连，无代理）：
+         * ```
+         * curl -s -o /dev/null -w '%{http_code} %{time_total}s' \
+         *   'https://api.tmdb.org/3/movie/14161?api_key=...'
+         * → 200 1.104419s
+         * ```
+         */
+        val DEFAULT_HOSTS = listOf(
+            "api.tmdb.org",
+            "api.themoviedb.org",
+        )
+
         /** TMDB 图片 CDN 前缀。`w500` 够海报墙用，原图太大。 */
         private const val IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
 

@@ -293,4 +293,45 @@ class TmdbClientTest {
             TmdbClient.ATTRIBUTION.contains("TMDB"),
         )
     }
+
+    // ============================================================ 主机降级
+
+    @Test
+    fun `主机 首选是无代理可达的那个`() {
+        /*
+         * ## 真机实测（2026-11，手机关掉代理）
+         *
+         * | 域名 | 结果 |
+         * |---|---|
+         * | api.tmdb.org | 200，1.1 秒 |
+         * | api.themoviedb.org | 超时 15 秒 |
+         *
+         * 早先硬编码后者 —— 关掉代理后整个刮削不可用，
+         * 真机上表现为「所有搜索都失败，但网络是好的」。
+         */
+        assertEquals(
+            "首选必须是 api.tmdb.org（无代理可达）",
+            "api.tmdb.org",
+            TmdbClient.DEFAULT_HOSTS.first(),
+        )
+    }
+
+    @Test
+    fun `主机 备选里保留 themoviedb`() {
+        // 有代理的环境下两者都通，保留它做兜底
+        assertTrue(
+            "备选里要有 api.themoviedb.org",
+            TmdbClient.DEFAULT_HOSTS.contains("api.themoviedb.org"),
+        )
+    }
+
+    @Test
+    fun `主机 列表不重复且都是域名`() {
+        val hosts = TmdbClient.DEFAULT_HOSTS
+        assertEquals("不该有重复", hosts.size, hosts.distinct().size)
+        hosts.forEach {
+            assertTrue("「$it」不该带协议头", !it.startsWith("http"))
+            assertTrue("「$it」不该带路径", !it.contains("/"))
+        }
+    }
 }

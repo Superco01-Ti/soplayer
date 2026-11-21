@@ -173,12 +173,47 @@ class AiScrapeOrchestratorTest {
 
     @Test
     fun `非法 GROUP 被丢弃`() {
-        // tmdbId 不是数字
+        // tmdbId 不是数字 → 垃圾输出，丢弃（不能当「未验证」放行）
         assertTrue(parse("GROUP 某剧 | abc | 3 | d1").isEmpty())
         // 成员为空
         assertTrue(parse("GROUP 某剧 | 100 | 3 | ").isEmpty())
         // 字段不够
         assertTrue(parse("GROUP 某剧 | 100").isEmpty())
+    }
+
+    @Test
+    fun `tmdbId 为 0 是合法的未验证提议`() {
+        /*
+         * ## 为什么 0 要合法（真机场景）
+         *
+         * TMDB 在国内需要代理。无代理时 AI 只能靠自己的知识判断，
+         * 那时它不知道 tmdbId —— 让它填 0 表示「没验证过」。
+         *
+         * 早先要求 `id > 0`，这类提议会被丢弃 ——
+         * 结果是无代理环境下 AI 跑完一轮什么提议都没有。
+         */
+        val actions = parse("GROUP 某剧 (2024) | 0 | 3 | d1,d2 | 0.45 | 仅凭文件名推断，未验证")
+        assertEquals(1, actions.size)
+        val a = actions[0] as AiScrapeOrchestrator.Action.Group
+        assertEquals("某剧 (2024)", a.name)
+        assertEquals(0, a.tmdbId)
+        assertEquals(listOf("d1", "d2"), a.fids)
+    }
+
+    @Test
+    fun `未验证提议能区分出来`() {
+        /*
+         * 界面要把「验证过的」和「未验证的」分开展示 ——
+         * 前者可以直接用，后者要用户自己看文件名确认。
+         */
+        val verified = ScrapeTools.GroupProposal(
+            groupName = "某剧", memberFids = listOf("d1"),
+            tmdbId = 100, mediaType = 3, reason = "", confidence = 0.9f,
+        )
+        val unverified = verified.copy(tmdbId = 0)
+
+        assertTrue("有 tmdbId 算验证过", verified.isVerified)
+        assertTrue("tmdbId=0 算未验证", !unverified.isVerified)
     }
 
     @Test

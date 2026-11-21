@@ -1,0 +1,559 @@
+package app.quarkcinema
+
+/**
+ * 从文件名 / 目录名里解析出片名、年份、季集号。
+ *
+ * ## 为什么单独成一个文件、且零 Android 依赖
+ *
+ * 这是整个刮削流程里**唯一纯字符串处理**的一环，也是最容易出错的一环：
+ * 正则差一个字符，就可能导致某类资源永远匹配不上。
+ *
+ * 所以它必须能脱离手机、脱离网络单测。零 Android 依赖（不引
+ * `android.util.Log`）不是洁癖，是为了两件事：
+ *
+ *   · JVM 单测秒级跑完，改一行规则立刻验证
+ *   · PC 端将来直接复用同一份代码
+ *
+ * ## 核心规则：季集标记之前才是片名
+ *
+ * 这是跨语言通用的强规则，优先级高于任何标签剥离：
+ *
+ * ```
+ * VisionQuest.2026.S01E01.No.Strings.2160p...mkv
+ * └──────────────┘ └────┘ └─────────────────┘
+ *       片名        季集标   单集标题 + 画质标签
+ * ```
+ *
+ * `S01E01` 之后的 `No Strings` 是**这一集**的标题，不是剧名。
+ * 先剥画质标签而不先定位季集标记，会把 `No Strings` 混进片名里，
+ * 搜出一堆无关结果。
+ *
+ * 中文同理：`伟大的长征 第01集.mkv` → `第01集` 之前是片名。
+ *
+ * ## 中英混排要拆候选
+ *
+ * `复活男 Reawakened Man` 这种结构，整串丢给 TMDB 搜不到 ——
+ * 它的搜索不认「中文空格英文」的拼接。所以要拆成候选逐个试。
+ */
+object NameParser {
+
+    /**
+     * 解析结果。
+     *
+     * @param candidates 候选片名，**按优先级从高到低**。调用方顺序尝试
+     * @param year       年份，没有则 null
+     * @param season     季号
+     * @param episode    集号
+     * @param hasEpisodeMark 是否找到了明确的季集标记。false 说明这个
+     *        名字里没有任何「这是第几集」的信息，解析出的 episode 为 null
+     * @param bareNumber 整个名字就是纯数字时的值（如 `01`）。
+     *        它**可能是**集号，也可能是分辨率（`1920`），
+     *        必须由调用方结合同目录的数字序列来判断，不能直接当集号用
+     */
+    data class Parsed(
+        val candidates: List<String>,
+        val year: Int? = null,
+        val season: Int? = null,
+        val episode: Int? = null,
+        val hasEpisodeMark: Boolean = false,
+        val bareNumber: Int? = null,
+    ) {
+        /** 最优先的候选名。 */
+        val primary: String? get() = candidates.firstOrNull()
+
+        /** 什么都没解析出来 —— 这种就交给用户改名。 */
+        val isEmpty: Boolean get() = candidates.isEmpty()
+    }
+
+    // ================================================================ 入口
+
+    /**
+     * 解析目录名。
+     *
+     * 目录名的特点是**通常没有集号**（一个目录对应整部剧），但可能有季号：
+     * `VisionQuest.2026.S01.2160p...` 里的 `S01` 是季标记，不是片名的一部分。
+     */
+    fun parseDir(name: String): Parsed = parse(name, allowBareSeason = true)
+
+    /**
+     * 解析文件名。
+     *
+     * 文件名的特点是有集号，且季集标记之后往往跟着**单集标题**要丢弃。
+     */
+    fun parseFile(name: String): Parsed = parse(name, allowBareSeason = true)
+
+    // ================================================================ 主流程
+
+    private fun parse(rawName: String, allowBareSeason: Boolean): Parsed {
+        // ① 去扩展名。只认「点 + 2~5 位字母数字」的尾巴，避免把
+        //    `H.264` 之类误当扩展名砍掉。
+        var s = rawName.trim().removeSuffixExtension()
+
+        // ② 纯数字整名：`01` / `1920`。可能是集号也可能是分辨率，
+        //    交调用方判断，这里只记录。
+        val bare = s.toIntOrNull()
+        if (bare != null) {
+            return Parsed(candidates = emptyList(), bareNumber = bare)
+        }
+
+        // ③ 先找季集标记 —— **必须在剥标签之前**，因为标记之后的内容
+        //    （单集标题 + 全部画质标签）都要整段丢弃。
+        val mark = findEpisodeMark(s)
+        var season = mark?.season
+        var episode = mark?.episode
+        var hasMark = mark != null
+
+        if (mark != null) {
+            s = s.substring(0, mark.start)
+        }
+
+        // ④ 剥干扰前缀、重名后缀、年份
+        s = stripNoisePrefix(s)
+        s = stripDuplicateSuffix(s)
+        val (noYear, year) = extractYear(s)
+        s = noYear
+
+        /*
+         * ⑤ 剥画质 / 编码 / 音频 / 字幕等标签。
+         *
+         * 注意这一步在「点号转空格」之前 —— 标签里有点号（`H.264`、
+         * `AAC2.0`），先转空格就再也匹配不上了。
+         */
+        s = stripQualityTags(s)
+
+        // ⑥ 剥发布组后缀（`-HamiltonShare`）。
+        /*
+         * ## 为什么必须在剥标签之后
+         *
+         * 真实文件名用**点号**分隔，发布组前面没有空格：
+         *
+         * ```
+         * ...H.264.AAC2.0-HamiltonShare
+         *                 ↑ 前面是 '0'，不是空白
+         * ```
+         *
+         * 直接在原串上找 `\s+-` 永远不匹配。
+         *
+         * 但剥完标签后，`AAC2.0` 变成空格，`-HamiltonShare` 前面
+         * 就有空白了 —— 这时才匹配得上。
+         *
+         * ## 顺序依赖一个前提
+         *
+         * [stripQualityTags] 末尾压缩分隔符时**不能碰连字符**，
+         * 否则 ` -` 会被压成 ` `，连字符一样消失。那里已经注明。
+         *
+         * ## 为什么用 `\s+-` 而不是裸 `-`
+         *
+         * `Spider-Man` 的连字符前面没有空白，不能被当分隔符，
+         * 否则片名会被剥成 `Spider`。
+         */
+        s = s.replace(Regex("""\s+-\s*[A-Za-z0-9@]{2,20}$"""), " ")
+
+        // ⑦ 目录名里剩下的裸季标记（`S01` / `Season 1` / 第一季）。
+        //    放在标签剥离之后做，因为 `S01` 前面可能压着一堆标签。
+        if (allowBareSeason) {
+            val bareSeason = findBareSeason(s)
+            if (bareSeason != null) {
+                if (season == null) season = bareSeason.value
+                s = s.substring(0, bareSeason.start)
+            }
+        }
+
+        // ⑧ 清掉剥离后留下的空括号，再统一分隔符
+        /*
+         * ## 为什么需要这一步
+         *
+         * `复活男 Reawakened Man (2026)(4)` 的处理顺序是：
+         *
+         * ```
+         * 剥重名后缀 (4)     → ... (2026)
+         * 提取年份 2026      → ... ()      ← 括号留下了
+         * ```
+         *
+         * 不清理的话候选名变成 `复活男 Reawakened Man ()`，
+         * 拿这个去搜 TMDB 也会歪。
+         */
+        s = s.replace(Regex("""[（(]\s*[)）]"""), " ")
+
+        s = s.replace('.', ' ')
+            .replace('_', ' ')
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+            .trim('-', '·', '—', '|')
+            .trim()
+
+        if (s.isEmpty()) {
+            return Parsed(
+                candidates = emptyList(),
+                year = year,
+                season = season,
+                episode = episode,
+                hasEpisodeMark = hasMark,
+                bareNumber = null,
+            )
+        }
+
+        return Parsed(
+            candidates = splitCandidates(s),
+            year = year,
+            season = season,
+            episode = episode,
+            hasEpisodeMark = hasMark,
+        )
+    }
+
+    // ================================================================ 季集标记
+
+    private data class Mark(
+        val start: Int,
+        val season: Int?,
+        val episode: Int?,
+    )
+
+    private data class BareSeason(val start: Int, val value: Int)
+
+    /**
+     * 找季集标记，返回它的**起始位置**和解析出的季集号。
+     *
+     * 按「信息量从多到少」的顺序尝试，第一个命中的就用：
+     *
+     * | 写法 | 例子 |
+     * |---|---|
+     * | S01E02 | `VisionQuest.S01E01` |
+     * | 1x02 | `Show.1x02` |
+     * | 第01集 | `伟大的长征 第01集` |
+     * | EP02 / E02 | `Show.EP02` |
+     * | S01（只有季） | `Show.S01.2160p` |
+     */
+    private fun findEpisodeMark(s: String): Mark? {
+        // S01E02 / s1e2
+        Regex("""(?i)\bS(\d{1,2})\s*E(\d{1,3})\b""").find(s)?.let {
+            return Mark(it.range.first, it.groupValues[1].toInt(), it.groupValues[2].toInt())
+        }
+
+        // 1x02
+        Regex("""\b(\d{1,2})x(\d{1,3})\b""").find(s)?.let {
+            return Mark(it.range.first, it.groupValues[1].toInt(), it.groupValues[2].toInt())
+        }
+
+        /*
+         * 第01集 / 第1话
+         *
+         * 不能用 `\b` —— 中文是 word character，`第` 前面紧贴汉字时
+         * 边界不存在，`\b第` 永远不匹配。
+         */
+        Regex("""第\s*(\d{1,4})\s*[集话話期]""").find(s)?.let {
+            return Mark(it.range.first, null, it.groupValues[1].toInt())
+        }
+
+        // EP02 / E02
+        Regex("""(?i)\bEP?\s*(\d{1,3})\b""").find(s)?.let {
+            return Mark(it.range.first, null, it.groupValues[1].toInt())
+        }
+
+        // S01 单独出现（季标记，无集号）
+        Regex("""(?i)\bS(\d{1,2})\b""").find(s)?.let {
+            return Mark(it.range.first, it.groupValues[1].toInt(), null)
+        }
+
+        return null
+    }
+
+    /**
+     * 找落单的季标记（`Season 1` / `第一季`）。
+     *
+     * 和 [findEpisodeMark] 分开是因为这些写法**可能出现在片名里**
+     * （比如剧名叫「第一季的雨」），所以只在标签剥离之后、
+     * 且作为兜底手段使用。
+     */
+    private fun findBareSeason(s: String): BareSeason? {
+        Regex("""(?i)\bSeason\s*(\d{1,2})\b""").find(s)?.let {
+            return BareSeason(it.range.first, it.groupValues[1].toInt())
+        }
+        Regex("""第\s*([0-9一二三四五六七八九十]{1,3})\s*季""").find(s)?.let {
+            val n = chineseNumber(it.groupValues[1])
+            if (n != null) return BareSeason(it.range.first, n)
+        }
+        return null
+    }
+
+    private fun chineseNumber(s: String): Int? {
+        s.toIntOrNull()?.let { return it }
+        val digit = mapOf(
+            '一' to 1, '二' to 2, '三' to 3, '四' to 4, '五' to 5,
+            '六' to 6, '七' to 7, '八' to 8, '九' to 9, '十' to 10,
+        )
+        if (s.length == 1) return digit[s[0]]
+        // 十一 / 十二 ... 十九
+        if (s.length == 2 && s[0] == '十') return digit[s[1]]?.plus(10)
+        // 二十 / 三十
+        if (s.length == 2 && s[1] == '十') return digit[s[0]]?.times(10)
+        if (s.length == 3 && s[1] == '十') {
+            val a = digit[s[0]] ?: return null
+            val b = digit[s[2]] ?: return null
+            return a * 10 + b
+        }
+        return null
+    }
+
+    // ================================================================ 清洗
+
+    /**
+     * 剥干扰前缀。
+     *
+     * 网盘转存/搬运的资源常带这些：
+     *   · `【高清】` `【完结】` 这类中文方头括号
+     *   · `[www.xxx.com]` 这类推广站点
+     *   · `夸克网盘` `我的资源` 这类平台标记
+     *
+     * **但 `[tmdbid=xxx]` 要保留** —— 那是用户主动指定的 ID，
+     * 精确度 100%，剥掉等于扔掉最好的信息。
+     */
+    private fun stripNoisePrefix(s: String): String {
+        var r = s
+
+        // 【...】中文方头括号，全部是噪音
+        r = r.replace(Regex("""^\s*【[^】]*】\s*"""), "")
+        r = r.replace(Regex("""\s*【[^】]*】\s*"""), " ")
+
+        // [xxx.com] / [www.xxx] 站点推广。
+        // 排除 [tmdbid=...] / [imdbid-...]，那是有效标识。
+        r = r.replace(Regex("""\s*\[(?!tmdbid|imdbid|tmdb|imdb)[^\]]*\.(?:com|cn|net|org|cc|tv|me)[^\]]*]\s*""", RegexOption.IGNORE_CASE), " ")
+
+        // 平台标记
+        r = r.replace(
+            Regex("""(?i)^\s*(夸克网盘|夸克云盘|我的资源|来自[：:]分享|来自[：:])\s*"""),
+            "",
+        )
+
+        return r.trim()
+    }
+
+    /**
+     * 剥网盘转存重名后缀 `(1)` `(2)`…`(99)`。
+     *
+     * `复活男 Reawakened Man (2026)(4)` 最后那个 `(4)` 是重复转存时
+     * 夸克自动加的，不剥掉搜索必然失败。
+     *
+     * 只剥**末尾连续的**小数字括号，避免误伤 `(2026)` 这种年份括号 ——
+     * 年份是四位，这里限制 1~2 位。
+     */
+    private fun stripDuplicateSuffix(s: String): String {
+        var r = s
+        // 可能叠多个
+        while (true) {
+            val next = r.replace(Regex("""\s*\(\d{1,2}\)\s*$"""), "")
+            if (next == r) break
+            r = next
+        }
+        return r.trim()
+    }
+
+    /**
+     * 提取年份并切除。
+     *
+     * 只认 `19xx` / `20xx`，且要求**不在数字串中间**（`1920x1080`
+     * 里的 `1920` 不是年份 —— 后面紧跟 `x` 就不是）。
+     *
+     * 用 `groups[1].range` 直接定位取位置，不用 `indexOf` 反算 ——
+     * 后者在有重复数字时会算错（`2001.S01E01.2001` 两个候选）。
+     */
+    private fun extractYear(s: String): Pair<String, Int?> {
+        val m = Regex("""(?:^|[\s._(\[])((?:19|20)\d{2})(?=$|[\s._)\].])""").find(s)
+            ?: return s to null
+
+        val group = m.groups[1] ?: return s to null
+        val year = group.value.toIntOrNull() ?: return s to null
+        if (year !in 1900..2100) return s to null
+
+        // 按字符位置精确切除那四位，前面那个分隔符留着给后面统一压缩
+        val cleaned = s.removeRange(group.range)
+        return cleaned to year
+    }
+
+    /**
+     * 剥画质 / 编码 / 音频 / 字幕 / 版本标签。
+     *
+     * ## 为什么标签表这么长
+     *
+     * 这类标签是发布组拼出来的，写法极不统一。漏一个的表现不是报错，
+     * 而是那个词留进片名里 —— 搜索直接搜不到，还不容易发现原因。
+     *
+     * 宁可多列一些。误剥的风险由「只剥完整词」这个约束控住。
+     */
+    private fun stripQualityTags(s: String): String {
+        var r = s
+
+        val patterns = listOf(
+            // 分辨率
+            """\b(?:2160|1080|720|480|360|240)p\b""",
+            """\b[48]K\b""",
+            """\bUHD\b""",
+
+            // 来源
+            """\bBlu-?Ray\b""",
+            """\bBD(?:Rip|Remux)?\b""",
+            """\bWEB-?DL\b""",
+            """\bWEB-?Rip\b""",
+            """\bHDTV\b""",
+            """\bDVD(?:Rip|Scr)?\b""",
+            """\bREMUX\b""",
+            """\bHD-?Rip\b""",
+            """\bBDRip\b""",
+
+            // 编码（`H.264` 的点要单独处理）
+            """[HX]\.?26[45]""",
+            """\bHEVC\b""",
+            """\bAVC\b""",
+            """\bAV1\b""",
+            """\bXviD\b""",
+            """\bDivX\b""",
+
+            // HDR / 杜比
+            """\bHDR(?:10\+?)?\b""",
+            """\bHLG\b""",
+            """\bDo(?:lby)?\.?Vi(?:sion)?\b""",
+            """\bDOVI\b""",
+            """\bDV\b""",
+
+            // 音频
+            """\bDD[P+]?\s*\d(?:\.\d)?\b""",
+            """\bAAC\s*\d?(?:\.\d)?\b""",
+            """\bE?AC-?3\b""",
+            """\bDTS(?:-?HD)?\b""",
+            """\bTrueHD\b""",
+            """\bAtmos\b""",
+            """\bFLAC\b""",
+            """\bMP3\b""",
+            """\bOpus\b""",
+            """\b\d\.\d\b""",       // 裸声道数如 5.1 / 2.0
+
+            // 位深
+            """\b\d{1,2}\s*-?\s*bit\b""",
+
+            // 版本 / 发行标记
+            """\bPROPER\b""",
+            """\bREPACK\b""",
+            """\bEXTENDED\b""",
+            """\bUNRATED\b""",
+            """\bREMASTERED\b""",
+            """\bIMAX\b""",
+            """\bCriterion\b""",
+            """\bDirectors?-?Cut\b""",
+            """\bComplete\b""",
+            """\bREPACK\b""",
+            """\bFHD\b""",
+            """\bFullHD\b""",
+            """\bHD\b""",
+            """\bSD\b""",
+            """\b\d+Audio\b""",
+            """\bMulti\b""",
+
+            // 字幕标记（拉丁字母部分）
+            """\bCHS\b""",
+            """\bCHT\b""",
+            """\bGB\b""",
+            """\bBIG5\b""",
+        )
+
+        for (p in patterns) {
+            r = r.replace(Regex(p, RegexOption.IGNORE_CASE), " ")
+        }
+
+        /*
+         * 中文标签单独一组，**绝对不能用 `\b`**。
+         *
+         * Java/Kotlin 的 `\b` 判定依据是 `\w`，而 `\w` 只包含
+         * `[A-Za-z0-9_]`，**中文不算 word character** ——
+         * 于是 `双语` 这种两侧都是非 word 字符的串，
+         * `\b双语\b` 根本匹配不到。
+         *
+         * 这个坑很隐蔽：正则本身合法、不报错，只是永远不生效，
+         * 表现是「某些中文标签剥不掉」，很难联想到 `\b` 上。
+         */
+        val cjkTags = listOf(
+            """中[\u4e00-\u9fa5]{0,2}字""",
+            """[简繁]体""",
+            """双语""",
+            """中英""",
+            """内[封嵌]""",
+            """外挂""",
+            """字幕""",
+            """国语""",
+            """粤语""",
+            """日语""",
+            """韩语""",
+            """完整版""",
+            """未删减""",
+            """导演剪辑""",
+            """高清""",
+            """超清""",
+            """蓝光""",
+        )
+
+        for (p in cjkTags) {
+            r = r.replace(Regex(p), " ")
+        }
+
+        /*
+         * 剥离后可能留下孤立的分隔符。
+         *
+         * ## 这里**不能**包含连字符
+         *
+         * 早先是 `[\s._-]{2,}`，把 `-` 也算作可压缩分隔符。
+         * 后果：`AAC2.0-HamiltonShare` 剥掉 `AAC2.0` 后变成
+         * ` -HamiltonShare`，空格+连字符被压成一个空格，
+         * 连字符消失 → 后面的组名正则再也匹配不到 →
+         * 片名里永久留着一个 `HamiltonShare`。
+         *
+         * 只压缩空格和点。连字符留给上层的组名剥离处理。
+         */
+        r = r.replace(Regex("""[\s.]{2,}"""), " ")
+            .replace(Regex("""^[\s._-]+"""), "")
+            .replace(Regex("""[\s._-]+$"""), "")
+
+        return r.trim()
+    }
+
+    /**
+     * 拆中英混排的候选。
+     *
+     * `复活男 Reawakened Man` → `[整串, 复活男, Reawakened Man]`
+     *
+     * 只含一种语言时原样返回 —— 硬拆只会把 `Spider Man` 拆成两半。
+     */
+    private fun splitCandidates(name: String): List<String> {
+        val hasCjk = name.any { isCjk(it) }
+        val hasLatin = name.any { it in 'A'..'Z' || it in 'a'..'z' }
+
+        if (!hasCjk || !hasLatin) return listOf(name)
+
+        val words = name.split(' ').filter { it.isNotBlank() }
+        val cjkPart = words.filter { w -> w.any { isCjk(it) } }.joinToString(" ")
+        val latinPart = words.filter { w -> w.none { isCjk(it) } }.joinToString(" ")
+
+        val out = LinkedHashSet<String>()
+        out.add(name)
+        if (cjkPart.isNotBlank()) out.add(cjkPart)
+        if (latinPart.isNotBlank()) out.add(latinPart)
+
+        return out.toList()
+    }
+
+    private fun isCjk(c: Char): Boolean = c in '\u4e00'..'\u9fff'
+
+    /**
+     * 去扩展名。
+     *
+     * 只认「点 + 2~5 位字母数字」的尾巴。这样 `H.264` 不会被当成
+     * 扩展名（`264` 是三位数字，但它是**内部**的点，不是结尾 ——
+     * 而且 `H.264` 后面通常还有内容）。
+     */
+    private fun String.removeSuffixExtension(): String {
+        val m = Regex("""\.([A-Za-z0-9]{2,5})$""").find(this) ?: return this
+        // 纯数字结尾不当扩展名（`01.mp4` 的 `mp4` 是字母，`1.264` 的 264 是数字）
+        val ext = m.groupValues[1]
+        if (ext.all { it.isDigit() }) return this
+        return substring(0, m.range.first)
+    }
+}

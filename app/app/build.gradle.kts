@@ -115,6 +115,21 @@ dependencies {
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    /*
+     * 单元测试。
+     *
+     * ## 为什么现在才加
+     *
+     * 之前所有验证都靠「装到手机上点一遍」—— 那对播放器、UI 是合理的
+     * （本来就得看画面），但对**纯字符串处理**是不划算的：
+     * 解析规则改一行要重新编译 + 装机 + 手动点，一轮好几分钟，
+     * 而且没法覆盖边界情况。
+     *
+     * `NameParser` 是纯 Kotlin、零 Android 依赖，正好适合用 JVM 单测
+     * 秒级验证。文档里那 4 个真实样本可以直接变成回归用例。
+     */
+    testImplementation("junit:junit:4.13.2")
 }
 
 

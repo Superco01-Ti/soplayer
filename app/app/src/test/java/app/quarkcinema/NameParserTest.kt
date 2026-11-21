@@ -1,0 +1,257 @@
+package app.quarkcinema
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * NameParser 的回归测试。
+ *
+ * ## 样本来源
+ *
+ * 前三组是**本机网盘里真实存在**的资源（见 docs/刮削.md 附 A），
+ * 不是编的。后面几组是补充的边界情况。
+ *
+ * 每加一条清洗规则都应该跑这个 —— 正则很容易「改好一个、弄坏另一个」，
+ * 单测是唯一能立刻发现的办法。
+ */
+class NameParserTest {
+
+    // ============================================================ 样本 1
+    // 英文剧，完整季目录。最容易出错的一条。
+
+    @Test
+    fun `样本1 英文剧目录 - S01 是季标记不是片名`() {
+        val r = NameParser.parseDir(
+            "VisionQuest.2026.S01.2160p.DSNP.WEB-DL.DDP5.1.Atmos.DV.H.265-SmartWeb",
+        )
+        assertEquals("VisionQuest", r.primary)
+        assertEquals(2026, r.year)
+        assertEquals(1, r.season)
+        assertNull("目录名没有集号", r.episode)
+    }
+
+    @Test
+    fun `样本1 英文剧单集 - 季集标记后的单集标题必须丢弃`() {
+        val r = NameParser.parseFile(
+            "VisionQuest.2026.S01E01.No.Strings.2160p.DSNP.WEB-DL.DDP5.1.Atmos.DV.H.265-SmartWeb.mkv",
+        )
+        /*
+         * 关键断言：片名里**不能有** "No Strings"。
+         *
+         * 如果实现是「先剥画质标签、再找季集标记」，`No.Strings` 会
+         * 留进片名，变成 "VisionQuest No Strings"，搜 TMDB 直接歪。
+         */
+        assertEquals("VisionQuest", r.primary)
+        assertFalse(
+            "单集标题 No Strings 不该出现在片名里",
+            r.primary!!.contains("No", ignoreCase = true),
+        )
+        assertEquals(2026, r.year)
+        assertEquals(1, r.season)
+        assertEquals(1, r.episode)
+        assertTrue(r.hasEpisodeMark)
+    }
+
+    // ============================================================ 样本 2
+    // 中英混排 + 网盘重名后缀
+
+    @Test
+    fun `样本2 中英混排目录 - 拆出三个候选`() {
+        val r = NameParser.parseDir("复活男 Reawakened Man (2026)(4)")
+        assertEquals(2026, r.year)
+
+        /*
+         * 候选顺序：整串 → 纯中文 → 纯英文。
+         *
+         * 整串排第一是因为它信息最全；中文第二是因为中文资源的
+         * TMDB 中文名匹配率更高；英文兜底。
+         */
+        assertEquals(3, r.candidates.size)
+        assertEquals("复活男 Reawakened Man", r.candidates[0])
+        assertEquals("复活男", r.candidates[1])
+        assertEquals("Reawakened Man", r.candidates[2])
+
+        // 网盘重名后缀 (4) 必须剥掉，否则搜索必然失败
+        assertFalse("(4) 应被剥掉", r.candidates.any { it.contains("(4)") })
+    }
+
+    @Test
+    fun `样本2 英文单文件 - 剥干净画质标签和发布组`() {
+        val r = NameParser.parseFile(
+            "Reawakened.Man.2026.1080p.WEB-DL.FHD.H.264.AAC2.0-HamiltonShare.mp4",
+        )
+        assertEquals("Reawakened Man", r.primary)
+        assertEquals(2026, r.year)
+        // 没有季集标记 —— 这是电影，该按电影处理
+        assertFalse(r.hasEpisodeMark)
+    }
+
+    // ============================================================ 样本 3
+    // 中文剧，目录有名、单集只有序号
+
+    @Test
+    fun `样本3 纯中文目录名 - 原样返回`() {
+        val r = NameParser.parseDir("伟大的长征")
+        assertEquals("伟大的长征", r.primary)
+        assertEquals(1, r.candidates.size)
+        assertNull(r.year)
+    }
+
+    @Test
+    fun `样本3 纯数字文件名 - 记录为可疑集号而不是直接定死`() {
+        val r = NameParser.parseFile("01.mkv")
+        assertEquals(1, r.bareNumber)
+        assertTrue("纯数字没有片名，候选应为空", r.candidates.isEmpty())
+    }
+
+    @Test
+    fun `样本3 分辨率不该被当成集号`() {
+        /*
+         * `1920.mp4` 和 `01.mp4` 在单文件层面长得一样，
+         * 都是「纯数字」。区分只能靠同一目录下的数字序列连续性，
+         * 那是调用方的事 —— 这里只保证如实记录成 bareNumber，
+         * 不擅自当集号用。
+         */
+        val r = NameParser.parseFile("1920.mp4")
+        assertEquals(1920, r.bareNumber)
+    }
+
+    // ============================================================ 样本 4
+    // 中文剧，目录和单集都有名
+
+    @Test
+    fun `样本4 中文剧单集`() {
+        val r = NameParser.parseFile("谷雨.S01E01.mkv")
+        assertEquals("谷雨", r.primary)
+        assertEquals(1, r.season)
+        assertEquals(1, r.episode)
+        assertTrue(r.hasEpisodeMark)
+    }
+
+    @Test
+    fun `样本4 中文剧目录`() {
+        val r = NameParser.parseDir("谷雨")
+        assertEquals("谷雨", r.primary)
+        assertNull(r.season)
+    }
+
+    // ============================================================ 季集写法
+
+    @Test
+    fun `中文集号写法`() {
+        val r = NameParser.parseFile("伟大的长征 第02集.mkv")
+        assertEquals("伟大的长征", r.primary)
+        assertEquals(2, r.episode)
+        assertTrue(r.hasEpisodeMark)
+    }
+
+    @Test
+    fun `1x02 写法`() {
+        val r = NameParser.parseFile("Some.Show.1x02.1080p.mkv")
+        assertEquals("Some Show", r.primary)
+        assertEquals(1, r.season)
+        assertEquals(2, r.episode)
+    }
+
+    @Test
+    fun `EP 写法`() {
+        val r = NameParser.parseFile("SomeShow.EP05.720p.mkv")
+        assertEquals("SomeShow", r.primary)
+        assertEquals(5, r.episode)
+    }
+
+    @Test
+    fun `中文季写法`() {
+        val r = NameParser.parseDir("某剧 第二季")
+        assertEquals(2, r.season)
+    }
+
+    @Test
+    fun `阿拉伯数字季写法`() {
+        val r = NameParser.parseDir("某剧 第3季")
+        assertEquals(3, r.season)
+    }
+
+    // ============================================================ 噪音剥离
+
+    @Test
+    fun `中文方头括号前缀`() {
+        val r = NameParser.parseDir("【高清】让子弹飞")
+        assertEquals("让子弹飞", r.primary)
+    }
+
+    @Test
+    fun `站点推广后缀`() {
+        val r = NameParser.parseFile("让子弹飞.2010.1080p[www.abc.com].mkv")
+        assertEquals("让子弹飞", r.primary)
+        assertEquals(2010, r.year)
+    }
+
+    @Test
+    fun `tmdbid 标识必须保留`() {
+        /*
+         * `[tmdbid=xxx]` 是用户主动指定的 ID，精确度 100%。
+         *
+         * 剥站点推广的正则很容易把它一起干掉 —— 那等于把最可靠的
+         * 信息当作噪音扔掉。这条测试专门守住它。
+         */
+        val r = NameParser.parseDir("让子弹飞 (2010) [tmdbid=12345]")
+        assertEquals(2010, r.year)
+        // 标识留在候选串里交给上层提取；这里只断言没被误剥成空
+        assertTrue(
+            "候选不该为空",
+            r.candidates.isNotEmpty(),
+        )
+    }
+
+    @Test
+    fun `中文标签不该因反斜杠b失效`() {
+        /*
+         * `\b` 只对 `[A-Za-z0-9_]` 生效，中文不是 word character，
+         * 所以 `\b双语\b` 永远匹配不到。这条测试防止回退。
+         */
+        val r = NameParser.parseFile("让子弹飞.2010.国语.中字.mkv")
+        assertEquals("让子弹飞", r.primary)
+        assertFalse(r.primary!!.contains("国语"))
+        assertFalse(r.primary!!.contains("中字"))
+    }
+
+    // ============================================================ 边界
+
+    @Test
+    fun `Spider-Man 不该被当成发布组剥掉`() {
+        val r = NameParser.parseFile("Spider-Man.2002.1080p.BluRay.mkv")
+        assertEquals("Spider-Man", r.primary)
+        assertEquals(2002, r.year)
+    }
+
+    @Test
+    fun `H264 和 AAC20 里的点不该被误当扩展名`() {
+        val r = NameParser.parseFile("Movie.2020.1080p.H.264.AAC2.0.mkv")
+        assertEquals("Movie", r.primary)
+        assertEquals(2020, r.year)
+    }
+
+    @Test
+    fun `纯中文无任何标记`() {
+        val r = NameParser.parseFile("让子弹飞.mkv")
+        assertEquals("让子弹飞", r.primary)
+        assertFalse(r.hasEpisodeMark)
+    }
+
+    @Test
+    fun `空名不该崩`() {
+        val r = NameParser.parseDir("")
+        assertTrue(r.candidates.isEmpty())
+    }
+
+    @Test
+    fun `全是标签不该崩`() {
+        val r = NameParser.parseFile("1080p.WEB-DL.x264.mkv")
+        // 剥完什么都不剩，返回空候选而不是残留一坨标签
+        assertTrue(r.candidates.isEmpty() || r.primary!!.isBlank())
+    }
+}

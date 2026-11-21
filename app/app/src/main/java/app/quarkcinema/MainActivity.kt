@@ -619,7 +619,28 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     WorkDetailPage(
                         work = current.work,
                         onBack = { viewModel.onBackPressed() },
-                        onPlaySource = { source -> picking = source },
+                        onPlaySource = { source ->
+                            /*
+                             * 两种资源两种走法。
+                             *
+                             * 目录资源 → 弹选集（里面有很多集，让用户挑）
+                             * 单文件资源 → 直接播（它就是一个文件，没有选集的概念）
+                             *
+                             * 散装目录（云收藏）里的每个文件都是独立的一部片，
+                             * 弹「选集」毫无意义 —— 那个面板里只有它自己。
+                             */
+                            if (source.isFile) {
+                                scope.launch {
+                                    playVideo(
+                                        fid = source.dirFid,
+                                        siblings = null,
+                                        displayName = source.dirName,
+                                    )
+                                }
+                            } else {
+                                picking = source
+                            }
+                        },
                     )
 
                     picking?.let { source ->

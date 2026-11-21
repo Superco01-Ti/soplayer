@@ -291,6 +291,272 @@ class ScrapeService(
         )
     }
 
+    /**
+     * 识别一组「散装文件」—— 没有有意义的目录名可用。
+     *
+     * ## 场景（真机）
+     *
+     * 1. **根目录**直接放着 `The.Voyeours.2021.1080p.mp4`，
+     *    而根目录叫「我的网盘」，拿它搜 TMDB 只会得到噪音。
+     * 2. **「来自：云收藏」**里有 58 个散装 .mp4，一个子目录都没有 ——
+     *    目录名也搜不出东西（见下面「为什么不直接用目录名」）。
+     *
+     * 唯一可用的信号是**文件名**。
+     *
+     * ## 为什么不直接用目录名
+     *
+     * 「云收藏」这三个字本身也是可以拿去搜的，但搜出来是噪音。
+     * 而它下面 58 个视频文件各自的名字才是真信号。
+     *
+     * 所以散装场景一律绕过目录名，直接按文件名识别。
+     *
+     * ## 做法
+     *
+     * 逐个文件解析 → 解析出的候选去搜 → 第一个达到中等置信度的就定案，
+     * 其余文件**全部绑到同一作品**（它们是同一层的散装视频）。
+     *
+     * ## 已知局限
+     *
+     * 如果这一层是**电影合集**（10 个不相关的片子平铺），
+     * 只能识别出第一个，其余都归到它名下。这是错的，
+     * 但比全部丢失强 —— 记在天花板里。
+     *
+     * @return true 表示识别成功并已写绑定
+     */
+    suspend fun scrapeFlat(files: List<FileInput>, dirFid: String = "0"): Boolean {
+        if (files.isEmpty()) return false
+
+        for (f in files) {
+            val parsed = NameParser.parseFile(f.name)
+            for (q in parsed.candidates) {
+                if (q.isBlank()) continue
+
+                val found = try {
+                    /*
+                     * 剧集还是电影。
+                     *
+                     * 散装视频**默认当电影** —— 根目录或收藏夹里
+                     * 平铺着一个视频，最常见的就是一部电影。
+                     * 只有文件名里明确有季集标记时才按剧集搜。
+                     */
+                    search(q, parsed.hasEpisodeMark, parsed.year)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    continue
+                }
+                if (found.isEmpty()) continue
+
+                val ranked = rankCandidates(q, parsed.year, found)
+                val best = ranked.firstOrNull() ?: continue
+                if (decideConfidence(q, parsed.year, ranked) == Confidence.LOW) continue
+
+                store.saveSeries(
+                    ScrapeStore.SeriesBinding(
+                        dirFid = dirFid,
+                        dirName = best.localizedName.ifEmpty { best.originalName },
+                        mediaType = best.mediaType,
+                        tmdbId = best.id,
+                        tmdbName = best.localizedName.ifEmpty { best.originalName },
+                        season = null,
+                        confidence = 0.6f,
+                        manual = false,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                )
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * 逐文件识别「散装目录」里的每个视频。
+     *
+     * ## 为什么不能用 [scrapeFlat]
+     *
+     * `scrapeFlat` 找到第一个匹配就停，把所有文件归到那一个作品。
+     * 那个设计只适用于「这一层只有一部片」的情况（比如根目录）。
+     *
+     * 但真实场景里有大量**混装目录**：
+     *
+     * ```
+     * 来自：云收藏/                 ← 58 个文件，58 部不同的片
+     *   ├── 《人生切割术 第二季》第05集-...mp4
+     *   ├── 《偷窥者2021》恐怖片HD...mp4
+     *   ├── 《喜剧之王·单口季》全集...mp4
+     *   └── ...
+     * ```
+     *
+     * 用 `scrapeFlat` 会把 58 部片全挂到《人生切割术》名下 ——
+     * 用户点开看到 58 个资源，全是无关的片子。
+     *
+     * ## 做法：每个文件独立一条 FileBinding
+     *
+     * `ScrapeStore` 本来就有单集级绑定（`FileBinding`），
+     * 之前一直没用上。混装目录正是它的用途：
+     * 一个文件 → 一个 tmdbId，互不影响。
+     *
+     * ## 成本
+     *
+     * 每个文件最多 2 次搜索（中英各一次）。58 个文件 = 上百次请求。
+     * 所以调用方要限流（见 LibraryScanner 的 [MAX_FLAT_FILES]）。
+     *
+     * ## 纯数字文件名：不能一刀切跳过
+     *
+     * ### 一类：纯数字是**集号**
+     *
+     * ```
+     * 伟大的长征/4K SDR/
+     *   ├── 01.mkv
+     *   ├── 02.mkv
+     *   └── 03.mkv          ← 它们是同一部剧的分集
+     * ```
+     *
+     * 拿 `17` 去搜 TMDB 会瞎猜出「十七岁」，`09` 搜出 `(09)`，
+     * `12` 搜出「12怒汉：大审判」—— 真机全部踩到。
+     *
+     * ### 二类：纯数字本身就是**片名**
+     *
+     * ```
+     * 2012.mp4    → TMDB id=14161  《2012》（2009，灾难片）
+     * 731.mp4     → TMDB id=1321624《731》（2025）
+     * 1917.mp4    → 《1917》
+     * ```
+     *
+     * 这些都是真片子，跳过就永远看不到。
+     *
+     * ### 怎么区分
+     *
+     * 看**同一批文件里**有没有别的线索：
+     *
+     * | 情况 | 判定 |
+     * |---|---|
+     * | 只有这一个纯数字文件 | 当片名，去搜 |
+     * | 多个纯数字且构成连续序列（01,02,03） | 是集号，全跳过 |
+     * | 多个纯数字但互不相干（2012, 731） | 各自当片名 |
+     *
+     * 序列判断复用 [looksLikeEpisodeSequence] —— 那套规则已经在
+     * 集数分配里验证过了。
+     *
+     * @return 成功识别的文件数
+     */
+    suspend fun scrapeFlatEach(
+        files: List<FileInput>,
+        onProgress: suspend (done: Int, total: Int, name: String) -> Unit = { _, _, _ -> },
+    ): Int {
+        if (files.isEmpty()) return 0
+
+        /*
+         * 先算出「哪些纯数字是集号」。
+         *
+         * 只对纯数字文件做序列判断 —— 有片名的文件不参与，
+         * 否则 `01.mkv` + `某剧.S01E05.mkv` 这种混合目录会被误判。
+         *
+         * ## 为什么不用 [looksLikeEpisodeSequence]
+         *
+         * 那个方法是为**集数分配**写的，判据是「能不能当集号」，
+         * 对单个数字默认返回 true（`numbers[0] in 1..200`）。
+         *
+         * 但这里问的是另一个问题：**这个数字是集号还是片名？**
+         *
+         * ```
+         * [2012, 731]  → 两个都是片名，不能当集号
+         * [1917]       → 单个也是片名
+         * [01,02,03]   → 集号
+         * ```
+         *
+         * 判据不同，不能复用。
+         */
+        val bareNumbers = files.mapNotNull { f ->
+            val p = NameParser.parseFile(f.name)
+            if (p.bareNumber != null && !p.hasEpisodeMark) f.fid to p.bareNumber else null
+        }
+        val episodeFids = episodeNumbersAmong(bareNumbers.map { it.second })
+            .let { eps -> bareNumbers.filter { it.second in eps }.map { it.first }.toSet() }
+
+        var ok = 0
+        var idx = 0
+        for (f in files) {
+            idx++
+            onProgress(idx, files.size, f.name)
+
+            val parsed = NameParser.parseFile(f.name)
+
+            /*
+             * 判定为集号的纯数字文件跳过。
+             *
+             * 它们的正确归属由**目录级识别**决定（整个目录当一部剧），
+             * 不该在这里单独识别。
+             */
+            if (f.fid in episodeFids) continue
+
+            var hit: TmdbClient.Candidate? = null
+
+            /*
+             * 待搜的候选名。
+             *
+             * ## 纯数字片名要手动补一个候选（真机踩过）
+             *
+             * `NameParser` 对「整名是数字」返回**空候选** ——
+             * 那是刻意的：它不知道 `01` 是集号还是片名，
+             * 交给调用方判断（见 [Parsed.bareNumber]）。
+             *
+             * 但这里已经判定过「不是集号」，那它就只能是片名
+             * （`2012.mp4` / `731.mp4` / `1917.mp4`）。
+             * 不补这个候选，这类片子永远搜不到。
+             *
+             * ## 为什么不改 NameParser
+             *
+             * 集数分配那条路依赖「纯数字不产生候选」这个性质 ——
+             * 一旦 NameParser 开始返回候选，`assignEpisodes` 会把
+             * `1920.mp4` 当片名处理。两边需求相反，只能在这里补。
+             */
+            val queries = if (parsed.bareNumber != null && parsed.candidates.isEmpty()) {
+                listOf(parsed.bareNumber.toString())
+            } else {
+                parsed.candidates
+            }
+
+            for (q in queries) {
+                if (q.isBlank()) continue
+                val found = try {
+                    search(q, parsed.hasEpisodeMark, parsed.year)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    continue
+                }
+                if (found.isEmpty()) continue
+
+                val ranked = rankCandidates(q, parsed.year, found)
+                val best = ranked.firstOrNull() ?: continue
+                if (decideConfidence(q, parsed.year, ranked) == Confidence.LOW) continue
+                hit = best
+                break
+            }
+
+            if (hit == null) continue
+
+            store.saveFile(
+                ScrapeStore.FileBinding(
+                    fileFid = f.fid,
+                    fileName = f.name,
+                    mediaType = hit.mediaType,
+                    tmdbId = hit.id,
+                    tmdbName = hit.localizedName.ifEmpty { hit.originalName },
+                    season = parsed.season ?: 1,
+                    episode = parsed.episode ?: 1,
+                    confidence = 0.6f,
+                    manual = false,
+                    updatedAt = System.currentTimeMillis(),
+                )
+            )
+            ok++
+        }
+        return ok
+    }
+
     // ============================================================ 第 1 级：目录名
 
     private suspend fun matchDirectoryName(
@@ -503,6 +769,98 @@ class ScrapeService(
         // 允许少量跳号：正常步长（1）占多数即可
         val normal = gaps.count { it == 1 }
         return normal * 2 >= gaps.size
+    }
+
+    /**
+     * 判断一组纯数字里，哪些**确实是集号**（而不是片名）。
+     *
+     * ## 和 [looksLikeEpisodeSequence] 的区别
+     *
+     * 那个回答「这些数字能不能当集号」，用于集数分配。
+     * 这个回答「这些数字里哪些是集号、哪些是片名」，用于散装文件识别。
+     *
+     * ## 判据（真机数据支撑）
+     *
+     * ```
+     * [01, 02, 03, 04]      → 全是集号（连续序列）
+     * [2012, 731]           → 都不是（跨度大，互不相干）
+     * [1917]                → 不是（单个数字，倾向当片名）
+     * [1, 2, 3, 731]        → 1/2/3 是集号，731 不是
+     * ```
+     *
+     * ## 为什么单个数字不算集号
+     *
+     * `1917.mp4`、`2012.mp4`、`731.mp4` 都是真电影名。
+     * 而「目录里只有一个纯数字文件」的情况，那更可能是某部片
+     * （而不是一部只有一集的剧）。
+     *
+     * 反过来说：如果它真是某剧的唯一一集，目录级识别会把它归进去 ——
+     * 那条路优先于逐文件识别。
+     *
+     * ## 为什么用「最大连续段」而不是「整体是否连续」
+     *
+     * 真实目录可能混着两类：
+     *
+     * ```
+     * 某目录/
+     *   ├── 01.mkv  02.mkv  03.mkv   ← 某剧的集
+     *   └── 2012.mp4                 ← 一部电影
+     * ```
+     *
+     * 整体看是 `[1,2,3,2012]`，不连续。但前三个明显是集号。
+     * 所以找出**最长的连续段**（步长 1~2，允许缺集），
+     * 段内的当集号，段外的当片名。
+     *
+     * @return 判定为集号的数字集合
+     */
+    internal fun episodeNumbersAmong(numbers: List<Int>): Set<Int> {
+        if (numbers.size < 2) return emptySet()
+
+        val sorted = numbers.distinct().sorted()
+
+        /*
+         * 找出最长连续段。
+         *
+         * 「连续」放宽到步长 ≤2 —— 真实资源会缺集（01,02,04,05）。
+         */
+        var bestStart = 0
+        var bestLen = 1
+        var curStart = 0
+        var curLen = 1
+
+        for (i in 1 until sorted.size) {
+            val gap = sorted[i] - sorted[i - 1]
+            if (gap in 1..2) {
+                curLen++
+                if (curLen > bestLen) {
+                    bestLen = curLen
+                    bestStart = curStart
+                }
+            } else {
+                curStart = i
+                curLen = 1
+            }
+        }
+
+        /*
+         * 段至少要有 2 个数才算集号序列。
+         *
+         * 1 个数字没有「序列」可言 —— 那正是 `1917` / `2012` 的情况。
+         */
+        if (bestLen < 2) return emptySet()
+
+        val segment = sorted.subList(bestStart, bestStart + bestLen)
+
+        /*
+         * 集号不会太大。
+         *
+         * 一季通常 10~30 集，长篇动画到几百集。取 200 为上限 ——
+         * 超过这个数几乎必然是年份/编号，不是集号。
+         *
+         * 注意这条只对**段内**生效：`2012` 单独成段（长度 1）已经
+         * 被上面的 bestLen 规则挡掉了。
+         */
+        return segment.filter { it in 1..200 }.toSet()
     }
 
     /**

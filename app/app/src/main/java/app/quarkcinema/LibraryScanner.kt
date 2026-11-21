@@ -89,8 +89,9 @@ class LibraryScanner(
         var skipped = 0
         var cancelled = false
 
-        // ① 找出所有候选目录
-        val candidates = collectCandidates()
+        // ① 找出所有候选目录（根目录若有散装视频也在其中）
+        val cand = collectCandidates()
+        val candidates = cand.dirs
         val total = candidates.size
 
         for ((fid, name) in candidates) {
@@ -178,12 +179,53 @@ class LibraryScanner(
             scanned++
             when (outcome) {
                 is ScrapeService.Outcome.Matched -> matched++
+                is ScrapeService.Outcome.NeedsRename -> {
+                    /*
+                     * 目录名识别失败 → **回落逐文件识别**。
+                     *
+                     * ## 这一步是「云收藏」能不能出片的关键
+                     *
+                     * 云收藏里 58 个文件来自 58 部不同的片，整体识别必然失败
+                     * （没有共同片名）。但**每个文件自己的名字**是准的：
+                     *
+                     * ```
+                     * 《人生切割术 第二季》第05集-4K电视剧在线观看-即看影视.mp4
+                     * 《偷窥者2021》恐怖片HD中字免费版高清 - 天天影视.mp4
+                     * ```
+                     *
+                     * 逐文件识别后每部独立成一条 `FileBinding`，
+                     * 媒体库里就是 58 张卡片（能认出的那些）。
+                     *
+                     * ## 为什么只在本层有散装文件时才回落
+                     *
+                     * 如果这层的文件全在子目录里（`剧名/4K SDR/01.mkv`），
+                     * 那说明是个正常的剧集目录，逐文件识别会把每一集
+                     * 当成独立作品 —— 完全错误。那种情况交给用户改名。
+                     */
+                    if (files.isNotEmpty()) {
+                        val each = scrape.scrapeFlatEach(files)
+                        if (each > 0) matched++ else skipped++
+                    } else {
+                        skipped++
+                    }
+                }
                 else -> skipped++
             }
         }
 
         Result(scanned = scanned, matched = matched, skipped = skipped, cancelled = cancelled)
     }
+
+    /**
+     * 遍历结果。
+     *
+     * @param dirs 候选目录（`fid to 名字`）。根目录若有散装视频也在其中，
+     *        名字固定为「我的网盘」—— 它的名字搜不出东西，
+     *        靠 scanAll 里的「失败回落逐文件」兜住
+     */
+    private data class Candidates(
+        val dirs: List<Pair<String, String>>,
+    )
 
     /**
      * 找出候选目录。
@@ -197,11 +239,23 @@ class LibraryScanner(
      * 所以限 [MAX_DEPTH] 层、[MAX_DIRS] 个目录。
      * 真实的影视组织很少超过 3 层（`来源/剧名/季/集`）。
      */
-    private suspend fun collectCandidates(): List<Pair<String, String>> {
+    private suspend fun collectCandidates(): Candidates {
         val out = ArrayList<Pair<String, String>>()
         var level = listOf("0")
         var depth = 0
         var budget = MAX_DIRS
+
+        /*
+         * fid → 目录名。
+         *
+         * 为什么要单独记：`listDir(fid)` 返回的是**子项**，不含这个
+         * 目录自己的名字。而「目录里装着散装视频」时，要判断这个目录
+         * 本身像不像片名，就得知道它叫什么。
+         *
+         * 名字在把它加入 `next` 时记下。
+         */
+        val nameOf = HashMap<String, String>()
+        nameOf["0"] = "我的网盘"
 
         while (level.isNotEmpty() && depth <= MAX_DEPTH && budget > 0) {
             val batch = level.take(budget)
@@ -215,6 +269,40 @@ class LibraryScanner(
                     throw e
                 } catch (e: Exception) {
                     continue
+                }
+
+                /*
+                 * 关键：**目录自己也可能装着一堆散装视频**。
+                 *
+                 * ## 真机踩到的漏判
+                 *
+                 * 「来自：云收藏」里有 58 个散装 .mp4，**一个子目录都没有**。
+                 *
+                 * 早先这里只遍历 `children` 里的子目录，从不把「当前这层
+                 * 目录本身」当候选 —— 于是云收藏整个被跳过，
+                 * 里面 58 个视频一个都没识别。
+                 *
+                 * ## 根目录也收（Master 指出）
+                 *
+                 * 根目录也放着电影（`The.Voyeours.2021.1080p.mp4`）。
+                 *
+                 * 根目录的「名字」是「我的网盘」，搜不出东西 —— 但那不影响：
+                 * `scrapeDirectory` 失败后，scanAll 里会**回落逐文件识别**。
+                 * 所以这里只需要保证「有散装视频的层级都进候选」。
+                 */
+                val mediaHere = children.filter { it.isMedia }
+                if (mediaHere.isNotEmpty()) {
+                    val name = nameOf[fid] ?: ""
+                    /*
+                     * 根目录无条件加入（哪怕名字不像片名）——
+                     * 它靠逐文件回落来识别。
+                     *
+                     * 其他目录要求名字像影视，否则会引入大量
+                     * 「某文件夹里放着几个视频」的噪音候选。
+                     */
+                    if (fid == "0" || looksLikeMedia(name)) {
+                        out.add(fid to name)
+                    }
                 }
 
                 for (c in children) {
@@ -235,6 +323,7 @@ class LibraryScanner(
                     }
                     if (isPromisingContainer(c.name)) {
                         next.add(c.fid)
+                        nameOf[c.fid] = c.name
                     }
                 }
             }
@@ -242,7 +331,22 @@ class LibraryScanner(
             depth++
         }
 
-        return out
+        /*
+         * 去重。
+         *
+         * ## 真机踩到的重复
+         *
+         * 同一个目录会被**加两次**：
+         *   · ① `looksLikeMedia(c.name)` 命中时加一次
+         *   · ② 下一层处理它时，「本层有散装视频」又加一次
+         *
+         * 后果不只是白跑一遍 —— 第二次走缓存命中后会
+         * `matched++`（计数虚高），但**不写绑定**。
+         * 真机表现：进度说「识别出 14 部」，绑定表只有 8 条。
+         *
+         * 用 fid 去重（同一个 fid 不可能对应两个目录）。
+         */
+        return Candidates(dirs = out.distinctBy { it.first })
     }
 
     companion object {

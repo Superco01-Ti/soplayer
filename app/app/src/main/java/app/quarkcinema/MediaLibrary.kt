@@ -73,9 +73,21 @@ class MediaLibrary(
     }
 
     /**
-     * 一份具体资源：网盘里某个真实的目录。
+     * 一份具体资源：网盘里某个真实的目录，或者单个文件。
      *
      * 同一部作品可能有多份 —— 不同清晰度、不同字幕组、不同网盘。
+     *
+     * ## `isFile` 的意义
+     *
+     * 两种资源的播放方式完全不同：
+     *
+     * | isFile | 来自 | 点播放后 |
+     * |---|---|---|
+     * | false | 目录级绑定 | 弹选集面板，让用户选第几集 |
+     * | true | 单集级绑定 | 直接播这一个文件 |
+     *
+     * 混装目录（云收藏那种）里每个文件是独立的片，没有「集」的概念，
+     * 所以必须区分。
      */
     data class Source(
         val dirFid: String,
@@ -84,6 +96,8 @@ class MediaLibrary(
         val provider: String,
         val episodeCount: Int,
         val confidence: Float,
+        /** true = 这是单个文件，不是整个目录。 */
+        val isFile: Boolean = false,
     )
 
     /** 一部作品 + 它下面所有资源。 */
@@ -153,10 +167,13 @@ class MediaLibrary(
      * 这个类**不该碰网络** —— 它只做纯数据聚合，这样能单测。
      * 集数等信息由调用方从 `ScrapeStore` 或网盘列表里取好传进来。
      *
+     * @param bindings 目录级绑定（一部剧一个目录）
+     * @param files 单集级绑定（混装目录里每个文件一条）
      * @param dirNameOf 目录 fid → 目录名。用于展示
      */
     fun buildCatalog(
         bindings: List<ScrapeStore.SeriesBinding>,
+        files: List<ScrapeStore.FileBinding> = emptyList(),
         dirNameOf: (String) -> String = { fid -> bindings.firstOrNull { it.dirFid == fid }?.dirName ?: "" },
         episodeCountOf: (String) -> Int = { 0 },
     ): Catalog {
@@ -185,6 +202,27 @@ class MediaLibrary(
             )
         }
 
+        /*
+         * 单集级绑定 —— 混装目录里每个文件一条。
+         *
+         * 它们和目录级绑定**可能指向同一个 tmdbId**
+         * （比如某部剧既有整季目录、又有一个单集散落在收藏夹里），
+         * 那时会合并成同一部作品的多个资源，这是对的。
+         */
+        for (f in files) {
+            if (f.tmdbId <= 0) continue
+            grouped.getOrPut(f.tmdbId) { ArrayList() }.add(
+                Source(
+                    dirFid = f.fileFid,
+                    dirName = f.fileName,
+                    provider = PROVIDER_QUARK,
+                    episodeCount = 1,
+                    confidence = f.confidence,
+                    isFile = true,
+                )
+            )
+        }
+
         val movies = ArrayList<Work>()
         val tv = ArrayList<Work>()
         val others = ArrayList<Work>()
@@ -202,19 +240,33 @@ class MediaLibrary(
              * 用户看到的是：进度条说识别了 6 部，墙上只有 3 部。
              * 会以为丢数据。
              *
-             * 正确做法是**先占位、后补图**：标题用绑定表里存的名字
-             * （识别时就有），海报先空着，等详情拉回来自然显示。
+             * 正确做法是**先占位、后补图**：标题用识别时拿到的片名，
+             * 海报先空着，等详情拉回来自然显示。
              *
-             * 占位标题从来源里取 —— 那些都是用户网盘里的真实目录名，
-             * 比「未知」有用得多。
+             * ## 占位标题用什么（真机踩过）
+             *
+             * 第一版用了 `sources.first().dirName` —— 那是**网盘里的
+             * 目录名或文件名**。真机上卡片标题变成：
+             *
+             * ```
+             * 17 4k.mkv
+             * 《偷窥者2021》恐怖片HD中字免费版高清 - 天天影视.mp4
+             * ```
+             *
+             * 用户要看的是片名，不是文件名。
+             *
+             * 正确来源是**识别时存下的 `tmdbName`** —— 那是 TMDB 返回的
+             * 本地化片名，识别成功时就已经有了。
              */
             val m = metaStale(tmdbId) ?: Meta(
                 tmdbId = tmdbId,
                 mediaType = sources.first().let { s ->
                     // 用绑定里带的类型；拿不到就当剧集（最常见）
-                    bindings.firstOrNull { it.dirFid == s.dirFid }?.mediaType ?: 3
+                    bindings.firstOrNull { it.dirFid == s.dirFid }?.mediaType
+                        ?: files.firstOrNull { it.fileFid == s.dirFid }?.mediaType
+                        ?: 3
                 },
-                title = sources.first().dirName.ifBlank { "未识别 $tmdbId" },
+                title = placeholderTitleOf(tmdbId, bindings, files),
                 originalTitle = "",
                 overview = "",
                 posterPath = null,
@@ -254,8 +306,14 @@ class MediaLibrary(
      *
      * 调用方拿这个列表去请求 TMDB 详情，请求完 `putMeta` 回来。
      * 这样界面可以先显示已有海报的一部分，缺的慢慢补。
+     *
+     * @param files 单集级绑定也要算进来 —— 否则散装文件
+     *        （云收藏那种）永远拿不到海报
      */
-    fun missingMeta(bindings: List<ScrapeStore.SeriesBinding>): List<Pair<Int, Int>> {
+    fun missingMeta(
+        bindings: List<ScrapeStore.SeriesBinding>,
+        files: List<ScrapeStore.FileBinding> = emptyList(),
+    ): List<Pair<Int, Int>> {
         ensureMetaLoaded()
         val out = LinkedHashSet<Pair<Int, Int>>()
         for (b in bindings) {
@@ -263,7 +321,30 @@ class MediaLibrary(
             if (metaCache.containsKey(b.tmdbId)) continue
             out.add(b.tmdbId to b.mediaType)
         }
+        for (f in files) {
+            if (f.tmdbId <= 0) continue
+            if (metaCache.containsKey(f.tmdbId)) continue
+            out.add(f.tmdbId to f.mediaType)
+        }
         return out.toList()
+    }
+
+    /**
+     * 占位标题：识别时拿到的片名。
+     *
+     * 优先目录级绑定（整部剧），其次单集级（散装文件），
+     * 都取不到才退回一个明显是占位的字符串。
+     */
+    private fun placeholderTitleOf(
+        tmdbId: Int,
+        bindings: List<ScrapeStore.SeriesBinding>,
+        files: List<ScrapeStore.FileBinding>,
+    ): String {
+        bindings.firstOrNull { it.tmdbId == tmdbId && it.tmdbName.isNotBlank() }
+            ?.let { return it.tmdbName }
+        files.firstOrNull { it.tmdbId == tmdbId && it.tmdbName.isNotBlank() }
+            ?.let { return it.tmdbName }
+        return "未识别 $tmdbId"
     }
 
     // ============================================================ 存储

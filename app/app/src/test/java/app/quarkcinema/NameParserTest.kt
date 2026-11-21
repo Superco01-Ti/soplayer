@@ -254,4 +254,73 @@ class NameParserTest {
         // 剥完什么都不剩，返回空候选而不是残留一坨标签
         assertTrue(r.candidates.isEmpty() || r.primary!!.isBlank())
     }
+
+    // ======================================================== 网站污染文件名
+    /*
+     * ## 这组样本全部来自 Master 网盘「来自：云收藏」
+     *
+     * 从影视网站下载/录屏的文件，片名包在《》里，后面跟着一大段
+     * 推广词和网站名。这类文件名在真实网盘里极多。
+     *
+     * 规则是「书名号优先」—— 推广词是无穷的，书名号是作者标的边界。
+     */
+
+    @Test
+    fun `网站污染 中文剧带季和集`() {
+        val r = NameParser.parseFile(
+            "《人生切割术 第二季》第05集-4K电视剧在线观看-即看影视.mp4"
+        )
+        assertEquals("第 5 集", 5, r.episode)
+        assertEquals("第 2 季", 2, r.season)
+        // 片名应剥掉「第二季」，得到纯剧名
+        assertEquals("人生切割术", r.primary)
+    }
+
+    @Test
+    fun `网站污染 片名紧贴年份`() {
+        val r = NameParser.parseFile(
+            "《偷窥者2021》恐怖片HD中字免费版高清 - 天天影视.mp4"
+        )
+        assertEquals("年份要能提取", 2021, r.year)
+        assertEquals("偷窥者", r.primary)
+    }
+
+    @Test
+    fun `网站污染 无季集但有推广词`() {
+        val r = NameParser.parseFile(
+            "《喜剧之王·单口季》全集完整版高清在线观看播放下载 - BT电影天堂.mp4"
+        )
+        // 「·」是片名的一部分（喜剧之王·单口季），不能被当分隔符剥掉
+        assertEquals("喜剧之王·单口季", r.primary)
+        assertNull("没有集号", r.episode)
+    }
+
+    @Test
+    fun `网站污染 动画剧带集号`() {
+        val r = NameParser.parseFile(
+            "《奥特银河格斗命运的冲突》第01集在线观看免费高清.mp4"
+        )
+        assertEquals("第 1 集", 1, r.episode)
+        assertEquals("奥特银河格斗命运的冲突", r.primary)
+    }
+
+    @Test
+    fun `网站污染 书名号里的内容优先于外面`() {
+        // 外面那串推广词绝不能进候选
+        val r = NameParser.parseFile("《某剧》1080p在线观看-某网站.mp4")
+        assertEquals("某剧", r.primary)
+        assertTrue(
+            "推广词不该进候选（实际 ${r.candidates}）",
+            r.candidates.none { it.contains("在线观看") || it.contains("网站") },
+        )
+    }
+
+    @Test
+    fun `书名号 不影响正常文件名`() {
+        // 没有《》的文件名照旧走原流程
+        val r = NameParser.parseFile("Some.Show.S01E02.1080p.WEB-DL.mkv")
+        assertEquals(2, r.episode)
+        assertEquals(1, r.season)
+        assertEquals("Some Show", r.primary)
+    }
 }

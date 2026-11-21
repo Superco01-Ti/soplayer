@@ -106,7 +106,8 @@ fun MediaLibraryPage(
      */
     val rebuild: () -> Unit = {
         val bindings = scrape.store.allSeries()
-        catalog = scrape.library.buildCatalog(bindings = bindings)
+        val files = scrape.store.allFiles()
+        catalog = scrape.library.buildCatalog(bindings = bindings, files = files)
     }
 
     /*
@@ -123,13 +124,14 @@ fun MediaLibraryPage(
         loading = catalog == null
 
         val bindings = scrape.store.allSeries()
+        val files = scrape.store.allFiles()
 
         // 第一步：能显示多少先显示多少
-        catalog = scrape.library.buildCatalog(bindings = bindings)
+        catalog = scrape.library.buildCatalog(bindings = bindings, files = files)
         loading = false
 
         // 第二步：补齐缺的元信息
-        val missing = scrape.library.missingMeta(bindings)
+        val missing = scrape.library.missingMeta(bindings, files)
         if (missing.isEmpty()) return@LaunchedEffect
 
         metaFilling = true
@@ -142,7 +144,7 @@ fun MediaLibraryPage(
              *
              * 重聚合是纯内存操作，几十条也不卡。
              */
-            catalog = scrape.library.buildCatalog(bindings = bindings)
+            catalog = scrape.library.buildCatalog(bindings = bindings, files = files)
         }
         metaFilling = false
     }
@@ -201,7 +203,8 @@ fun MediaLibraryPage(
                  * 每条拉完立刻重聚合，海报一张张出现。
                  */
                 val bindings = scrape.store.allSeries()
-                val missing = scrape.library.missingMeta(bindings)
+        val files = scrape.store.allFiles()
+                val missing = scrape.library.missingMeta(bindings, files)
                 if (missing.isNotEmpty()) {
                     metaFilling = true
                     for ((tmdbId, mediaType) in missing) {

@@ -279,7 +279,15 @@ private fun SourceRow(
             Text(
                 text = buildString {
                     append(source.provider)
-                    if (source.episodeCount > 0) {
+                    if (source.isFile) {
+                        /*
+                         * 单文件资源 —— 不显示集数。
+                         *
+                         * 它本身就是一部完整的片（散装目录里的独立视频），
+                         * 写「1 集」反而让人以为还有别的集。
+                         */
+                        append(" · 单个文件")
+                    } else if (source.episodeCount > 0) {
                         append(" · ")
                         append(source.episodeCount)
                         append(" 集")

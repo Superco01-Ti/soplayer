@@ -682,4 +682,379 @@ class ScrapeServiceTest {
             second.confidence,
         )
     }
+
+    // ============================================================ 散装文件
+
+    @Test
+    fun `散装文件 根目录单部电影能识别`() = runBlocking {
+        /*
+         * 真机场景：根目录直接放着 The.Voyeours.2021.1080p.mp4，
+         * 而根目录叫「我的网盘」—— 名字搜不出东西，只能靠文件名。
+         */
+        val s = store()
+        val service = svc(s) { q, tv, _ ->
+            if (q.contains("Voyeours", ignoreCase = true) && !tv) {
+                listOf(
+                    cand(
+                        id = 800,
+                        local = "偷窥者",
+                        orig = "The Voyeours",
+                        tv = false,
+                        year = 2021,
+                    )
+                )
+            } else {
+                emptyList()
+            }
+        }
+
+        val ok = service.scrapeFlat(
+            listOf(file("The.Voyeours.2021.1080p.mp4")),
+            dirFid = "0",
+        )
+
+        assertTrue("应该识别成功", ok)
+        val binding = s.loadSeries("0")
+        assertNotNull("绑定应写入", binding)
+        assertEquals(800, binding!!.tmdbId)
+        assertEquals("偷窥者", binding.tmdbName)
+        assertEquals("应该是电影", 2, binding.mediaType)
+    }
+
+    @Test
+    fun `散装文件 云收藏那类多文件目录能识别`() = runBlocking {
+        /*
+         * 「来自：云收藏」下有 58 个散装 mp4，没有一个子目录。
+         * 早先扫描只认「目录名可搜」的候选，这类整个被跳过。
+         */
+        val s = store()
+        val service = svc(s) { q, _, _ ->
+            if (q.contains("Voyeours", ignoreCase = true)) {
+                listOf(cand(id = 800, local = "偷窥者", orig = "The Voyeours", tv = false, year = 2021))
+            } else emptyList()
+        }
+
+        val ok = service.scrapeFlat(
+            listOf(
+                file("某个无法识别的文件.mp4"),
+                file("The.Voyeours.2021.1080p.mp4"),
+                file("另一个乱名.mp4"),
+            ),
+            dirFid = "cloud",
+        )
+
+        assertTrue("应该在第三个文件上识别成功", ok)
+        assertEquals(800, s.loadSeries("cloud")!!.tmdbId)
+    }
+
+    @Test
+    fun `散装文件 全都识别不出返回 false`() = runBlocking {
+        val s = store()
+        val service = svc(s) { _, _, _ -> emptyList() }
+
+        val ok = service.scrapeFlat(
+            listOf(file("a1b2c3.mp4"), file("x9y8z7.mp4")),
+            dirFid = "0",
+        )
+
+        assertTrue("不该成功", !ok)
+        assertNull("不该写绑定", s.loadSeries("0"))
+    }
+
+    @Test
+    fun `散装文件 空列表直接返回 false`() = runBlocking {
+        val service = svc { _, _, _ -> emptyList() }
+        assertTrue(!service.scrapeFlat(emptyList()))
+    }
+
+    @Test
+    fun `散装文件 有季集标记时按剧集搜`() = runBlocking {
+        /*
+         * 文件名里有 S01E03 → 那是剧集，不能当电影搜。
+         */
+        var searchedAsTv: Boolean? = null
+        val s = store()
+        val service = svc(s) { q, tv, _ ->
+            searchedAsTv = tv
+            if (q.contains("Some Show", ignoreCase = true)) {
+                listOf(cand(id = 900, local = "某剧", orig = "Some Show", tv = true, year = 2024))
+            } else emptyList()
+        }
+
+        service.scrapeFlat(listOf(file("Some.Show.S01E03.1080p.mkv")), dirFid = "x")
+
+        assertEquals("应该按剧集搜", true, searchedAsTv)
+        assertEquals(900, s.loadSeries("x")!!.tmdbId)
+    }
+
+    @Test
+    fun `散装文件 没有季集标记时按电影搜`() = runBlocking {
+        var searchedAsTv: Boolean? = null
+        val service = svc { q, tv, _ ->
+            searchedAsTv = tv
+            emptyList()
+        }
+
+        service.scrapeFlat(listOf(file("Some.Movie.2021.1080p.mp4")), dirFid = "x")
+
+        assertEquals("应该按电影搜", false, searchedAsTv)
+    }
+
+    // ============================================================ 混装目录逐文件
+
+    @Test
+    fun `逐文件识别 混装目录每个文件独立成条`() = runBlocking {
+        /*
+         * ## 这是「云收藏」场景的核心断言
+         *
+         * 云收藏里 58 个文件来自 58 部不同的片。整体识别必然失败
+         * （没有共同片名），必须**每个文件独立识别**。
+         *
+         * 早先用 scrapeFlat 会把 58 部片全挂到第一部名下 ——
+         * 用户点开看到 58 个资源，全是无关的片子。
+         */
+        val s = store()
+        val service = svc(s) { q, _, _ ->
+            when {
+                q.contains("人生切割术") -> listOf(
+                    cand(id = 1001, local = "人生切割术", orig = "Severance", tv = true, year = 2022),
+                )
+                q.contains("偷窥者") -> listOf(
+                    cand(id = 1002, local = "偷窥者", orig = "The Voyeurs", tv = false, year = 2021),
+                )
+                q.contains("喜剧之王") -> listOf(
+                    cand(id = 1003, local = "喜剧之王单口季", orig = "喜剧之王单口季", tv = true, year = 2024),
+                )
+                else -> emptyList()
+            }
+        }
+
+        val n = service.scrapeFlatEach(
+            listOf(
+                file("《人生切割术 第二季》第05集-4K电视剧在线观看-即看影视.mp4", fid = "f1"),
+                file("《偷窥者2021》恐怖片HD中字免费版高清 - 天天影视.mp4", fid = "f2"),
+                file("《喜剧之王·单口季》全集完整版高清在线观看播放下载 - BT电影天堂.mp4", fid = "f3"),
+            )
+        )
+
+        assertEquals("三个文件应该都识别出来", 3, n)
+
+        // 三条独立的单集级绑定，指向三个不同的 tmdbId
+        assertEquals(1001, s.loadFile("f1")?.tmdbId)
+        assertEquals(1002, s.loadFile("f2")?.tmdbId)
+        assertEquals(1003, s.loadFile("f3")?.tmdbId)
+
+        val ids = listOf("f1", "f2", "f3").mapNotNull { s.loadFile(it)?.tmdbId }
+        assertEquals("必须互不相同（不能全挂到第一部）", 3, ids.distinct().size)
+    }
+
+    @Test
+    fun `逐文件识别 认不出的文件不写绑定`() = runBlocking {
+        val s = store()
+        val service = svc(s) { _, _, _ -> emptyList() }
+
+        val n = service.scrapeFlatEach(
+            listOf(file("random_stuff.mp4", fid = "x1"), file("a1b2c3.mp4", fid = "x2"))
+        )
+
+        assertEquals("都认不出", 0, n)
+        assertNull(s.loadFile("x1"))
+        assertNull(s.loadFile("x2"))
+    }
+
+    @Test
+    fun `逐文件识别 部分成功时成功的写入`() = runBlocking {
+        val s = store()
+        val service = svc(s) { q, _, _ ->
+            if (q.contains("偷窥者")) {
+                listOf(cand(id = 1002, local = "偷窥者", orig = "偷窥者", tv = false, year = 2021))
+            } else emptyList()
+        }
+
+        val n = service.scrapeFlatEach(
+            listOf(
+                file("无法识别的东西.mp4", fid = "a"),
+                file("《偷窥者2021》恐怖片.mp4", fid = "b"),
+            )
+        )
+
+        assertEquals("一个成功", 1, n)
+        assertNull(s.loadFile("a"))
+        assertEquals(1002, s.loadFile("b")?.tmdbId)
+    }
+
+    @Test
+    fun `逐文件识别 空列表返回 0`() = runBlocking {
+        val service = svc { _, _, _ -> emptyList() }
+        assertEquals(0, service.scrapeFlatEach(emptyList()))
+    }
+
+    @Test
+    fun `逐文件识别 连续纯数字序列是集号要跳过`() = runBlocking {
+        /*
+         * ## 真机误判（必须守住）
+         *
+         * 这些文件其实是某部剧的分集（`伟大的长征/4K SDR/01.mkv`），
+         * 只是平铺在同一层。拿纯数字去搜 TMDB 必然瞎猜：
+         *
+         * ```
+         * 17(3).mkv  → tmdb=1619815 '十七岁'
+         * 09(2).mkv  → tmdb=492027  '(09)'
+         * 12(2).mkv  → tmdb=20714   '12怒汉：大审判'
+         * ```
+         */
+        var searchCount = 0
+        val s = store()
+        val service = svc(s) { _, _, _ ->
+            searchCount++
+            listOf(cand(id = 999, local = "瞎猜的", orig = "瞎猜的", year = 2020))
+        }
+
+        // 连续序列 → 是集号
+        val n = service.scrapeFlatEach(
+            listOf(
+                file("01.mkv", fid = "a"),
+                file("02.mkv", fid = "b"),
+                file("03.mkv", fid = "c"),
+                file("04.mkv", fid = "d"),
+            )
+        )
+
+        assertEquals("连续数字是集号，全跳过", 0, n)
+        assertEquals("不该发出任何搜索请求", 0, searchCount)
+        assertNull(s.loadFile("a"))
+    }
+
+    @Test
+    fun `逐文件识别 纯数字片名不能被跳过`() = runBlocking {
+        /*
+         * ## Master 指出的边界
+         *
+         * `2012`、`731`、`1917` 都是**真片名**：
+         *
+         * ```
+         * 2012.mp4 → TMDB id=14161  《2012》（2009 灾难片）
+         * 731.mp4  → TMDB id=1321624《731》（2025）
+         * ```
+         *
+         * 一刀切跳过纯数字会把这类片子永远挡在媒体库外。
+         *
+         * 判据：**互不相干**的纯数字（不构成连续序列）当片名处理。
+         */
+        val s = store()
+        val service = svc(s) { q, _, _ ->
+            when (q) {
+                "2012" -> listOf(cand(id = 14161, local = "2012", orig = "2012", tv = false, year = 2009))
+                "731" -> listOf(cand(id = 1321624, local = "731", orig = "731", tv = false, year = 2025))
+                else -> emptyList()
+            }
+        }
+
+        val n = service.scrapeFlatEach(
+            listOf(
+                file("2012.mp4", fid = "y2012"),
+                file("731.mp4", fid = "y731"),
+            )
+        )
+
+        assertEquals("两部都该识别出来", 2, n)
+        assertEquals(14161, s.loadFile("y2012")?.tmdbId)
+        assertEquals(1321624, s.loadFile("y731")?.tmdbId)
+    }
+
+    @Test
+    fun `逐文件识别 单个纯数字文件当片名处理`() = runBlocking {
+        /*
+         * 只有一个纯数字文件时，没有「序列」可参照 ——
+         * 倾向当片名（`1917.mp4` 这种很常见）。
+         */
+        val s = store()
+        val service = svc(s) { q, _, _ ->
+            if (q == "1917") {
+                listOf(cand(id = 530915, local = "1917", orig = "1917", tv = false, year = 2019))
+            } else emptyList()
+        }
+
+        val n = service.scrapeFlatEach(listOf(file("1917.mp4", fid = "x")))
+
+        assertEquals("单个纯数字当片名", 1, n)
+        assertEquals(530915, s.loadFile("x")?.tmdbId)
+    }
+
+    @Test
+    fun `逐文件识别 带季集标记的不算纯数字`() = runBlocking {
+        val s = store()
+        val service = svc(s) { q, _, _ ->
+            if (q.contains("某剧")) {
+                listOf(cand(id = 777, local = "某剧", orig = "某剧", tv = true, year = 2024))
+            } else emptyList()
+        }
+
+        val n = service.scrapeFlatEach(listOf(file("某剧.S01E03.mkv", fid = "x")))
+
+        assertEquals("有片名的要识别", 1, n)
+        assertEquals(777, s.loadFile("x")?.tmdbId)
+    }
+
+    // ============================================================ 集号 vs 片名
+
+    @Test
+    fun `集号判定 连续序列是集号`() {
+        val service = svc { _, _, _ -> emptyList() }
+        assertEquals(
+            setOf(1, 2, 3, 4),
+            service.episodeNumbersAmong(listOf(1, 2, 3, 4)),
+        )
+        // 允许缺集：输入 [1,2,4,5]（缺 3），四个都是集号
+        assertEquals(
+            setOf(1, 2, 4, 5),
+            service.episodeNumbersAmong(listOf(1, 2, 4, 5)),
+        )
+    }
+
+    @Test
+    fun `集号判定 年份和编号不是集号`() {
+        val service = svc { _, _, _ -> emptyList() }
+        // Master 指出的：2012 / 731 都是真片名
+        assertTrue(
+            "2012 和 731 都不该当集号",
+            service.episodeNumbersAmong(listOf(2012, 731)).isEmpty(),
+        )
+        assertTrue(
+            "单个 1917 不该当集号",
+            service.episodeNumbersAmong(listOf(1917)).isEmpty(),
+        )
+        assertTrue(
+            "单个 1 也不该当集号（没有序列可言）",
+            service.episodeNumbersAmong(listOf(1)).isEmpty(),
+        )
+    }
+
+    @Test
+    fun `集号判定 混合时只取连续段`() {
+        /*
+         * 真实目录可能混着两类：
+         *   01/02/03 是某剧的集，2012 是一部电影
+         *
+         * 整体 [1,2,3,2012] 不连续，但前三个明显是集号。
+         */
+        val service = svc { _, _, _ -> emptyList() }
+        val eps = service.episodeNumbersAmong(listOf(1, 2, 3, 2012))
+        assertEquals(setOf(1, 2, 3), eps)
+        assertTrue("2012 不在集号里", 2012 !in eps)
+    }
+
+    @Test
+    fun `集号判定 空和单元素`() {
+        val service = svc { _, _, _ -> emptyList() }
+        assertTrue(service.episodeNumbersAmong(emptyList()).isEmpty())
+        assertTrue(service.episodeNumbersAmong(listOf(5)).isEmpty())
+    }
+
+    @Test
+    fun `集号判定 超大的编号不算`() {
+        val service = svc { _, _, _ -> emptyList() }
+        // 2160/1080 这类分辨率不会构成连续段
+        assertTrue(service.episodeNumbersAmong(listOf(1080, 2160)).isEmpty())
+    }
 }

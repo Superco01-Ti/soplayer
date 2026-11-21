@@ -103,6 +103,19 @@ class ScrapeStore(
     fun allSeries(): List<SeriesBinding> = series.values.toList()
 
     /**
+     * 全部单集级绑定。
+     *
+     * ## 什么时候会有
+     *
+     * 「散装文件」场景：一个目录里平铺着几十个**互不相关**的视频
+     * （云收藏就是这样，58 个文件来自 58 部不同的片）。
+     *
+     * 这种不能用目录级绑定 —— 一级绑定只能记一个 tmdbId，
+     * 会把 58 部片全挂到第一部名下。所以每个文件单独一条。
+     */
+    fun allFiles(): List<FileBinding> = files.values.toList()
+
+    /**
      * 保存目录级绑定。
      *
      * 会**清掉该目录下所有单集绑定** —— 目录级一旦确认，单集级

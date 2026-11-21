@@ -179,7 +179,28 @@ class ScrapeService(
                     mediaType = cached.mediaType,
                     season = cached.season,
                     episodes = assignEpisodes(input.files, cached.season ?: 1),
-                    confidence = if (cached.manual) Confidence.HIGH else Confidence.MEDIUM,
+                    /*
+                     * 置信度从存下来的浮点值还原，**不要**写死 MEDIUM。
+                     *
+                     * ## 一个真机才暴露的 bug
+                     *
+                     * 早先是 `if (cached.manual) HIGH else MEDIUM` ——
+                     * 结果 VisionQuest 第一次识别是 HIGH（分数 141），
+                     * 第二次进来命中缓存变成 MEDIUM，界面上多出
+                     * 一个「可能有误」标签。
+                     *
+                     * 用户看到的是：同一部剧，第一次认对了，再进来
+                     * 突然说「可能有误」—— 会以为系统不稳定。
+                     *
+                     * 正确做法是把当初判定的置信度存下来、取出来，
+                     * 缓存不该改变结论。
+                     */
+                    confidence = when {
+                        cached.manual -> Confidence.HIGH
+                        cached.confidence >= 0.9f -> Confidence.HIGH
+                        cached.confidence >= 0.5f -> Confidence.MEDIUM
+                        else -> Confidence.LOW
+                    },
                     fromCache = true,
                 )
             }
@@ -489,29 +510,103 @@ class ScrapeService(
      *
      * 用户自己能看懂才有意义 —— 所以给的是「把文件夹改成什么」，
      * 不是「请提供 TMDB ID」。
+     *
+     * ## 真机踩到的坑：建议可能是垃圾
+     *
+     * 之前直接从文件名里取第一个能解析出的候选。实测在
+     * 「来自：分享」这种**混装目录**里，解析出的是某个录屏文件名
+     * 的碎片，于是界面显示：
+     *
+     * ```
+     * 试试把文件夹改名为：能干什么
+     * ```
+     *
+     * 这比不给建议更糟 —— 用户会真去改，然后还是认不出。
+     *
+     * 所以加了几道过滤：
+     *   · 太短的（少于 2 个字）不要
+     *   · 全是通用词的不要
+     *   · 和目录名同样的不要
+     *   · **拿这个候选去搜能搜到才给**（成本最高但最有效，
+     *     不过那要发网络请求，这里不做 —— 改成只做静态过滤）
      */
-    private fun buildSuggestions(input: DirInput): List<String> {
+    internal fun buildSuggestions(input: DirInput): List<String> {
         val parsed = NameParser.parseDir(input.name)
         val out = ArrayList<String>()
 
-        val base = parsed.primary
-        if (!base.isNullOrBlank()) {
-            // 目录名本身就不差，可能是别名问题，建议补年份
-            out.add("$base (${parsed.year ?: "年份"})")
-        }
+        // 目录名本身能用 → 建议补年份
+        parsed.primary
+            ?.takeIf { it.isUsableAsTitle() }
+            ?.let { out.add("$it (${parsed.year ?: "年份"})") }
 
         /*
-         * 从文件名里找线索：如果单集文件名解析出的候选比目录名更完整，
-         * 建议用那个。
+         * 从文件名里找线索。
+         *
+         * ## 不能只看「第一个能解析出的候选」（真机踩过）
+         *
+         * 在「来自：分享」这种混装目录里，第一个文件可能是
+         * `能干什么.mp4` 这种录屏碎片，解析出「能干什么」，
+         * 于是界面建议用户把文件夹改成它。
+         *
+         * 用户会真去改，然后还是认不出 —— 比不给建议更糟。
+         *
+         * ## 改成「多数一致」策略
+         *
+         * 只有当**多数文件都指向同一个候选**时，才认为它是这部剧的名字。
+         * 混装目录里文件名各不相同，投票一定不通过，自然不给建议。
          */
-        val fromFile = input.files.firstNotNullOfOrNull { f ->
-            NameParser.parseFile(f.name).primary?.takeIf { it.isNotBlank() }
-        }
-        if (!fromFile.isNullOrBlank() && fromFile != base) {
-            out.add(fromFile)
-        }
+        val votes = input.files
+            .mapNotNull { f -> NameParser.parseFile(f.name).primary?.takeIf { it.isUsableAsTitle() } }
+            .groupingBy { it }
+            .eachCount()
 
-        return out.distinct().take(3)
+        votes.entries
+            .filter { (_, count) ->
+                // 至少 2 票，且占全部可解析文件的多数
+                count >= 2 && count * 2 >= votes.values.sum()
+            }
+            .maxByOrNull { it.value }
+            ?.key
+            ?.let { if (it != parsed.primary) out.add(it) }
+
+        return out.distinct().take(2)
+    }
+
+    /**
+     * 一个字符串够不够格当「片名建议」。
+     *
+     * ## 判据来自真机的反例
+     *
+     * 被挡掉的实例：`能干什么`（录屏文件名碎片）、`S`（单个字母）、
+     * `Screenrecorder`（设备默认名）。
+     *
+     * 规则：
+     *   · 至少 2 个字符（中文 2 字、英文 3 字母起）
+     *   · 不含路径分隔、纯数字
+     *   · 不是设备默认命名
+     */
+    internal fun String.isUsableAsTitle(): Boolean {
+        val s = trim()
+        if (s.length < 2) return false
+        if (s.all { it.isDigit() }) return false
+
+        // 设备/软件默认命名，不可能是片名
+        val banned = listOf(
+            "screenrecorder", "screen recorder", "mme xport", "mmexport",
+            "screenshot", "录屏", "屏幕录制", "未命名", "新建文件夹",
+            "download", "下载", "img", "vid", "dsc",
+        )
+        val lower = s.lowercase()
+        if (banned.any { lower.startsWith(it) }) return false
+
+        /*
+         * 英文要求至少 3 个字母：`S`、`V` 这种单字母多半是
+         * 从 `S01E01` 里切出来的残渣。
+         */
+        val letters = s.count { it in 'a'..'z' || it in 'A'..'Z' }
+        if (letters in 1..2 && s.none { it > '\u4e00' && it < '\u9fff' }) return false
+
+        return true
     }
 
     // ============================================================ 打分与置信度

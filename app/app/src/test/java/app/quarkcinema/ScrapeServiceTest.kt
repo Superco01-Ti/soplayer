@@ -546,4 +546,140 @@ class ScrapeServiceTest {
         val s = ScrapeStore(dir)
         assertNull(s.loadSeries("any"))
     }
+
+    // ============================================================ 改名建议
+
+    @Test
+    fun `改名建议 录屏文件名碎片不该被当建议`() = runBlocking {
+        /*
+         * 真机反例：在「来自：分享」这种混装目录里，从某个录屏文件名
+         * 解析出「能干什么」，界面就建议用户把文件夹改成这个名字。
+         *
+         * 这比不给建议更糟 —— 用户会真去改，然后还是认不出。
+         */
+        val service = svc { _, _, _ -> emptyList() }
+        val out = service.scrapeDirectory(
+            ScrapeService.DirInput(
+                fid = "mixed",
+                name = "来自：分享",
+                files = listOf(
+                    file("能干什么.mp4"),
+                    file("Screenrecorder-2025-12-28-17-25-36-885L25016636.mp4"),
+                ),
+            )
+        )
+        assertTrue(out is ScrapeService.Outcome.NeedsRename)
+        val suggestions = (out as ScrapeService.Outcome.NeedsRename).suggestions
+        assertTrue(
+            "不该建议「能干什么」（实际 $suggestions）",
+            suggestions.none { it.contains("能干什么") },
+        )
+        assertTrue(
+            "不该建议 Screenrecorder 开头（实际 $suggestions）",
+            suggestions.none { it.startsWith("Screenrecorder") },
+        )
+    }
+
+    @Test
+    fun `标题可用性 太短的不算`() {
+        val service = svc { _, _, _ -> emptyList() }
+        assertTrue("单字母不算", !service.run { "S".isUsableAsTitle() })
+        assertTrue("两个字母不算", !service.run { "AB".isUsableAsTitle() })
+        assertTrue("中文两字可以", service.run { "谷雨".isUsableAsTitle() })
+    }
+
+    @Test
+    fun `标题可用性 设备默认命名不算`() {
+        val service = svc { _, _, _ -> emptyList() }
+        listOf(
+            "Screenrecorder-2025-12-28-17-25-36",
+            "mmexport1769604527396L3124159",
+            "未命名",
+            "新建文件夹",
+            "录屏123",
+        ).forEach {
+            assertTrue("「$it」不该当标题", !service.run { it.isUsableAsTitle() })
+        }
+    }
+
+    @Test
+    fun `标题可用性 正常片名可以`() {
+        val service = svc { _, _, _ -> emptyList() }
+        listOf("伟大的长征", "VisionQuest", "谷雨", "The Silent Storm").forEach {
+            assertTrue("「$it」应该可以当标题", service.run { it.isUsableAsTitle() })
+        }
+    }
+
+    @Test
+    fun `标题可用性 纯数字不算`() {
+        val service = svc { _, _, _ -> emptyList() }
+        assertTrue(!service.run { "01".isUsableAsTitle() })
+        assertTrue(!service.run { "1920".isUsableAsTitle() })
+    }
+
+    // ============================================================ 缓存不改结论
+
+    @Test
+    fun `缓存命中不改变置信度`() = runBlocking {
+        /*
+         * 真机 bug：VisionQuest 第一次识别是 HIGH（分数 141），
+         * 第二次进来命中缓存变成 MEDIUM，界面多出「可能有误」标签。
+         *
+         * 用户看到的是同一部剧第一次认对了、再进来突然说可能有误 ——
+         * 会以为系统不稳定。
+         *
+         * 根因是缓存返回时写死 `if (manual) HIGH else MEDIUM`，
+         * 把当初判定的置信度抹掉了。
+         */
+        val s = store()
+        val cand = cand(id = 300, local = "幻视任务", orig = "VisionQuest", year = 2026, pop = 150.0)
+        val service = svc(s) { q, _, _ ->
+            if (q.contains("VisionQuest")) listOf(cand) else emptyList()
+        }
+
+        val dir = ScrapeService.DirInput(
+            fid = "vq",
+            name = "VisionQuest.2026.S01.2160p.WEB-DL",
+            files = listOf(file("VisionQuest.2026.S01E01.mkv")),
+        )
+
+        val first = service.scrapeDirectory(dir) as ScrapeService.Outcome.Matched
+        assertEquals("首次应为 HIGH", ScrapeService.Confidence.HIGH, first.confidence)
+        assertTrue("首次不来自缓存", !first.fromCache)
+
+        val second = service.scrapeDirectory(dir) as ScrapeService.Outcome.Matched
+        assertTrue("第二次应来自缓存", second.fromCache)
+        assertEquals(
+            "缓存不该把 HIGH 降成 MEDIUM",
+            ScrapeService.Confidence.HIGH,
+            second.confidence,
+        )
+        assertEquals("识别结果应一致", first.tmdbId, second.tmdbId)
+    }
+
+    @Test
+    fun `缓存保留 MEDIUM 不被提升`() = runBlocking {
+        // 反向：MEDIUM 也不该被缓存改成 HIGH
+        val s = store()
+        val cand = cand(id = 200, local = "伟大的长征", orig = "伟大的长征", year = 2024, pop = 5.0)
+        val service = svc(s) { q, _, _ ->
+            if (q.contains("伟大的长征")) listOf(cand) else emptyList()
+        }
+
+        val dir = ScrapeService.DirInput(
+            fid = "wdd",
+            name = "伟大的长征",
+            files = listOf(file("01.mkv")),
+        )
+
+        val first = service.scrapeDirectory(dir) as ScrapeService.Outcome.Matched
+        assertEquals("无年份应为 MEDIUM", ScrapeService.Confidence.MEDIUM, first.confidence)
+
+        val second = service.scrapeDirectory(dir) as ScrapeService.Outcome.Matched
+        assertEquals(
+            "缓存不该把 MEDIUM 变成 HIGH",
+            ScrapeService.Confidence.MEDIUM,
+            second.confidence,
+        )
+    }
 }

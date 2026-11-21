@@ -29,16 +29,22 @@ import java.io.File
  * 一份结果序列化后约 100KB，SharedPreferences 是整份 XML 读写的，
  * 这个量级会明显拖慢主线程。所以用独立文件。
  *
- * ## TTL 为什么是 30 分钟
+ * ## 保留 36 小时
  *
- * 上游的分享链接会失效（被删、被改权限）。缓存太久的链接点进去
- * 大概率报"分享失效"。但**过期不等于不能用** —— 见 [loadAny]，
- * 过期结果照样先显示，只是标记成「可能已失效」。
+ * 上游的分享链接会失效（被删、被改权限）。缓存放太久，用户点进去
+ * 大概率报「分享失效」—— 那比重新搜一次还烦。
+ *
+ * 36 小时是 Master 定的线：覆盖「今天搜的明天还想看」，又不至于
+ * 久到全是死链。
+ *
+ * **过期就是作废**，不是「标记一下但照样用」：早先那版把 TTL 只当
+ * 新鲜度标记，结果一个月前的失效链接也会先显示出来。现在 [load]
+ * 发现超时直接删文件返回 null，界面回到「正在搜索」，干净。
  */
 object SearchCache {
 
-    /** 判定「新鲜」的时长；超过仍会返回，只是标记为 stale。 */
-    private const val TTL_MS = 30 * 60 * 1000L
+    /** 缓存最长存活 36 小时。超过即作废并删除。 */
+    private const val TTL_MS = 36 * 60 * 60 * 1000L
 
     /** 最多保留多少份。超出按最后访问时间淘汰。 */
     private const val MAX_ENTRIES = 20
@@ -49,7 +55,7 @@ object SearchCache {
         val at: Long,
     ) {
         val ageMs: Long get() = System.currentTimeMillis() - at
-        val isFresh: Boolean get() = ageMs in 0..TTL_MS
+        val isExpired: Boolean get() = ageMs > TTL_MS
     }
 
     fun save(context: Context, keyword: String, hits: List<SearchHit>) {
@@ -86,16 +92,23 @@ object SearchCache {
     /**
      * 读某个词的结果。
      *
-     * **不检查 TTL** —— 调用方需要区分「有没有」和「新不新」：
-     * 旧结果先显示（总比空白好），后台刷新拿到新的再替换。
+     * 超过 36 小时直接删文件、返回 null —— 过期缓存留着只会把
+     * 失效链接摆到用户面前。删掉之后界面正常走「正在搜索」。
      */
     fun load(context: Context, keyword: String): Snapshot? {
         return try {
             val f = fileFor(context, keyword)
             if (!f.exists()) return null
+
+            val snapshot = parse(f.readText())
+            if (snapshot == null || snapshot.isExpired) {
+                f.delete()
+                return null
+            }
+
             // touch 一下：淘汰按 lastModified，读过就算"还在用"
             f.setLastModified(System.currentTimeMillis())
-            parse(f.readText())
+            snapshot
         } catch (e: Exception) {
             android.util.Log.w("SearchCache", "load 异常: ${e.message}", e)
             null
@@ -106,14 +119,23 @@ object SearchCache {
      * 读「任意一份」缓存（不看关键词）。
      *
      * 只在进程恢复时用：那时不知道上次搜的是什么词，但需要把
-     * 界面还原成用户离开时的样子。
+     * 界面还原成用户离开时的样子。同样遵守 36 小时限制。
      */
     fun loadAny(context: Context): Snapshot? {
         return try {
             val files = cacheDir(context).listFiles()?.sortedByDescending {
                 it.lastModified()
             } ?: return null
-            files.firstOrNull()?.let { parse(it.readText()) }
+
+            for (f in files) {
+                val snapshot = parse(f.readText())
+                if (snapshot == null || snapshot.isExpired) {
+                    f.delete()
+                    continue
+                }
+                return snapshot
+            }
+            null
         } catch (e: Exception) {
             null
         }
@@ -156,19 +178,38 @@ object SearchCache {
     }
 
     /**
-     * 超过 [MAX_ENTRIES] 份就淘汰最旧的。
+     * 淘汰：先清过期的，再按数量砍。
      *
-     * 用 `lastModified` 而不是记录里的 `at`：`at` 是**写入**时间，
-     * 而用户可能反复搜旧词 —— 那种情况下应该续命，不该被当成旧的。
-     * 读的时候会 touch 一下文件时间（见 [load]）。
+     * ## 为什么要主动清过期
+     *
+     * `load` 只在用户搜到**同一个词**时才会发现那份过期。用户不搜
+     * 那个词，过期文件就永远躺在磁盘上占空间。写入时顺手扫一遍，
+     * 成本可忽略（一次 listFiles），能把垃圾收干净。
+     *
+     * ## 为什么用 lastModified 而不是记录里的 at
+     *
+     * `at` 是**写入**时间，而用户可能反复搜旧词 —— 那种情况下应该
+     * 续命，不该被当成旧的。读的时候会 touch 文件时间（见 [load]）。
      */
     private fun evictIfNeeded(context: Context) {
         val dir = cacheDir(context)
         val files = dir.listFiles() ?: return
-        if (files.size <= MAX_ENTRIES) return
+        val now = System.currentTimeMillis()
 
-        files.sortedBy { it.lastModified() }
-            .take(files.size - MAX_ENTRIES)
+        // ① 清过期（按文件 mtime 算，与 load 的口径一致）
+        val alive = files.filter { f ->
+            if (now - f.lastModified() > TTL_MS) {
+                f.delete()
+                false
+            } else {
+                true
+            }
+        }
+
+        // ② 还是太多就砍最旧的
+        if (alive.size <= MAX_ENTRIES) return
+        alive.sortedBy { it.lastModified() }
+            .take(alive.size - MAX_ENTRIES)
             .forEach { it.delete() }
     }
 

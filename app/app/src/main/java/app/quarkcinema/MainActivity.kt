@@ -298,11 +298,6 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
          * 带一句提示；用户点开报错会自己重搜，比空等 22 秒好。
          */
         val cached = SearchCache.load(context, term)
-        android.util.Log.i(
-            "SearchFlow",
-            "缓存查询 term=$term 命中=${cached != null} 条数=${cached?.hits?.size ?: 0} " +
-                "年龄=${cached?.ageMs?.div(1000) ?: -1}s",
-        )
 
         searchJob = scope.launch {
             transientError = null

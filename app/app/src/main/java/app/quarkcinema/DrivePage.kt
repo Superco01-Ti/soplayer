@@ -1,7 +1,9 @@
 package app.quarkcinema
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -131,6 +133,9 @@ fun DrivePage(
     // 刷新计数：转存完回来点一下能重拉
     var reloadTick by remember { mutableStateOf(0) }
 
+    /** 正在重命名的条目；null 表示弹窗关闭。 */
+    var renaming by remember { mutableStateOf<DriveEntry?>(null) }
+
     /*
      * 媒体识别的渐进结果：目录 fid → 是否含媒体。
      *
@@ -251,6 +256,20 @@ fun DrivePage(
         }
     }
 
+    /*
+     * 根容器用 Box。
+     *
+     * ## 为什么不是 Column
+     *
+     * 重命名弹窗要盖在整页之上、并且铺满全屏（背后压暗）。
+     * 如果把它放在 Column 里当第三个子项，它只会占 Column
+     * 分给它的那点高度 —— 而上面那个 LazyColumn 用了
+     * `fillMaxSize()`，会把剩余空间吃干净，弹窗直接变 0 高。
+     *
+     * 这个坑在 FolderPickerSheet 上踩过一次（面板看似打开、
+     * 屏幕毫无变化），不再踩第二次：**要盖内容，容器必须是 Box**。
+     */
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -424,6 +443,17 @@ fun DrivePage(
                                     snapshot = progress[entry.fid],
                                     onOpenDir = { viewModel.enterDir(entry.fid, entry.name) },
                                     onPlay = { onPlay(entry, current.entries) },
+                                    /*
+                                     * 长按重命名。
+                                     *
+                                     * 不用「每行加个铅笔按钮」——
+                                     * 那会让每一行多一个图标，列表立刻变吵，
+                                     * 而重命名是低频操作，不值得常驻占位。
+                                     *
+                                     * 长按是文件管理器里重命名的通用手势，
+                                     * 用户不用学。
+                                     */
+                                    onRename = { renaming = entry },
                                 )
                             }
                         }
@@ -432,8 +462,54 @@ fun DrivePage(
             }
         }
     }
+
+    /*
+     * 重命名弹窗。
+     *
+     * 放在 Column **之后**（Box 的第二个子项），才能覆盖在列表上方。
+     */
+    renaming?.let { target ->
+        RenameDialog(
+            entry = target,
+            onSubmit = { newName ->
+                val cookie = store.cookie
+                if (cookie.isNullOrEmpty()) {
+                    "登录状态失效，请重新登录"
+                } else {
+                    try {
+                        quark.rename(cookie, target.fid, newName)
+                        /*
+                         * 成功后让列表重拉。
+                         *
+                         * `reloadTick++` 会触发那个 `LaunchedEffect` 重跑。
+                         * 名字改了，不重拉的话界面仍是旧名字。
+                         *
+                         * 为什么不本地改内存里的 name：`DriveEntry` 是
+                         * 不可变 data class，列表存在 state 里，本地改
+                         * 要重建整个 state，比重新拉一次复杂；而且服务端
+                         * 可能对名字做了清洗（去空格等），以它返回的为准
+                         * 更可靠。
+                         */
+                        reloadTick++
+                        null
+                    } catch (e: Exception) {
+                        e.message ?: "重命名失败"
+                    }
+                }
+            },
+            onDismiss = { renaming = null },
+        )
+    }
+    }
 }
 
+/*
+ * `combinedClickable` 在 Compose foundation 里还是实验 API。
+ *
+ * 显式 opt-in 而不是全局 `allWarningsAsErrors=false` ——
+ * 只对这一个函数放行，将来升级 Compose 时编译器会重新提醒。
+ */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun DriveEntryRow(
     entry: DriveEntry,
@@ -449,6 +525,8 @@ private fun DriveEntryRow(
     snapshot: PlaySnapshot? = null,
     onOpenDir: () -> Unit,
     onPlay: () -> Unit,
+    /** 长按重命名。 */
+    onRename: () -> Unit = {},
 ) {
     /*
      * 进度展示规则（与选集面板保持一致）：
@@ -476,9 +554,28 @@ private fun DriveEntryRow(
         modifier = Modifier
             .fillMaxWidth()
             .background(DpCard, RoundedCornerShape(8.dp))
-            .clickable(enabled = !disabled) {
-                if (entry.isDir) onOpenDir() else if (entry.isVideo) onPlay()
-            },
+            /*
+             * 点击和长按都走 combinedClickable。
+             *
+             * ## 为什么不能写两个修饰符
+             *
+             * 早先这里是 `.clickable { ... }` 单独一行，再叠一个
+             * `.combinedClickable(...)` —— 两者都在抢指针事件，
+             * 长按大概率不触发（被前一个 clickable 消费掉了）。
+             *
+             * 一个修饰符同时声明 onClick 和 onLongClick 才稳。
+             *
+             * ## 禁用项（非媒体资源）不给长按
+             *
+             * 它们本来就设计成「不可交互」，允许改名会破坏这个约定。
+             */
+            .combinedClickable(
+                enabled = !disabled,
+                onClick = {
+                    if (entry.isDir) onOpenDir() else if (entry.isVideo) onPlay()
+                },
+                onLongClick = onRename,
+            ),
     ) {
         Row(
             modifier = Modifier

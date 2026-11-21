@@ -558,6 +558,67 @@ class QuarkApi(
     }
 
     /**
+     * 重命名文件或文件夹。
+     *
+     * ## 接口
+     *
+     * `POST /file/rename`，body 里 `fid` 指目标、`file_name` 是新名字。
+     *
+     * ## 与「创建的坑」有关的三条校验
+     *
+     * 这里**在发请求前**先把明显不合法的名字挡掉。理由不是洁癖 ——
+     * 夸克对非法名字的报错是一条笼统的 `code=23000`，看不出是
+     * 「名字里有 /」还是「重名」，用户只会看到「重命名失败」，
+     * 然后反复试。
+     *
+     * 本地判掉这三件，把话说清楚：
+     *   · 空名字
+     *   · 含路径分隔符 `/`（会被当成路径）
+     *   · 含 `\0`（部分系统上会截断）
+     *
+     * 重名没法本地判（要列同目录对比），交给服务端。
+     *
+     * ## 扩展名
+     *
+     * **不强制保留**。用户可能真想改扩展名（比如把 `.txt` 改成
+     * `.srt`），替他拦下来反而是自作聪明。UI 层会给出提示，
+     * 但不阻止。
+     */
+    suspend fun rename(
+        cookie: String,
+        fid: String,
+        newName: String,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val name = newName.trim()
+
+        require(name.isNotEmpty()) { "名字不能为空" }
+        require(!name.contains('/')) { "名字不能包含 /" }
+        require(!name.contains('\u0000')) { "名字包含非法字符" }
+
+        val payload = driveJson(
+            cookie = cookie,
+            path = "/file/rename",
+            method = "POST",
+            body = JSONObject()
+                .put("fid", fid)
+                .put("file_name", name),
+        )
+
+        /*
+         * 成功判据是 `code == 0`。
+         *
+         * 不看 `success` —— 夸克这个字段在不同接口上语义不一致，
+         * 有的接口失败时也回 true。`code` 才是可靠的。
+         */
+        val code = payload.optInt("code", -1)
+        if (code != 0) {
+            val msg = payload.optString("message").ifEmpty { "重命名失败" }
+            throw IOException("$msg（code=$code）")
+        }
+        true
+    }
+
+    /**
      * 列出某个目录的全部条目，自动翻页。
      *
      * 为什么必须翻页：`/file/sort` 单页最多 100 条，只查第一页会让

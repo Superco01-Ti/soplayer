@@ -44,6 +44,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -660,7 +661,19 @@ private fun SearchPage(
     ) {
         Spacer(Modifier.height(12.dp))
 
-        Text("夸克影视", color = TextMain, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        /*
+         * 标题读资源而不是硬编码。
+         *
+         * 早先这里写死 "夸克影视"，改名时得满代码找 —— 现在收敛到
+         * `strings.xml` 一处：中文名定下来只改那一个文件，
+         * 代码一行都不用动。
+         */
+        Text(
+            stringResource(R.string.app_name),
+            color = TextMain,
+            fontSize = 26.sp,
+            fontWeight = FontWeight.Bold,
+        )
         Spacer(Modifier.height(4.dp))
         Text("搜片 → 转存 → 播放", color = TextDim, fontSize = 13.sp)
 

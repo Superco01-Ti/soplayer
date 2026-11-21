@@ -206,7 +206,7 @@ class KuakekuClient(
 
     companion object {
         const val UPSTREAM = "https://www.kuakeku.com"
-        const val USER_AGENT = "quarkcinema/0.1 (android)"
+        const val USER_AGENT = "soplayer/0.1 (android)"
 
         /**
          * 流式回调的最小间隔。

@@ -1,4 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">夸克影视</string>
+    <!--
+      桌面图标下的显示名。
+
+      中文名还没定，先用英文名占位 —— 不自己编一个中文名，
+      命名是产品决策，该由 Master 拍板。
+
+      定下中文名后只改这一行，代码里没有任何地方硬编码这个字符串。
+    -->
+    <string name="app_name">SoPlayer</string>
 </resources>

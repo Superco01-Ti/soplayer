@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "QuarkCinema"
+rootProject.name = "SoPlayer"
 include(":app")

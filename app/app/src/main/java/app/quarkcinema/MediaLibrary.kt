@@ -1,0 +1,321 @@
+package app.quarkcinema
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * 媒体库聚合索引。
+ *
+ * ## 要解决什么
+ *
+ * 刮削结果散在网盘各处：`/来自：分享/谷雨`、`/私货/谷雨 4K` 可能是同一部剧。
+ * 用户想看「我有什么片」，不该去翻目录树。
+ *
+ * 这个类把 `ScrapeStore` 里所有绑定按 **TMDB ID** 汇总成一个个作品：
+ *
+ * ```
+ * 作品（tmdbId=12345，「谷雨」）
+ *   ├── 资源 1：/来自：分享/谷雨        1080p  12 集
+ *   └── 资源 2：/私货/谷雨 4K           2160p  12 集
+ * ```
+ *
+ * 点开作品看到两条资源，可以选哪个版本播 —— 这就是「聚合」的意义。
+ *
+ * ## 为什么按 tmdbId 而不是按名字
+ *
+ * 同一个片子在不同目录里名字可能完全不同（`谷雨` / `谷雨 (2024)` /
+ * `GUYU`）。按名字聚合会漏，按 TMDB ID 是唯一可靠的。
+ *
+ * 而没有 tmdbId 的（识别失败的）就不进媒体库 —— 它们本来就不知道是什么。
+ *
+ * ## 分类
+ *
+ * 三个分类，按 `mediaType` 分：
+ *   · 电影 = 2
+ *   · 剧集 = 3
+ *   · 其他 = 都不是（理论上不该有，但留着兜底，防止某个字段坏掉时
+ *     整条记录凭空消失）
+ */
+class MediaLibrary(
+    private val store: ScrapeStore,
+    private val dir: File,
+    private val log: ((String) -> Unit)? = null,
+) {
+
+    // ============================================================ 数据模型
+
+    /** 一部作品的元信息（来自 TMDB，缓存下来的）。 */
+    data class Meta(
+        val tmdbId: Int,
+        val mediaType: Int,
+        val title: String,
+        /**
+         * 原文名。
+         *
+         * 中文名和原文名常常差很远（`VisionQuest` ↔ `幻视任务`），
+         * 详情页两个都显示 —— 用户靠原文名认得出这是不是他要的片子。
+         */
+        val originalTitle: String,
+        val overview: String,
+        val posterPath: String?,
+        /** 背景大图。详情页头图用；没有时回落到海报。 */
+        val backdropPath: String?,
+        val year: Int?,
+        val voteAverage: Double,
+        val episodeCount: Int?,
+        val seasonCount: Int?,
+        /** 缓存时间，用于 6 个月清理（TMDB 条款要求）。 */
+        val cachedAt: Long,
+    ) {
+        val posterUrl: String? get() = posterPath?.let { "$IMAGE_BASE$it" }
+        val backdropUrl: String? get() = backdropPath?.let { "$IMAGE_BASE$it" }
+    }
+
+    /**
+     * 一份具体资源：网盘里某个真实的目录。
+     *
+     * 同一部作品可能有多份 —— 不同清晰度、不同字幕组、不同网盘。
+     */
+    data class Source(
+        val dirFid: String,
+        val dirName: String,
+        /** 网盘标识。现在只有夸克，但结构上预留多网盘。 */
+        val provider: String,
+        val episodeCount: Int,
+        val confidence: Float,
+    )
+
+    /** 一部作品 + 它下面所有资源。 */
+    data class Work(
+        val meta: Meta,
+        val sources: List<Source>,
+    ) {
+        val tmdbId: Int get() = meta.tmdbId
+        val title: String get() = meta.title
+        val isMovie: Boolean get() = meta.mediaType == 2
+        val isTv: Boolean get() = meta.mediaType == 3
+
+        /** 资源份数。>1 说明有多版本可选。 */
+        val sourceCount: Int get() = sources.size
+    }
+
+    /** 全库内容。 */
+    data class Catalog(
+        val movies: List<Work>,
+        val tvShows: List<Work>,
+        val others: List<Work>,
+    ) {
+        val total: Int get() = movies.size + tvShows.size + others.size
+        val isEmpty: Boolean get() = total == 0
+    }
+
+    // ============================================================ 元信息缓存
+
+    private val metaCache = HashMap<Int, Meta>()
+    private var metaLoaded = false
+
+    /**
+     * 读一条元信息。
+     *
+     * ## 为什么带 6 个月过期
+     *
+     * TMDB 条款要求缓存不超过 6 个月。过期的**不删**，
+     * 而是返回 null 让调用方重新拉 —— 这样界面不会因为
+     * 「刚好过期」突然变成空白。
+     */
+    fun meta(tmdbId: Int): Meta? {
+        ensureMetaLoaded()
+        val m = metaCache[tmdbId] ?: return null
+        if (System.currentTimeMillis() - m.cachedAt > META_TTL_MS) return null
+        return m
+    }
+
+    /** 读元信息，**不检查过期**。聚合页展示用（宁可显示旧的也别空着）。 */
+    fun metaStale(tmdbId: Int): Meta? {
+        ensureMetaLoaded()
+        return metaCache[tmdbId]
+    }
+
+    fun putMeta(m: Meta) {
+        ensureMetaLoaded()
+        metaCache[m.tmdbId] = m
+        persistMeta()
+    }
+
+    // ============================================================ 聚合
+
+    /**
+     * 把绑定表汇总成媒体库。
+     *
+     * ## 为什么要传 entries 而不是自己去网盘拉
+     *
+     * 这个类**不该碰网络** —— 它只做纯数据聚合，这样能单测。
+     * 集数等信息由调用方从 `ScrapeStore` 或网盘列表里取好传进来。
+     *
+     * @param dirNameOf 目录 fid → 目录名。用于展示
+     */
+    fun buildCatalog(
+        bindings: List<ScrapeStore.SeriesBinding>,
+        dirNameOf: (String) -> String = { fid -> bindings.firstOrNull { it.dirFid == fid }?.dirName ?: "" },
+        episodeCountOf: (String) -> Int = { 0 },
+    ): Catalog {
+        ensureMetaLoaded()
+
+        // tmdbId → 该作品的资源列表
+        val grouped = LinkedHashMap<Int, MutableList<Source>>()
+
+        for (b in bindings) {
+            /*
+             * 只收有 tmdbId 的。
+             *
+             * tmdbId <= 0 说明识别失败（或被手工清空），
+             * 这种进媒体库只会显示一个「未知」—— 没意义。
+             */
+            if (b.tmdbId <= 0) continue
+
+            grouped.getOrPut(b.tmdbId) { ArrayList() }.add(
+                Source(
+                    dirFid = b.dirFid,
+                    dirName = dirNameOf(b.dirFid).ifBlank { b.dirName },
+                    provider = PROVIDER_QUARK,
+                    episodeCount = episodeCountOf(b.dirFid),
+                    confidence = b.confidence,
+                )
+            )
+        }
+
+        val movies = ArrayList<Work>()
+        val tv = ArrayList<Work>()
+        val others = ArrayList<Work>()
+
+        for ((tmdbId, sources) in grouped) {
+            /*
+             * 元信息拿不到就跳过 —— 没有标题海报的卡片放出来只是噪音。
+             *
+             * 用 metaStale：过期了也照用，聚合页不该因为缓存过期空一半。
+             * 刷新是异步的事，见 refreshMissingMeta。
+             */
+            val m = metaStale(tmdbId) ?: continue
+            val work = Work(meta = m, sources = sources.sortedByDescending { it.episodeCount })
+            when (m.mediaType) {
+                2 -> movies.add(work)
+                3 -> tv.add(work)
+                else -> others.add(work)
+            }
+        }
+
+        // 按年份倒序，新的在前；同年按标题
+        val order = compareByDescending<Work> { it.meta.year ?: 0 }.thenBy { it.title }
+        return Catalog(
+            movies = movies.sortedWith(order),
+            tvShows = tv.sortedWith(order),
+            others = others.sortedWith(order),
+        )
+    }
+
+    /**
+     * 找出还缺元信息的 tmdbId。
+     *
+     * 调用方拿这个列表去请求 TMDB 详情，请求完 `putMeta` 回来。
+     * 这样界面可以先显示已有海报的一部分，缺的慢慢补。
+     */
+    fun missingMeta(bindings: List<ScrapeStore.SeriesBinding>): List<Pair<Int, Int>> {
+        ensureMetaLoaded()
+        val out = LinkedHashSet<Pair<Int, Int>>()
+        for (b in bindings) {
+            if (b.tmdbId <= 0) continue
+            if (metaCache.containsKey(b.tmdbId)) continue
+            out.add(b.tmdbId to b.mediaType)
+        }
+        return out.toList()
+    }
+
+    // ============================================================ 存储
+
+    private fun ensureMetaLoaded() {
+        if (metaLoaded) return
+        metaLoaded = true
+        try {
+            val f = File(dir, "media_meta.json")
+            if (!f.exists()) return
+            val root = JSONObject(f.readText())
+            val arr = root.optJSONArray("items") ?: return
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optInt("tmdbId", 0)
+                if (id <= 0) continue
+                metaCache[id] = Meta(
+                    tmdbId = id,
+                    mediaType = o.optInt("mediaType", 3),
+                    title = o.optString("title"),
+                    originalTitle = o.optString("originalTitle"),
+                    overview = o.optString("overview"),
+                    posterPath = o.optString("posterPath").takeIf { it.isNotBlank() },
+                    backdropPath = o.optString("backdropPath").takeIf { it.isNotBlank() },
+                    year = o.optInt("year", 0).takeIf { it > 0 },
+                    voteAverage = o.optDouble("voteAverage", 0.0),
+                    episodeCount = o.optInt("episodeCount", 0).takeIf { it > 0 },
+                    seasonCount = o.optInt("seasonCount", 0).takeIf { it > 0 },
+                    cachedAt = o.optLong("cachedAt", 0L),
+                )
+            }
+        } catch (e: Exception) {
+            log?.invoke("读媒体元信息失败：${e.message}")
+        }
+    }
+
+    private fun persistMeta() {
+        try {
+            if (!dir.exists()) dir.mkdirs()
+            val arr = JSONArray()
+            for (m in metaCache.values) {
+                arr.put(
+                    JSONObject()
+                        .put("tmdbId", m.tmdbId)
+                        .put("mediaType", m.mediaType)
+                        .put("title", m.title)
+                        .put("originalTitle", m.originalTitle)
+                        .put("overview", m.overview)
+                        .put("posterPath", m.posterPath ?: "")
+                        .put("backdropPath", m.backdropPath ?: "")
+                        .put("year", m.year ?: 0)
+                        .put("voteAverage", m.voteAverage)
+                        .put("episodeCount", m.episodeCount ?: 0)
+                        .put("seasonCount", m.seasonCount ?: 0)
+                        .put("cachedAt", m.cachedAt),
+                )
+            }
+            File(dir, "media_meta.json").writeText(
+                JSONObject().put("items", arr).toString(),
+            )
+        } catch (e: Exception) {
+            log?.invoke("写媒体元信息失败：${e.message}")
+        }
+    }
+
+    companion object {
+        private const val IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
+
+        /** 元信息缓存时长。TMDB 条款要求不超过 6 个月。 */
+        private const val META_TTL_MS = 180L * 24 * 60 * 60 * 1000
+
+        const val PROVIDER_QUARK = "quark"
+
+        /** 从 TMDB Detail 造 Meta。 */
+        fun metaOf(d: TmdbClient.Detail): Meta = Meta(
+            tmdbId = d.id,
+            mediaType = d.mediaType,
+            title = d.title,
+            originalTitle = d.originalTitle,
+            overview = d.overview,
+            posterPath = d.posterPath,
+            backdropPath = d.backdropPath,
+            year = d.year,
+            voteAverage = d.voteAverage,
+            episodeCount = d.episodeCount,
+            seasonCount = d.seasonCount,
+            cachedAt = System.currentTimeMillis(),
+        )
+    }
+}

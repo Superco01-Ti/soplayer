@@ -93,6 +93,16 @@ class ScrapeStore(
     fun loadFile(fileFid: String): FileBinding? = files[fileFid]
 
     /**
+     * 全部目录级绑定。
+     *
+     * 媒体库聚合要遍历全部 —— 按 fid 单查是给「进目录时查缓存」用的，
+     * 两种用途不能共用一个接口。
+     *
+     * 返回的是不可变副本：调用方拿去遍历时不该被后续写入影响。
+     */
+    fun allSeries(): List<SeriesBinding> = series.values.toList()
+
+    /**
      * 保存目录级绑定。
      *
      * 会**清掉该目录下所有单集绑定** —— 目录级一旦确认，单集级

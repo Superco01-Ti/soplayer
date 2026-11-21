@@ -448,9 +448,135 @@ class TmdbClient(
         return out
     }
 
+    // ============================================================ 详情
+
+    /**
+     * 详情里的骨架字段。
+     *
+     * 只取聚合页和详情页真正要显示的 —— 海报、简介、评分、时长。
+     * 演职员、关键词、相似推荐这些等真要用时再加。
+     *
+     * @param posterPath TMDB 的相对路径（`/abc.jpg`），要自己拼 CDN 前缀。
+     *        null 表示该条目没海报 —— 聚合页要能优雅处理这种情况
+     * @param runtime 电影是时长（分钟）；剧集是**单集平均时长**
+     */
+    data class Detail(
+        val id: Int,
+        val mediaType: Int,
+        val title: String,
+        val originalTitle: String,
+        val year: Int?,
+        val overview: String,
+        val posterPath: String?,
+        val backdropPath: String?,
+        val voteAverage: Double,
+        val runtime: Int?,
+        val episodeCount: Int?,
+        val seasonCount: Int?,
+    ) {
+        val posterUrl: String? get() = posterPath?.let { "$IMAGE_BASE$it" }
+        val backdropUrl: String? get() = backdropPath?.let { "$IMAGE_BASE$it" }
+    }
+
+    /**
+     * 请求一条详情。
+     *
+     * 剧集的集数在 `/tv/{id}` 主响应里（搜索结果里没有），
+     * 所以不需要 `append_to_response`。
+     */
+    suspend fun detail(
+        id: Int,
+        mediaType: Int,
+        language: String = "zh-CN",
+    ): Detail? = withContext(Dispatchers.IO) {
+        val builder = HttpUrl.Builder()
+            .scheme("https")
+            .host("api.themoviedb.org")
+            .addPathSegment("3")
+            .addPathSegment(if (mediaType == 3) "tv" else "movie")
+            .addPathSegment(id.toString())
+            .addQueryParameter("language", language)
+
+        val req = buildRequest(builder)
+
+        try {
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    android.util.Log.w("Scrape", "TMDB 详情 $id 失败 HTTP ${resp.code}")
+                    return@withContext null
+                }
+                parseDetail(body, mediaType)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("Scrape", "TMDB 详情 $id 请求失败：${e.message}")
+            null
+        }
+    }
+
+    internal fun parseDetail(json: String, mediaType: Int): Detail? {
+        val o = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            return null
+        }
+        val id = o.optInt("id", 0)
+        if (id == 0) return null
+
+        val isTv = mediaType == 3
+        val title = if (isTv) o.optString("name") else o.optString("title")
+        val original = if (isTv) {
+            o.optString("original_name").ifEmpty { title }
+        } else {
+            o.optString("original_title").ifEmpty { title }
+        }
+        val dateStr = if (isTv) {
+            o.optString("first_air_date")
+        } else {
+            o.optString("release_date")
+        }
+
+        return Detail(
+            id = id,
+            mediaType = mediaType,
+            title = title,
+            originalTitle = original,
+            year = if (dateStr.length >= 4) dateStr.substring(0, 4).toIntOrNull() else null,
+            overview = o.optString("overview"),
+            // 空串要归成 null —— optString 对 null 返回 ""
+            posterPath = o.optString("poster_path").takeIf { it.isNotBlank() },
+            backdropPath = o.optString("backdrop_path").takeIf { it.isNotBlank() },
+            voteAverage = o.optDouble("vote_average", 0.0),
+            /*
+             * 电影用 `runtime`，剧集用 `episode_run_time`（数组取第一个）。
+             * 剧集这个字段经常是空数组 —— 那就给 null，
+             * 别编个默认值：界面上不显示比显示「0 分钟」强。
+             */
+            runtime = if (isTv) {
+                o.optJSONArray("episode_run_time")
+                    ?.takeIf { it.length() > 0 }
+                    ?.optInt(0, 0)
+                    ?.takeIf { it > 0 }
+            } else {
+                o.optInt("runtime", 0).takeIf { it > 0 }
+            },
+            episodeCount = o.optInt("number_of_episodes", 0).takeIf { it > 0 },
+            seasonCount = if (isTv) {
+                o.optInt("number_of_seasons", 0).takeIf { it > 0 }
+            } else {
+                null
+            },
+        )
+    }
+
     // ============================================================ 公司
 
     companion object {
+        /** TMDB 图片 CDN 前缀。`w500` 够海报墙用，原图太大。 */
+        private const val IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
+
         /**
          * 必须显示在 UI 上的署名声明。
          *

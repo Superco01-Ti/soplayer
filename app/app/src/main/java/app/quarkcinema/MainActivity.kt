@@ -404,6 +404,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
      * @param siblings 已知的同目录条目。null 表示需要自己查（深链路径）
      * @param displayName 列表里显示的名字。null 时用文件名
      */
+
     suspend fun playVideo(
         fid: String,
         siblings: List<DriveEntry>?,
@@ -449,6 +450,33 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
             busyText = null
             transientError = e.message ?: "播放失败"
         }
+    }
+
+    /**
+     * 用户在选集面板里选定了具体文件 → 播放。
+     *
+     * ## 设计被纠正过（记下来）
+     *
+     * 最初这里是 `playSource(source)`：列目录、排序、**自动播第一个**。
+     * Master 指出「播放来源应可选，而非强制指定」。
+     *
+     * 那个做法的问题：
+     *   · 用户点播放，结果放了第 1 集 —— 而他想看第 5 集
+     *   · 按文件名排序在真实命名下经常不准
+     *     （`第10集` 会排在 `第2集` 前面）
+     *   · 一个剧集目录可能有 60 个文件，直接开播等于替用户猜
+     *
+     * 现在改成：点资源 → 弹 [EpisodePickerSheet] → 用户自己选 → 到这里。
+     *
+     * @param siblings 选集面板当时看到的**完整列表**（含子目录之外的其他文件），
+     *        传给播放器用于字幕匹配和选集面板
+     */
+    suspend fun playChosen(file: DriveEntry, siblings: List<DriveEntry>) {
+        playVideo(
+            fid = file.fid,
+            siblings = siblings,
+            displayName = file.name,
+        )
     }
     /**
      * 处理深链直接播放。
@@ -513,6 +541,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                         sessionVersion += 1
                     },
                     onOpenDrive = { viewModel.goDrive() },
+                    onOpenLibrary = { viewModel.goLibrary() },
                     onUnsupported = { provider ->
                         transientError = "${provider.label}还没接入，暂时只能用夸克"
                     },
@@ -566,6 +595,43 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                         }
                     },
                 )
+
+                is Screen.Library -> MediaLibraryPage(
+                    viewModel = viewModel,
+                    onBack = { viewModel.onBackPressed() },
+                    onOpenWork = { viewModel.goWorkDetail(it) },
+                )
+
+                is Screen.WorkDetail -> {
+                    /*
+                     * 选集面板的状态挂在这一层。
+                     *
+                     * 挂在详情页外面而不是 WorkDetailPage 里面：
+                     * 面板要盖住整页，而详情页是一个 LazyColumn ——
+                     * 在它内部叠面板会被裁剪。
+                     */
+                    var picking by remember(current.work.tmdbId) {
+                        mutableStateOf<MediaLibrary.Source?>(null)
+                    }
+
+                    WorkDetailPage(
+                        work = current.work,
+                        onBack = { viewModel.onBackPressed() },
+                        onPlaySource = { source -> picking = source },
+                    )
+
+                    picking?.let { source ->
+                        EpisodePickerSheet(
+                            source = source,
+                            loadEntries = { fid -> quark.listDrive(store.cookie, fid) },
+                            onPick = { file, siblings ->
+                                picking = null
+                                scope.launch { playChosen(file, siblings) }
+                            },
+                            onDismiss = { picking = null },
+                        )
+                    }
+                }
 
                 is Screen.Play -> VlcPlayerScreen(
                     session = current.session,

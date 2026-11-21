@@ -204,20 +204,15 @@ fun DrivePage(
      * 如果对列表里每个子目录都去搜一遍，那是 N 次请求，而且识别
      * 结果也没地方显示（用户还没进去）。
      *
-     * ## 没配 key 时 service 为 null
+     * ## 用 ViewModel 里的共享组件
      *
-     * 整个识别区不显示，不发任何请求。**不影响播放**。
+     * 早先这里 `remember { ScrapeService.createOrNull(...) }` 自己建一份，
+     * 后果是 `ScrapeStore` 每次进页面都是新实例 —— 它的内存缓存白做，
+     * 而且在 A 页存的绑定，B 页读不到。
+     *
+     * 改成从 `viewModel.scrape` 拿，全局一份。
      */
-    val scrapeService = remember(uiContext) {
-        val cfg = ScrapeConfig(uiContext)
-        val svc = ScrapeService.createOrNull(
-            config = cfg,
-            storeDir = java.io.File(uiContext.filesDir, "scrape"),
-            log = { msg -> android.util.Log.w("Scrape", msg) },
-        )
-
-        svc
-    }
+    val scrapeService = remember(viewModel) { viewModel.scrape.serviceOrNull() }
 
     /** 当前目录的识别结果。null = 还没识别过 / 正在识别。 */
     var scrapeOutcome by remember(currentFid) {

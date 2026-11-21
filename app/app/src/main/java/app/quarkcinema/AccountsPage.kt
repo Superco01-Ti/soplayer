@@ -1,6 +1,7 @@
 package app.quarkcinema
 
 import androidx.compose.foundation.background
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -108,6 +109,8 @@ fun AccountsPage(
     onLogin: () -> Unit,
     onLogout: () -> Unit,
     onOpenDrive: () -> Unit,
+    /** 打开媒体库（刮削聚合）。没识别过内容时进去是空页。 */
+    onOpenLibrary: () -> Unit = {},
     onUnsupported: (DriveProvider) -> Unit,
 ) {
     val colors = LocalAppColors.current
@@ -147,6 +150,51 @@ fun AccountsPage(
                 fontSize = 12.sp,
             )
             Spacer(Modifier.height(18.dp))
+        }
+
+        /*
+         * 媒体库入口。
+         *
+         * ## 为什么放在账号列表上面
+         *
+         * 这是「看片」的入口，账号卡是「配置」的入口。用户打开网盘页
+         * 十次有九次是想看片，不是想管账号 —— 重要的放上面。
+         *
+         * ## 为什么不是底部第四个 Tab
+         *
+         * 媒体库依赖刮削结果，没配凭证 / 没识别过任何东西时它是一张
+         * 空页。给它一个常驻 Tab 会让「点了什么都没」变成高频体验。
+         * 做成入口，用户看到它有内容才点。
+         */
+        if (quarkState is AccountState.LoggedIn) {
+            Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(colors.surface)
+                        .clickable(onClick = onOpenLibrary)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "媒体库",
+                            color = colors.textMain,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            "已识别的影视聚合成海报墙",
+                            color = colors.textDim,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Text("›", color = colors.textDim, fontSize = 20.sp)
+                }
+                Spacer(Modifier.height(14.dp))
+            }
         }
 
         Column(

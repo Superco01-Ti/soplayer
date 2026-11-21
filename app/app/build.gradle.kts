@@ -117,6 +117,24 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     /*
+     * Coil —— 网络图片加载。
+     *
+     * ## 为什么现在才加
+     *
+     * 之前没有任何地方需要显示网络图片（海报墙是第一个）。
+     * 不是「忘了加」，是没需求。
+     *
+     * ## 为什么选 Coil 而不是 Glide / Picasso
+     *
+     * Compose 原生支持（`AsyncImage`），不需要 `AndroidView` 包装；
+     * 而且它基于 OkHttp，和项目已有的网络栈一致 —— 不会多引一套
+     * 图片下载引擎。
+     *
+     * 体积也小：glide 约 1.2MB，coil-compose 约 250KB。
+     */
+    implementation("io.coil-kt:coil-compose:2.7.0")
+
+    /*
      * 单元测试。
      *
      * ## 为什么现在才加

@@ -300,6 +300,22 @@ sealed interface Screen {
     data class Files(val hit: SearchHit) : Screen
     data object Drive : Screen
 
+    /**
+     * 媒体库：刮削结果的聚合海报墙。
+     *
+     * 入口在网盘管理页（[Accounts]）顶部。是子页而不是 Tab ——
+     * 它依赖刮削结果，没有内容时是一张空页，不适合占一个常驻 Tab。
+     */
+    data object Library : Screen
+
+    /**
+     * 一部作品的详情。
+     *
+     * 带着整个 `Work` 而不是只带 tmdbId：详情页要立刻显示海报和标题，
+     * 重新查一遍会让页面先空一帧。
+     */
+    data class WorkDetail(val work: MediaLibrary.Work) : Screen
+
     /** 播放。`origin` 决定返回时去哪。 */
     data class Play(
         val session: PlaySession,

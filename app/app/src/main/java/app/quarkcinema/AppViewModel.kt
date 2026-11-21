@@ -139,6 +139,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         persistRoute()
     }
 
+    /**
+     * 去媒体库。
+     *
+     * ## 为什么清 crumbs
+     *
+     * crumbs 是「当前目录栈」，属于 [Screen.Drive]。媒体库不是目录树
+     * 的一部分，留着 crumbs 会让返回键把用户送回网盘深处 ——
+     * 而他明明是从媒体库进来的。
+     */
+    fun goLibrary() {
+        clearCrumbs()
+        screen = Screen.Library
+        persistRoute()
+    }
+
+    /** 打开一部作品的详情。 */
+    fun goWorkDetail(work: MediaLibrary.Work) {
+        screen = Screen.WorkDetail(work)
+        persistRoute()
+    }
+
     fun goPlay(session: PlaySession, title: String, origin: PlayOrigin) {
         screen = Screen.Play(session, title, origin)
         persistRoute()
@@ -158,6 +179,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         shareCrumbs.clear()
         driveCrumbs.clear()
     }
+
+    /**
+     * 刮削相关的共享组件。
+     *
+     * ## 为什么放在 ViewModel 而不是各页面自己建
+     *
+     * 三个理由：
+     *
+     * 1. **ScrapeStore 有内存缓存**（绑定表），每页各建一份会读到
+     *    不同的实例 —— 在 A 页保存的绑定，B 页看不到。
+     * 2. **MediaLibrary 的元信息缓存有几十条**，重建等于每次都要
+     *    重新请求 TMDB 详情。
+     * 3. 页面切换会重建 Composable，`remember` 活不过去。
+     *
+     * 放在 ViewModel 里活到进程结束，符合「这些是全局状态」的事实。
+     */
+    val scrape by lazy { ScrapeComponents(getApplication()) }
+
+    /** 媒体库聚合。快捷方式，避免每处都写 `scrape.library`。 */
+    val mediaLibrary: MediaLibrary get() = scrape.library
 
     /**
      * 请求直接播放某个 fid（深链 / 自动化测试用）。
@@ -218,6 +259,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
              * 不是搜索页 —— 用户是从账号卡点进来的，退出去该回到那里。
              */
             is Screen.Drive -> { goAccounts(); true }
+            /*
+             * 媒体库的上一级也是账号页 —— 入口在那儿。
+             *
+             * 作品详情的上一级是媒体库，不是账号页：用户是
+             * 「在库里点了一张海报」进来的，退出去该回到库里继续挑。
+             */
+            is Screen.Library -> { goAccounts(); true }
+            is Screen.WorkDetail -> { goLibrary(); true }
             is Screen.Play -> {
                 screen = when (val origin = current.origin) {
                     is PlayOrigin.FromShare -> Screen.Files(origin.hit)
@@ -255,7 +304,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 搜索页是根，没有退路
         return when (current) {
             is Screen.Search, is Screen.Accounts, is Screen.Settings -> false
-            is Screen.Files, is Screen.Drive, is Screen.Play -> true
+            is Screen.Files, is Screen.Drive, is Screen.Play,
+            is Screen.Library, is Screen.WorkDetail -> true
         }
     }
 
@@ -364,6 +414,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             is Screen.Settings -> ROUTE_SETTINGS
             is Screen.Files -> current.hit.shareUrl
             is Screen.Drive -> ROUTE_DRIVE
+            /*
+             * 媒体库和作品详情**不持久化** —— 落盘成空串等于
+             * 「下次启动回搜索页」，那是合理的降级。
+             *
+             * 想恢复成媒体库得存两个路由常量，但它们的意义不大：
+             * 进程被回收后再打开，用户多半是想接着看片，
+             * 而不是回到一张海报墙。
+             */
+            is Screen.Library -> ""
+            is Screen.WorkDetail -> ""
             is Screen.Play -> when (val origin = current.origin) {
                 is PlayOrigin.FromShare -> origin.hit.shareUrl
                 is PlayOrigin.FromDrive -> ROUTE_DRIVE

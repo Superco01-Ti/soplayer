@@ -63,7 +63,6 @@ private val DpTextMain: Color @Composable get() = LocalAppColors.current.textMai
 private val DpTextDim: Color @Composable get() = LocalAppColors.current.textDim
 private val DpDanger: Color @Composable get() = LocalAppColors.current.danger
 private val DpFolder: Color @Composable get() = LocalAppColors.current.warning
-private val DpPlay: Color @Composable get() = LocalAppColors.current.success
 
 private sealed interface DriveState {
     data object Loading : DriveState
@@ -544,11 +543,31 @@ private fun DriveEntryRow(
                     }
                     Box(
                         modifier = Modifier
-                            .background(DpPlay, RoundedCornerShape(6.dp))
+                            .background(DpAccent, RoundedCornerShape(6.dp))
                             .clickable(onClick = onPlay)
                             .padding(horizontal = 14.dp, vertical = 6.dp),
                     ) {
-                        Text("播放", color = Color(0xFF06281A), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        /*
+                         * 主色底 + 白字。
+                         *
+                         * ## 为什么不是绿底黑字
+                         *
+                         * 早先是 `success` 绿底 + `0xFF06281A` 近黑字：
+                         * 深绿配近黑，对比度本来就低，浅色主题下
+                         * （success = 0xFF16A34A）更像一块发暗的脏绿。
+                         *
+                         * 而且全 App 的其他主按钮 —— 搜索页、分享页
+                         * 的「转存」—— 用的都是 accent 主色，只有这里
+                         * 单独一个绿色，没有任何功能含义上的理由。
+                         *
+                         * 统一成 accent：视觉一致，白字在任何主题下都够亮。
+                         */
+                        Text(
+                            "播放",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
                 }
                 else -> Text("无法播放", color = DpTextDim, fontSize = 10.sp)

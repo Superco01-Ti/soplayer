@@ -1,6 +1,8 @@
 package app.quarkcinema
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,7 +70,23 @@ fun SettingsPage(
         }
 
         Column(
-            modifier = Modifier.padding(horizontal = 16.dp),
+            modifier = Modifier
+                .padding(horizontal = 16.dp)
+                /*
+                 * ## 为什么必须能滚（原有缺陷）
+                 *
+                 * 这个 Column 原来是固定的 —— 内容超出屏幕就被裁掉，
+                 * 用户看不到下面的设置项，也没法滚到那里。
+                 *
+                 * 早先没暴露是因为内容刚好一屏放得下。加了「AI 辅助刮削」
+                 * 配置区（展开后有六七个输入项）之后，下半截直接看不见了。
+                 *
+                 * `weight(1f)` 让它占满剩余高度，`verticalScroll` 让内容
+                 * 超出时可以滚 —— 两者缺一不可：只有 scroll 没有 weight，
+                 * Column 会按内容撑高，滚不动。
+                 */
+                .weight(1f)
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             // ------------------------------------------------ 外观
@@ -136,6 +154,10 @@ fun SettingsPage(
             SectionTitle("影视识别（刮削）")
 
             TmdbKeySection(context, colors)
+
+            Spacer(Modifier.height(10.dp))
+
+            AiConfigSection(context, colors)
         }
     }
 }

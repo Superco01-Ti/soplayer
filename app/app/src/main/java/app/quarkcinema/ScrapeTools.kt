@@ -34,7 +34,13 @@ package app.quarkcinema
  * 所以 [Budget] 是硬闸门，用完就停 —— 靠机制不靠提示词自觉。
  */
 class ScrapeTools(
-    private val index: DriveIndex,
+    /**
+     * 网盘映射表。
+     *
+     * 公开给编排层读 —— 它要遍历整棵树来找候选目录。
+     * 但**只读**：编排层不该直接改它，改要走 `proposeGroup` + 用户确认。
+     */
+    val driveIndex: DriveIndex,
     private val tmdb: TmdbClient?,
     private val log: ((String) -> Unit)? = null,
 ) {
@@ -106,7 +112,7 @@ class ScrapeTools(
 
     /** 某目录下的子项。先查映射表，没有再问网盘。 */
     fun listDir(fid: String): ToolResult {
-        val children = index.children(fid)
+        val children = driveIndex.children(fid)
         if (children.isEmpty()) {
             return ToolResult.Err("目录 $fid 没有子项（可能还没同步，或确实是空的）")
         }
@@ -125,8 +131,8 @@ class ScrapeTools(
     /** 全部音视频文件。AI 用它看「这个网盘到底有什么」。 */
     fun allMedia(): ToolResult =
         ToolResult.Ok(
-            index.allMediaFiles().map {
-                mapOf("fid" to it.fid, "name" to it.name, "path" to index.pathOf(it.fid))
+            driveIndex.allMediaFiles().map {
+                mapOf("fid" to it.fid, "name" to it.name, "path" to driveIndex.pathOf(it.fid))
             }
         )
 

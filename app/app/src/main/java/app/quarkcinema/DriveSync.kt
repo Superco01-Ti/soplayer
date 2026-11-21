@@ -36,6 +36,18 @@ import java.util.concurrent.atomic.AtomicInteger
 class DriveSync(
     private val listDir: suspend (String) -> List<DriveEntry>,
     private val index: DriveIndex,
+    /**
+     * 日志出口。
+     *
+     * 默认打到 android.util.Log —— 但那个在 JVM 单测里是空桩，
+     * 调用会抛 `Method w not mocked`。
+     *
+     * 所以留一个可注入的口子：测试里传空实现，
+     * 生产代码用默认值。这比开 `unitTests.returnDefaultValues`
+     * 好 —— 那个开关会把**所有** Android API 的异常变成静默 null，
+     * 测试会假通过。
+     */
+    private val log: (String) -> Unit = { android.util.Log.w("Scrape", it) },
 ) {
 
     /** 同步进度。 */
@@ -86,7 +98,23 @@ class DriveSync(
         var cancelled = false
 
         while (level.isNotEmpty() && depth <= MAX_DEPTH && budget > 0) {
-            val batch = level.take(budget)
+            /*
+             * ## 每层给一个配额，不要一次吃光
+             *
+             * 早先是 `level.take(budget)` —— 问题很隐蔽：
+             *
+             * 第 1 层是根目录的 19 个子目录，budget 600 → 581。
+             * 第 2 层展开这 19 个目录，可能吐出**几百个**子目录，
+             * 一次性把 581 全吃掉 —— 第 3 层一个都轮不到。
+             *
+             * 真机表现：映射表里「来自：云收藏」有节点但**零子项**，
+             * 它下面 58 个视频一个都没拉下来。
+             *
+             * 所以按层切配额：浅层目录价值更高（离视频更近），
+             * 每层最多吃掉剩余预算的一半，保证深层还有机会。
+             */
+            val perLevel = maxOf(MIN_PER_LEVEL, budget / 2)
+            val batch = level.take(minOf(perLevel, budget))
             budget -= batch.size
 
             val next = java.util.Collections.synchronizedList(ArrayList<String>())
@@ -112,7 +140,7 @@ class DriveSync(
                              * 网盘里常有权限不足或已失效的目录 ——
                              * 一个失败就中止的话，用户永远同步不完。
                              */
-                            android.util.Log.w("Scrape", "同步「$fid」失败：${e.message}")
+                            log("同步「$fid」失败：${e.message}")
                             emptyList()
                         }
 
@@ -160,11 +188,24 @@ class DriveSync(
     }
 
     companion object {
-        /** 最多往下几层。真实影视组织很少超过 4 层。 */
-        private const val MAX_DEPTH = 4
+        /**
+         * 最多往下几层。
+         *
+         * 取 5 而不是 4 —— 真实网盘常见 `来源/分类/剧名/季/集` 五层。
+         * 早先取 4 时，`来自：云收藏` 这类散装目录里的视频拉不到。
+         */
+        private const val MAX_DEPTH = 5
 
         /** 最多遍历多少个目录。控住耗时。 */
         private const val MAX_DIRS = 600
+
+        /**
+         * 每层至少处理多少个目录。
+         *
+         * 防止 `budget / 2` 在预算快用完时变成个位数 ——
+         * 那样最后一层只能处理两三个目录，等于白跑。
+         */
+        private const val MIN_PER_LEVEL = 40
 
         /**
          * 并发度。

@@ -87,6 +87,15 @@ fun MediaLibraryPage(
 
     /** 扫描进度。null = 没在扫描。 */
     var scanProgress by remember { mutableStateOf<LibraryScanner.Progress?>(null) }
+
+    /*
+     * 同步进度。
+     *
+     * 扫描前先同步网盘结构（见 startScan），这是那一阶段的进度。
+     * 和 scanProgress 分开是因为两阶段耗时差异大：
+     * 同步几秒，扫描几分钟 —— 混在一个进度条里会让用户以为卡住了。
+     */
+    var syncProgress by remember { mutableStateOf<DriveSync.Progress?>(null) }
     /** 上一次扫描结果。 */
     var scanResult by remember { mutableStateOf<LibraryScanner.Result?>(null) }
 
@@ -166,6 +175,48 @@ fun MediaLibraryPage(
         val svc = viewModel.scrape.serviceOrNull() ?: return
         scanJob = scope.launch {
             scanResult = null
+
+            /*
+             * ① 先同步网盘结构到映射表。
+             *
+             * ## 为什么先做这一步
+             *
+             * 同步只拉目录结构（纯 IO），不碰 TMDB。它有两个作用：
+             *
+             *   1. **快**：几秒到几十秒，用户马上看到「找到 N 个视频」
+             *   2. **给 AI 备料**：AI 需要整棵树才能判断
+             *      「这几个目录是不是同一部剧」
+             *
+             * 同步失败不阻断扫描 —— 只是 AI 少一份材料，
+             * 传统识别照样能跑。
+             */
+            try {
+                val sync = DriveSync(
+                    listDir = { fid -> quark.listDrive(cookie, fid) },
+                    index = scrape.driveIndex,
+                )
+                syncProgress = DriveSync.Progress(0, 0, 0, "正在同步网盘结构…")
+                sync.sync { p -> syncProgress = p }
+                syncProgress = null
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                syncProgress = null
+                scanResult = LibraryScanner.Result(0, 0, 0, cancelled = true)
+                return@launch
+            } catch (e: Exception) {
+                android.util.Log.w("Scrape", "同步网盘失败：${e.message}")
+                syncProgress = null
+            }
+
+            /*
+             * ② 再扫描识别。
+             *
+             * `onProgress` 每处理完一个目录就回调一次，回调里做两件事：
+             *   1. 更新进度条
+             *   2. **重聚合一次** —— 刚识别出的那部剧立刻出现在海报墙上
+             *
+             * 所以扫描过程中用户会看到海报一张张冒出来，而不是等全部
+             * 扫完才 «哗» 地出现一堆。
+             */
             scanProgress = LibraryScanner.Progress(0, 0, "正在扫描目录…", 0)
 
             val scanner = LibraryScanner(
@@ -195,6 +246,7 @@ fun MediaLibraryPage(
                 scanResult = LibraryScanner.Result(0, 0, 0, cancelled = true)
             } finally {
                 scanProgress = null
+                syncProgress = null
                 scanJob = null
                 /*
                  * 扫完补齐元信息。
@@ -203,7 +255,7 @@ fun MediaLibraryPage(
                  * 每条拉完立刻重聚合，海报一张张出现。
                  */
                 val bindings = scrape.store.allSeries()
-        val files = scrape.store.allFiles()
+                val files = scrape.store.allFiles()
                 val missing = scrape.library.missingMeta(bindings, files)
                 if (missing.isNotEmpty()) {
                     metaFilling = true
@@ -264,8 +316,13 @@ fun MediaLibraryPage(
              * 这个动作成本很高（几十次网络请求、几十秒），
              * 用户必须知道自己在触发什么。文字按钮说明成本，
              * 图标只会让人随手一点。
+             *
+             * ## 同步阶段也算「进行中」
+             *
+             * 同步是扫描的前置步骤，那时 scanProgress 还是 null，
+             * 但用户需要能中途停下 —— 所以两个状态都要算。
              */
-            val scanning = scanProgress != null
+            val scanning = scanProgress != null || syncProgress != null
             Text(
                 text = if (scanning) "停止" else "扫描网盘",
                 color = colors.accent,
@@ -284,6 +341,46 @@ fun MediaLibraryPage(
 
             IconButton(onClick = { refreshTick++ }) {
                 Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = colors.textDim)
+            }
+        }
+
+        // ------------------------------------------------ 同步进度
+        /*
+         * 同步阶段单独显示。
+         *
+         * 不和扫描进度混在一起 —— 同步几秒、扫描几分钟，
+         * 混着会让用户看到进度条从 100% 跳回 0%，以为出错了。
+         */
+        syncProgress?.let { p ->
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "正在同步网盘结构…",
+                        color = colors.textDim,
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (p.filesFound > 0) {
+                        Text(
+                            "已发现 ${p.filesFound} 个视频",
+                            color = colors.accent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                androidx.compose.material3.LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().height(3.dp),
+                    color = colors.accent,
+                    trackColor = colors.surfaceHigh,
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = "已遍历 ${p.dirsDone} 个目录",
+                    color = colors.textDim.copy(alpha = 0.7f),
+                    fontSize = 10.sp,
+                )
             }
         }
 

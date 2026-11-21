@@ -151,16 +151,31 @@ fun FilesPage(
     }
 
     /** 转存一个条目。耗时可能几十秒，所以放在协程里且显示进度。 */
-    fun save(listing: DirListing, entry: DriveEntry) {
+    fun save(listing: DirListing, entry: DriveEntry, toPdirFid: String = "0") {
         scope.launch {
             viewModel.savingText = "正在转存「${entry.name.take(18)}」…"
             try {
-                quark.saveToDrive(store.cookie, listing, entry)
+                quark.saveToDrive(store.cookie, listing, entry, toPdirFid)
                 viewModel.markSaved(entry.name)
             } catch (e: Exception) {
                 viewModel.reportError(e.message ?: "转存失败")
             }
         }
+    }
+
+    /*
+     * 待转存的条目 —— 非空时弹出文件夹选择器。
+     *
+     * ## 为什么先弹选择器再转存
+     *
+     * 原先固定往根目录存，转几部剧根目录就成垃圾堆。
+     * 现在点转存先问「存哪」，选完才开始。
+     *
+     * 用单个可空状态而不是「每个条目一个 bool」：同一时刻只可能
+     * 有一个转存在选择位置，多选没有语义。
+     */
+    var pendingSave by remember {
+        mutableStateOf<Pair<DirListing, DriveEntry>?>(null)
     }
 
     Column(
@@ -256,13 +271,32 @@ fun FilesPage(
                                     entry = entry,
                                     isSaved = viewModel.savedNames.contains(entry.name),
                                     onOpenDir = { viewModel.enterDir(entry.fid, entry.name) },
-                                    onSave = { save(current.listing, entry) },
+                                    onSave = { pendingSave = current.listing to entry },
                                 )
                             }
                         }
                     }
                 }
             }
+        }
+
+        /*
+         * 转存位置选择器。
+         *
+         * 弹在内容之上：`pendingSave` 非空才渲染，用户选完文件夹
+         * （或取消）就置空。
+         */
+        pendingSave?.let { (listing, entry) ->
+            FolderPickerSheet(
+                quark = quark,
+                cookie = store.cookie,
+                entryName = entry.name,
+                onPick = { fid, _ ->
+                    pendingSave = null
+                    save(listing, entry, toPdirFid = fid)
+                },
+                onDismiss = { pendingSave = null },
+            )
         }
     }
 }

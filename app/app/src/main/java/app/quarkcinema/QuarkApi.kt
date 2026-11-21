@@ -507,15 +507,22 @@ class QuarkApi(
         cookie: String,
         listing: DirListing,
         entry: DriveEntry,
+        /**
+         * 转存到哪个文件夹的 fid。
+         *
+         * `"0"` 是根目录。默认值保持原行为，但 UI 应该让用户选 ——
+         * 默认往根目录丢，转存几次就变成垃圾堆。
+         */
+        toPdirFid: String = "0",
     ): String = withContext(Dispatchers.IO) {
-        // 1) 转存前快照：根目录全部 fid
-        val before = listRootAll(cookie).map { it.fid }.toHashSet()
+        // 1) 转存前快照：目标目录全部 fid
+        val before = listAll(cookie, toPdirFid).map { it.fid }.toHashSet()
 
         // 2) 提交转存任务
         val body = JSONObject()
             .put("fid_list", JSONArray().put(entry.fid))
             .put("fid_token_list", JSONArray().put(entry.fidToken))
-            .put("to_pdir_fid", "0")
+            .put("to_pdir_fid", toPdirFid)
             .put("pwd_id", listing.pwdId)
             .put("stoken", listing.stoken)
             .put("pdir_fid", "0")
@@ -539,27 +546,29 @@ class QuarkApi(
         val taskId = payload.optJSONObject("data")?.optString("task_id").orEmpty()
         if (taskId.isNotEmpty()) waitTask(cookie, taskId)
 
-        // 4) 转存后 diff：新出现的 fid 就是这次存进去的
-        val after = listRootAll(cookie)
+        // 4) 转存后 diff：目标目录里新出现的 fid 就是这次存进去的
+        val after = listAll(cookie, toPdirFid)
         val added = after.filter { it.fid !in before }
         if (added.isNotEmpty()) return@withContext added.first().name
 
         // 5) 没有新增，但同名条目已在盘里 —— 幂等，算成功
         if (after.any { it.name == entry.name }) return@withContext entry.name
 
-        throw IOException("转存完成但没能在网盘里找到「${entry.name}」")
+        throw IOException("转存完成但没能在目标文件夹里找到「${entry.name}」")
     }
 
     /**
-     * 列出根目录全部条目，自动翻页。
+     * 列出某个目录的全部条目，自动翻页。
      *
      * 为什么必须翻页：`/file/sort` 单页最多 100 条，只查第一页会让
-     * 「查重」在条目多时失效（详见 [saveToDrive] 的注释）。
+     * 目录条目多时「查重」和「diff」双双失效。
      *
      * 用「返回条数 < 每页大小」判断到底，不依赖 `_total` 字段 ——
      * 那个字段在不同接口里含义不完全一致，用实际长度更稳。
+     *
+     * @param pdirFid 目录 fid，`"0"` 是根目录
      */
-    private suspend fun listRootAll(cookie: String): List<DriveEntry> {
+    suspend fun listAll(cookie: String, pdirFid: String = "0"): List<DriveEntry> {
         val all = mutableListOf<DriveEntry>()
 
         for (page in 1..MAX_LIST_PAGES) {
@@ -567,7 +576,7 @@ class QuarkApi(
                 cookie = cookie,
                 path = "/file/sort",
                 query = mapOf(
-                    "pdir_fid" to "0",
+                    "pdir_fid" to pdirFid,
                     "_page" to page.toString(),
                     "_size" to LIST_PAGE_SIZE.toString(),
                     "_fetch_total" to "1",

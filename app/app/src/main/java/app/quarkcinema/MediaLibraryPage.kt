@@ -34,6 +34,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -71,6 +72,7 @@ fun MediaLibraryPage(
     onOpenWork: (MediaLibrary.Work) -> Unit,
 ) {
     val colors = LocalAppColors.current
+    val appContext = androidx.compose.ui.platform.LocalContext.current
 
     /*
      * 组件从 ViewModel 拿，不自己建。
@@ -96,6 +98,21 @@ fun MediaLibraryPage(
      * 同步几秒，扫描几分钟 —— 混在一个进度条里会让用户以为卡住了。
      */
     var syncProgress by remember { mutableStateOf<DriveSync.Progress?>(null) }
+
+    /*
+     * 刮削方式。
+     *
+     * 存在本地 —— 用户选过一次就记住，下次进来还是那种。
+     * 不每次重选：他既然选了 AI，说明认可那种方式。
+     */
+    var mode by remember { mutableStateOf(loadScrapeMode(appContext)) }
+    var showModeSheet by remember { mutableStateOf(false) }
+
+    /* AI 刮削的进度与结果。 */
+    var aiRunning by remember { mutableStateOf(false) }
+    var aiProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var aiMessage by remember { mutableStateOf<String?>(null) }
+    var aiProposals by remember { mutableStateOf<List<ScrapeTools.GroupProposal>>(emptyList()) }
     /** 上一次扫描结果。 */
     var scanResult by remember { mutableStateOf<LibraryScanner.Result?>(null) }
 
@@ -158,6 +175,99 @@ fun MediaLibraryPage(
         metaFilling = false
     }
 
+    suspend fun runNativeScan(svc: ScrapeService) {
+        scanProgress = LibraryScanner.Progress(0, 0, "正在扫描目录…", 0)
+
+        val scanner = LibraryScanner(
+            listDir = { fid -> quark.listDrive(cookie, fid) },
+            scrape = svc,
+            store = scrape.store,
+        )
+
+        try {
+            scanResult = scanner.scanAll { p ->
+                scanProgress = p
+                rebuild()
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            scanResult = LibraryScanner.Result(0, 0, 0, cancelled = true)
+        } catch (e: Exception) {
+            android.util.Log.w("Scrape", "原生扫描失败：${e.message}")
+            scanResult = LibraryScanner.Result(0, 0, 0, cancelled = true)
+        }
+    }
+
+    /**
+     * AI 刮削：映射表 + 模型判断。
+     *
+     * ## 流程
+     *
+     * ```
+     * 映射表 → 分批 → 每批一轮对话 → 提议
+     *                                    ↓
+     *                            用户确认后落库
+     * ```
+     *
+     * ## 为什么提议要用户确认
+     *
+     * AI 会判错。自动应用意味着用户看到莫名其妙的海报，
+     * 而且不知道是哪一步出的错。
+     *
+     * 让他看一眼提议再决定 —— 比事后排查便宜得多。
+     */
+    suspend fun runAiScan(svc: ScrapeService) {
+        val aiConfig = AiConfig(appContext)
+        if (!aiConfig.isReady) {
+            aiMessage = "还没配置 AI，去设置里填一下"
+            return
+        }
+
+        val tmdb = scrape.tmdb
+        if (tmdb == null) {
+            aiMessage = "AI 刮削需要 TMDB 凭证"
+            return
+        }
+
+        aiMessage = null
+        aiRunning = true
+
+        try {
+            val tools = ScrapeTools(
+                driveIndex = scrape.driveIndex,
+                tmdb = tmdb,
+            ).withBudget(ScrapeTools.Budget())
+
+            val orch = AiScrapeOrchestrator(
+                client = AiClient(aiConfig),
+                tools = tools,
+                config = aiConfig,
+            )
+
+            val outcome = orch.run { done, total, note ->
+                aiProgress = done to total
+                aiMessage = note
+            }
+
+            aiProposals = outcome.proposals
+            aiRunning = false
+
+            if (outcome.proposals.isEmpty()) {
+                aiMessage = if (outcome.failedBatches > 0) {
+                    "没得出提议（${outcome.failedBatches} 批出错，检查 API 配置）"
+                } else {
+                    "AI 没找到需要合并的目录 —— 现有识别已经够了"
+                }
+            } else {
+                aiMessage = "AI 提议 ${outcome.proposals.size} 组，确认后应用"
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            aiRunning = false
+            aiMessage = "已取消"
+        } catch (e: Exception) {
+            aiRunning = false
+            aiMessage = "AI 刮削失败：${e.message}"
+        }
+    }
     /**
      * 启动全库扫描。
      *
@@ -173,22 +283,32 @@ fun MediaLibraryPage(
      */
     fun startScan() {
         val svc = viewModel.scrape.serviceOrNull() ?: return
+
+        /*
+         * 记住选择。
+         *
+         * 弹窗里选的时候已经存过一次，这里再存一次是**幂等兜底**：
+         * 将来如果从别处（比如设置页、快捷方式）调 startScan，
+         * 也不会漏记。多写一次 prefs 的成本可以忽略。
+         */
+        saveScrapeMode(appContext, mode)
+
         scanJob = scope.launch {
             scanResult = null
 
             /*
              * ① 先同步网盘结构到映射表。
              *
-             * ## 为什么先做这一步
+             * ## 两种模式都需要
              *
-             * 同步只拉目录结构（纯 IO），不碰 TMDB。它有两个作用：
+             * 原生模式本来不依赖映射表，但同步本身很快（几秒到几十秒），
+             * 而且同步完能让后续的「列目录」走本地缓存 —— 整体更快。
              *
-             *   1. **快**：几秒到几十秒，用户马上看到「找到 N 个视频」
-             *   2. **给 AI 备料**：AI 需要整棵树才能判断
-             *      「这几个目录是不是同一部剧」
+             * AI 模式则**必须**有映射表：AI 要一次看到整棵树才能判断
+             * 「这几个目录是不是同一部剧」，而 API 一次只能列一层。
              *
-             * 同步失败不阻断扫描 —— 只是 AI 少一份材料，
-             * 传统识别照样能跑。
+             * 同步失败不阻断 —— 原生模式照样能跑，AI 模式会退化成
+             * 目录级识别（仍然比什么都不做好）。
              */
             try {
                 val sync = DriveSync(
@@ -208,52 +328,20 @@ fun MediaLibraryPage(
             }
 
             /*
-             * ② 再扫描识别。
-             *
-             * `onProgress` 每处理完一个目录就回调一次，回调里做两件事：
-             *   1. 更新进度条
-             *   2. **重聚合一次** —— 刚识别出的那部剧立刻出现在海报墙上
-             *
-             * 所以扫描过程中用户会看到海报一张张冒出来，而不是等全部
-             * 扫完才 «哗» 地出现一堆。
+             * ② 按模式走不同的识别路径。
              */
-            scanProgress = LibraryScanner.Progress(0, 0, "正在扫描目录…", 0)
+            when (mode) {
+                ScrapeMode.NATIVE -> runNativeScan(svc)
+                ScrapeMode.AI -> runAiScan(svc)
+            }
 
-            val scanner = LibraryScanner(
-                listDir = { fid -> quark.listDrive(cookie, fid) },
-                scrape = svc,
-                store = scrape.store,
-            )
-
+            /*
+             * ③ 补齐元信息（两种模式共用）。
+             *
+             * 识别出的新条目还没有海报 —— 这里统一拉详情。
+             * 每条拉完立刻重聚合，海报一张张出现。
+             */
             try {
-                val result = scanner.scanAll { p ->
-                    scanProgress = p
-                    /*
-                     * 流式：每扫一个就重聚合。
-                     *
-                     * 只在「有变化」时重聚合才划算，但判断「有没有变化」
-                     * 要额外记账 —— 而重聚合是纯内存操作，
-                     * 一百条也用不了几毫秒，直接做更简单。
-                     */
-                    rebuild()
-                }
-                scanResult = result
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                // 用户主动取消，不算错误
-                scanResult = LibraryScanner.Result(0, 0, 0, cancelled = true)
-            } catch (e: Exception) {
-                android.util.Log.w("Scrape", "扫描失败：${e.message}")
-                scanResult = LibraryScanner.Result(0, 0, 0, cancelled = true)
-            } finally {
-                scanProgress = null
-                syncProgress = null
-                scanJob = null
-                /*
-                 * 扫完补齐元信息。
-                 *
-                 * 扫描时识别出的新条目还没有海报 —— 这里统一拉详情。
-                 * 每条拉完立刻重聚合，海报一张张出现。
-                 */
                 val bindings = scrape.store.allSeries()
                 val files = scrape.store.allFiles()
                 val missing = scrape.library.missingMeta(bindings, files)
@@ -266,9 +354,20 @@ fun MediaLibraryPage(
                     }
                     metaFilling = false
                 }
+            } finally {
+                scanProgress = null
+                syncProgress = null
+                scanJob = null
             }
         }
     }
+
+    /**
+     * 原生刮削：规则 + 分数阈值。
+     *
+     * `onProgress` 每处理完一个目录就回调一次，回调里重聚合 ——
+     * 刚识别出的那部剧立刻出现在海报墙上。
+     */
 
     Column(
         modifier = Modifier
@@ -307,15 +406,15 @@ fun MediaLibraryPage(
             }
 
             /*
-             * 扫描按钮。
+             * 刮削按钮。
              *
-             * 扫描中是「停止」，空闲时是「扫描网盘」。
+             * ## 从「扫描网盘」改成「刮削」
              *
-             * ## 为什么不用一个常驻的「+」图标
+             * 早先只有一种方式，按钮就直接叫「扫描网盘」。
+             * 现在有原生和 AI 两种，按钮变成**入口** ——
+             * 点它先选方式，选完再跑。
              *
-             * 这个动作成本很高（几十次网络请求、几十秒），
-             * 用户必须知道自己在触发什么。文字按钮说明成本，
-             * 图标只会让人随手一点。
+             * 这样按钮本身不预设用哪种，避免用户以为只有一个选项。
              *
              * ## 同步阶段也算「进行中」
              *
@@ -324,7 +423,7 @@ fun MediaLibraryPage(
              */
             val scanning = scanProgress != null || syncProgress != null
             Text(
-                text = if (scanning) "停止" else "扫描网盘",
+                text = if (scanning) "停止" else "刮削",
                 color = colors.accent,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -333,15 +432,134 @@ fun MediaLibraryPage(
                         if (scanning) {
                             scanJob?.cancel()
                         } else {
-                            startScan()
+                            showModeSheet = true
                         }
                     }
                     .padding(horizontal = 10.dp, vertical = 6.dp),
             )
 
-            IconButton(onClick = { refreshTick++ }) {
-                Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = colors.textDim)
+            /*
+             * 刷新按钮已移除。
+             *
+             * 它语义不明 —— 用户不知道「刷新」是重新聚合、重新拉详情，
+             * 还是重新扫描网盘。三种动作成本差几个数量级，
+             * 一个图标说不清，容易误触。
+             *
+             * 真需要更新时：换刮削方式重新跑，或者切走再切回来
+             * （`LaunchedEffect(refreshTick)` 会重跑一次聚合）。
+             */
+        }
+
+        // ------------------------------------------------ 方式说明
+        /*
+         * 按钮下方的小字：当前选的是哪种方式 + 一句话说明。
+         *
+         * 不塞进按钮里 —— 说明文字太长会把顶栏撑变形，
+         * 而且用户需要的是「知道自己在用什么」，不是「每次点都读一遍」。
+         */
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = mode.title,
+                color = colors.accent,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = mode.hint,
+                color = colors.textDim,
+                fontSize = 10.sp,
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        // ------------------------------------------------ 方式选择
+        if (showModeSheet) {
+            ScrapeModeSheet(
+                current = mode,
+                colors = colors,
+                /*
+                 * 只记选择，不启动。
+                 *
+                 * 启动由弹窗里的「开始」按钮触发 —— 用户可以先切几下
+                 * 比较两种方式的说明，想好了再点开始。
+                 */
+                onPick = { picked ->
+                    mode = picked
+                    saveScrapeMode(appContext, picked)
+                },
+                onStart = {
+                    showModeSheet = false
+                    startScan()
+                },
+                onDismiss = { showModeSheet = false },
+            )
+        }
+
+        // ------------------------------------------------ AI 状态与提议
+        /*
+         * AI 刮削的结果展示。
+         *
+         * ## 为什么提议要用户确认
+         *
+         * AI 会判错。自动应用意味着用户看到莫名其妙的海报，
+         * 而且不知道是哪一步出的错。让他看一眼提议再决定 ——
+         * 比事后排查便宜得多。
+         */
+        if (aiRunning) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.width(12.dp).height(12.dp),
+                    color = colors.accent,
+                    strokeWidth = 2.dp,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = aiProgress?.let { (d, t) -> "AI 分析中 $d/$t 批" } ?: "AI 分析中…",
+                    color = colors.textDim,
+                    fontSize = 10.sp,
+                )
             }
+        }
+
+        aiMessage?.let { msg ->
+            Text(
+                text = msg,
+                color = colors.textDim,
+                fontSize = 10.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        }
+
+        if (aiProposals.isNotEmpty()) {
+            AiProposalPanel(
+                proposals = aiProposals,
+                colors = colors,
+                onApply = {
+                    /*
+                     * 应用提议：把分组写进映射表。
+                     *
+                     * 注意这仍然只是改**本地映射表** —— 用户网盘
+                     * 一个字节都不动。分组是引用，不是移动。
+                     */
+                    scrape.driveIndex.rebuildGroups(
+                        aiProposals.associate { it.groupName to it.memberFids },
+                        syncedAt = System.currentTimeMillis(),
+                    )
+                    aiMessage = "已应用 ${aiProposals.size} 组"
+                    aiProposals = emptyList()
+                },
+                onDismiss = {
+                    aiProposals = emptyList()
+                    aiMessage = "已忽略这些提议"
+                },
+            )
         }
 
         // ------------------------------------------------ 同步进度
@@ -672,5 +890,305 @@ private fun PosterCard(work: MediaLibrary.Work, onOpen: (MediaLibrary.Work) -> U
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+// ============================================================ 刮削方式
+
+/**
+ * 刮削方式。
+ *
+ * ## 两种的本质区别
+ *
+ * | | 原生 | AI |
+ * |---|---|---|
+ * | 怎么判 | 正则 + 分数阈值 | 模型读目录树后判断 |
+ * | 成本 | 只打 TMDB | TMDB + 模型 token |
+ * | 擅长 | 名字规范、带季集标记 | 混装目录、盗版站污染名 |
+ * | 速度 | 快（几分钟） | 慢（取决于模型） |
+ *
+ * 不是「AI 一定更好」—— 名字本来就规范的资源，原生更快更省。
+ * 所以让用户选，而不是替他想。
+ */
+enum class ScrapeMode(
+    val id: String,
+    val title: String,
+    val hint: String,
+    val detail: String,
+) {
+    NATIVE(
+        id = "native",
+        title = "原生刮削",
+        hint = "按文件名和目录名识别",
+        detail = "用规则解析文件名、搜 TMDB、按分数阈值判定。" +
+            "快、省额度，适合名字规范的资源。",
+    ),
+    AI(
+        id = "ai",
+        title = "AI 刮削",
+        hint = "AI 读目录树后判断",
+        detail = "先同步整个网盘建映射表，再让 AI 比较目录内容后判断。" +
+            "擅长混装目录和带推广词的文件名，但会消耗模型 token。",
+    );
+
+    companion object {
+        fun of(id: String?): ScrapeMode = entries.firstOrNull { it.id == id } ?: NATIVE
+    }
+}
+
+/** 记住用户选的方式。 */
+private fun loadScrapeMode(context: android.content.Context): ScrapeMode {
+    val prefs = context.getSharedPreferences("scrape_mode", android.content.Context.MODE_PRIVATE)
+    return ScrapeMode.of(prefs.getString("mode", null))
+}
+
+private fun saveScrapeMode(context: android.content.Context, mode: ScrapeMode) {
+    context.getSharedPreferences("scrape_mode", android.content.Context.MODE_PRIVATE)
+        .edit()
+        .putString("mode", mode.id)
+        .apply()
+}
+
+/**
+ * 方式选择弹窗。
+ *
+ * ## 为什么用底部弹窗而不是对话框
+ *
+ * 手机上从底部滑出的面板单手够得到，对话框在屏幕中间，
+ * 大屏手机要挪手。而且这个选择不是「危险确认」，
+ * 不需要挡住整个屏幕。
+ */
+@Composable
+private fun ScrapeModeSheet(
+    current: ScrapeMode,
+    colors: AppColors,
+    onPick: (ScrapeMode) -> Unit,
+    onStart: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(
+            usePlatformDefaultWidth = false,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.surface, RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
+                .padding(horizontal = 18.dp, vertical = 18.dp),
+        ) {
+            Text(
+                "选择刮削方式",
+                color = colors.textMain,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "两种方式可以随时切换，已识别的结果不会丢",
+                color = colors.textDim,
+                fontSize = 10.sp,
+            )
+            Spacer(Modifier.height(14.dp))
+
+            ScrapeMode.entries.forEach { m ->
+                val on = m == current
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp)
+                        .background(
+                            if (on) colors.accent.copy(alpha = 0.10f) else colors.surfaceHigh,
+                            RoundedCornerShape(12.dp),
+                        )
+                        .clickable { onPick(m) }
+                        .padding(horizontal = 14.dp, vertical = 13.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = m.title,
+                            color = if (on) colors.accent else colors.textMain,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (on) {
+                            Text(
+                                "当前",
+                                color = colors.accent,
+                                fontSize = 9.sp,
+                                modifier = Modifier
+                                    .background(
+                                        colors.accent.copy(alpha = 0.15f),
+                                        RoundedCornerShape(4.dp),
+                                    )
+                                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = m.detail,
+                        color = colors.textDim,
+                        fontSize = 10.sp,
+                        lineHeight = 15.sp,
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(4.dp))
+            /*
+             * 开始 / 取消。
+             *
+             * 选方式只记选择，启动要显式点「开始」—— 用户可以
+             * 先切几下比较说明，想好了再跑。
+             *
+             * 两个按钮等宽并排，「开始」用主色（这是主要动作），
+             * 「取消」用弱色。
+             */
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "取消",
+                    color = colors.textDim,
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .weight(1f)
+                        .background(colors.surfaceHigh, RoundedCornerShape(10.dp))
+                        .clickable { onDismiss() }
+                        .padding(vertical = 12.dp),
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
+                Text(
+                    text = "开始",
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .weight(1f)
+                        .background(colors.accent, RoundedCornerShape(10.dp))
+                        .clickable { onStart() }
+                        .padding(vertical = 12.dp),
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * AI 提议面板。
+ *
+ * 列出 AI 认为该合并的目录组，让用户确认。
+ *
+ * ## 为什么显示「理由」和「把握度」
+ *
+ * 用户要判断「这条提议对不对」，得知道 AI 凭什么这么想。
+ * 只给结果等于逼他盲信 —— 而 AI 确实会错。
+ *
+ * 把握度低的用不同颜色标出来，提醒重点看。
+ */
+@Composable
+private fun AiProposalPanel(
+    proposals: List<ScrapeTools.GroupProposal>,
+    colors: AppColors,
+    onApply: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .background(colors.surface, RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Text(
+            "AI 提议合并 ${proposals.size} 组",
+            color = colors.textMain,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Spacer(Modifier.height(3.dp))
+        Text(
+            "确认后写入媒体库。你的网盘文件不会被动。",
+            color = colors.textDim,
+            fontSize = 9.sp,
+        )
+        Spacer(Modifier.height(10.dp))
+
+        proposals.take(6).forEach { p ->
+            Row(verticalAlignment = Alignment.Top) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = p.groupName,
+                        color = colors.textMain,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (p.reason.isNotBlank()) {
+                        Text(
+                            text = p.reason,
+                            color = colors.textDim,
+                            fontSize = 9.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "${p.memberFids.size} 目录",
+                    color = colors.textDim,
+                    fontSize = 9.sp,
+                )
+                Spacer(Modifier.width(6.dp))
+                /*
+                 * 把握度。低于 0.6 用警示色 —— 那些最该被人工看一眼。
+                 */
+                Text(
+                    text = "${(p.confidence * 100).toInt()}%",
+                    color = if (p.confidence >= 0.6f) colors.success else colors.warning,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+        }
+
+        if (proposals.size > 6) {
+            Text(
+                "…还有 ${proposals.size - 6} 组",
+                color = colors.textDim,
+                fontSize = 9.sp,
+            )
+            Spacer(Modifier.height(6.dp))
+        }
+
+        Spacer(Modifier.height(4.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                "应用",
+                color = Color.White,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .background(colors.accent, RoundedCornerShape(8.dp))
+                    .clickable { onApply() }
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+            Text(
+                "忽略",
+                color = colors.textDim,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .background(colors.surfaceHigh, RoundedCornerShape(8.dp))
+                    .clickable { onDismiss() }
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+        }
     }
 }

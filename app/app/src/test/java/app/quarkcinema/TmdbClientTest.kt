@@ -20,7 +20,7 @@ import org.junit.Test
 class TmdbClientTest {
 
     /** 造一个不联网的客户端，只用来跑纯逻辑。 */
-    private fun client() = TmdbClient(apiKey = "test-key")
+    private fun client() = TmdbClient(credential = "test-key")
 
     // ============================================================ 解析
 

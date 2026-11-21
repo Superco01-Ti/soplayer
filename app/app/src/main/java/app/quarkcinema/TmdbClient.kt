@@ -41,11 +41,71 @@ import java.util.concurrent.TimeUnit
  * ```
  *
  * 两轮都拿到结果时，按 `original_title` 与文件名的接近程度选。
+ *
+ * ## 两种凭证，一个入口（自动识别）
+ *
+ * TMDB 给两样东西，都能用来认证**同一个账号**，功能等价：
+ *
+ * | 名字 | 形态 | 认证方式 |
+ * |---|---|---|
+ * | API Key (v3 auth) | 32 位十六进制 | `?api_key=xxx` 查询参数 |
+ * | API Read Access Token (v4) | `eyJ` 开头的 JWT | `Authorization: Bearer xxx` 头 |
+ *
+ * **不设两个输入框。** 两个框会让用户以为「两个都要填」，
+ * 而实际上它们是二选一。用户手里通常只有其中一个 ——
+ * TMDB 页面上 v4 token 更显眼，很多人复制的是它。
+ *
+ * 所以按前缀自动判断，用户粘哪个都行。
+ *
+ * 这两种方式都实测验证过（2026-11，同一个账号）：
+ * v3 走查询参数、v4 走 Bearer 头，返回结果完全一致。
  */
 class TmdbClient(
-    private val apiKey: String,
+    /** v3 的 32 位十六进制 key，或 v4 的 `eyJ` 开头 token。两种都接受。 */
+    credential: String,
     private val client: OkHttpClient = defaultClient(),
 ) {
+
+    private val apiKey: String = credential.trim()
+
+    /**
+     * 是不是 v4 的 Bearer token。
+     *
+     * ## 为什么用前缀判断而不是长度
+     *
+     * JWT 是 `header.payload.signature` 三段 base64url，**长度可变**
+     * （payload 里含账号 id、时间戳，长度不固定）。而 v3 key 的长度
+     * 也不保证永远是 32 —— 用长度判断早晚出错。
+     *
+     * `eyJ` 是 base64url 编码的 `{"`（JWT header 的开头必然是
+     * `{"alg":...`），这是 JWT 的稳定特征，不会误判。
+     */
+    private val isV4Token: Boolean = apiKey.startsWith("eyJ")
+
+    /**
+     * 构造一个带认证的请求。
+     *
+     * 两种凭证的认证位置**不同且互斥**：
+     *   · v3 → 查询参数 `api_key`
+     *   · v4 → 请求头 `Authorization: Bearer`
+     *
+     * 不能两个都加：v4 请求里带 `api_key` 参数不会报错，但 TMDB
+     * 会按无效 key 处理，返回 401 —— 那种失败很难从错误信息里
+     * 看出真实原因。
+     */
+    private fun buildRequest(urlBuilder: HttpUrl.Builder): Request {
+        val url: HttpUrl
+        val req = Request.Builder().header("Accept", "application/json")
+
+        if (isV4Token) {
+            url = urlBuilder.build()
+            req.header("Authorization", "Bearer $apiKey")
+        } else {
+            url = urlBuilder.addQueryParameter("api_key", apiKey).build()
+        }
+
+        return req.url(url).get().build()
+    }
 
     // ============================================================ 数据模型
 
@@ -143,13 +203,12 @@ class TmdbClient(
         year: Int?,
         language: String = "zh-CN",
     ): List<Candidate> = withContext(Dispatchers.IO) {
-        val url: HttpUrl = HttpUrl.Builder()
+        val builder = HttpUrl.Builder()
             .scheme("https")
             .host("api.themoviedb.org")
             .addPathSegment("3")
             .addPathSegment("search")
             .addPathSegment(if (tv) "tv" else "movie")
-            .addQueryParameter("api_key", apiKey)
             .addQueryParameter("query", query)
             .addQueryParameter("language", language)
             .addQueryParameter("include_adult", "false")
@@ -161,13 +220,8 @@ class TmdbClient(
                     else addQueryParameter("year", year.toString())
                 }
             }
-            .build()
 
-        val req = Request.Builder()
-            .url(url)
-            .header("Accept", "application/json")
-            .get()
-            .build()
+        val req = buildRequest(builder)
 
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
@@ -323,17 +377,17 @@ class TmdbClient(
      */
     suspend fun tvSeasons(tvId: Int, language: String = "zh-CN"): List<SeasonInfo> =
         withContext(Dispatchers.IO) {
-            val url = HttpUrl.Builder()
+            val builder = HttpUrl.Builder()
                 .scheme("https")
                 .host("api.themoviedb.org")
                 .addPathSegment("3")
                 .addPathSegment("tv")
                 .addPathSegment(tvId.toString())
-                .addQueryParameter("api_key", apiKey)
                 .addQueryParameter("language", language)
-                .build()
 
-            val req = Request.Builder().url(url).header("Accept", "application/json").get().build()
+            // 复用 buildRequest —— 认证方式（v3 参数 / v4 头）在这里统一决定，
+            // 不要每个请求点各写一份，否则加第三种认证时要改 N 处
+            val req = buildRequest(builder)
 
             client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()

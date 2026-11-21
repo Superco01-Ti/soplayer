@@ -40,9 +40,13 @@ class ScrapeConfig(context: Context) {
     private val prefs = context.getSharedPreferences("scrape_config", Context.MODE_PRIVATE)
 
     /**
-     * TMDB API Key（v3 auth）。
+     * TMDB 凭证。
      *
-     * 空串表示还没配置。v3 key 是 32 位十六进制字符串。
+     * 两种都可，自动识别（见 [looksValid]）：
+     *   · API Key (v3)              —— 32 位十六进制
+     *   · API Read Access Token (v4) —— `eyJ` 开头
+     *
+     * 空串表示还没配置。
      */
     var tmdbApiKey: String
         get() = prefs.getString(KEY_TMDB, "").orEmpty()
@@ -52,18 +56,44 @@ class ScrapeConfig(context: Context) {
     val hasTmdbKey: Boolean get() = tmdbApiKey.isNotBlank()
 
     /**
-     * 粗校验 key 的格式。
+     * 粗校验凭证格式。
      *
-     * TMDB 的 v3 key 是 32 位十六进制。也有 v4 的 Bearer token
-     * （JWT 形式，以 `eyJ` 开头），那是另一种认证方式，这里不支持 ——
-     * 只在输入时提示，不阻止保存（万一 TMDB 改了格式，
-     * 硬拦着反而挡住用户）。
+     * TMDB 给**两种**凭证，都能用，功能等价（二选一，不是都要）：
+     *
+     * | 名字 | 形态 |
+     * |---|---|
+     * | API Key (v3 auth) | 32 位十六进制 |
+     * | API Read Access Token (v4) | `eyJ` 开头的 JWT |
+     *
+     * 页面上 v4 token 更显眼，很多人复制的是它 —— 所以两种都收。
+     * 只做粗校验（能挡住明显贴错的东西），不做严格校验：
+     * 太严的话将来格式一变就把用户挡在门外，而真正的错误
+     * 会在第一次请求时明确暴露（401），比在输入框里猜更可靠。
      */
     fun looksValid(key: String): Boolean {
         val k = key.trim()
         if (k.isEmpty()) return false
-        if (k.startsWith("eyJ")) return false // 这是 v4 token，本实现不认
+
+        // v4 Bearer token（JWT）
+        if (k.startsWith("eyJ")) {
+            // 至少三段、总长合理。不解析内容 —— 那是服务器的事
+            return k.length > 100 && k.count { it == '.' } == 2
+        }
+
+        // v3 key：32 位十六进制
         return k.length == 32 && k.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }
+    }
+
+    /** 当前配置是哪种凭证。没配置返回 null。 */
+    fun authKind(): AuthKind? {
+        val k = tmdbApiKey
+        if (k.isBlank()) return null
+        return if (k.startsWith("eyJ")) AuthKind.V4_TOKEN else AuthKind.V3_KEY
+    }
+
+    enum class AuthKind(val label: String) {
+        V3_KEY("API 密钥（v3）"),
+        V4_TOKEN("读访问令牌（v4）"),
     }
 
     private companion object {

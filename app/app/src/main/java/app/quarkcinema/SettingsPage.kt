@@ -176,15 +176,22 @@ private fun TmdbKeySection(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("TMDB API Key", color = colors.textMain, fontSize = 14.sp)
+                Text("TMDB 凭证", color = colors.textMain, fontSize = 14.sp)
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    text = if (configured) {
-                        "已配置 · 刮削功能可用"
-                    } else {
-                        "未配置 · 影视识别不可用（不影响播放）"
+                    text = when {
+                        !configured -> "未配置 · 影视识别不可用（不影响播放）"
+                        else -> {
+                            // 显示识别出的是哪种凭证 —— 让用户确认「我贴对了」
+                            val kind = config.authKind()
+                            "已配置${if (kind != null) "（${kind.label}）" else ""} · 刮削功能可用"
+                        }
                     },
-                    color = if (configured) colors.success else colors.textDim,
+                    color = when {
+                        !configured -> colors.textDim
+                        config.authKind() == null -> colors.warning
+                        else -> colors.success
+                    },
                     fontSize = 11.sp,
                 )
             }
@@ -203,6 +210,22 @@ private fun TmdbKeySection(
             )
         }
 
+        if (!configured && !editing) {
+            Spacer(Modifier.height(8.dp))
+            /*
+             * 明确说「两种都行、二选一」。
+             *
+             * TMDB 页面上有两个东西（API 密钥 / 读访问令牌），
+             * 用户很容易以为要填两个、或者纠结填哪个。
+             * 用一句话消掉这个疑虑，比让人去试更省事。
+             */
+            Text(
+                text = "「API 密钥」或「读访问令牌」任填一个即可，两种都支持",
+                color = colors.textDim.copy(alpha = 0.75f),
+                fontSize = 10.sp,
+            )
+        }
+
         if (editing) {
             Spacer(Modifier.height(12.dp))
 
@@ -218,16 +241,16 @@ private fun TmdbKeySection(
                         key = it
                         error = null
                     },
-                    textStyle = TextStyle(color = colors.textMain, fontSize = 13.sp),
+                    textStyle = TextStyle(color = colors.textMain, fontSize = 12.sp),
                     cursorBrush = SolidColor(colors.accent),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (key.isEmpty()) {
                     Text(
-                        "粘贴 32 位 API Key",
+                        "粘贴 API 密钥（32 位）或读访问令牌（eyJ 开头）",
                         color = colors.textDim.copy(alpha = 0.6f),
-                        fontSize = 13.sp,
+                        fontSize = 11.sp,
                     )
                 }
             }
@@ -251,9 +274,8 @@ private fun TmdbKeySection(
                                     editing = false
                                 }
                                 !config.looksValid(k) -> {
-                                    error = "格式不对：应为 32 位十六进制。" +
-                                        "如果你拿到的是 eyJ 开头的长串，那是 v4 token，" +
-                                        "请在 TMDB 页面改用 API Key (v3 auth)"
+                                    error = "认不出这是哪种凭证：应为 32 位十六进制（API 密钥）" +
+                                        "或 eyJ 开头的长串（读访问令牌）"
                                 }
                                 else -> {
                                     config.tmdbApiKey = k

@@ -42,6 +42,10 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
@@ -51,6 +55,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -172,6 +178,32 @@ fun VlcPlayerScreen(
     var durationMs by remember { mutableLongStateOf(0L) }
     var isPlaying by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
+
+    /*
+     * ## 屏幕锁定
+     *
+     * 主流播放器都有：躺着看的时候怕误触，锁住之后只有解锁按钮能点。
+     *
+     * 两段状态分开存，是因为它们的决定因素不同：
+     *
+     * - `screenLocked` 是**用户意图**，只有点按钮才能改
+     * - `lockHintVisible` 是**提示是否在显示**，3 秒后自动回落
+     *
+     * 锁定时单击屏幕只会让 `lockHintVisible` 亮一下，
+     * 绝不去动 `showControls` —— 那正是锁的意义。
+     */
+    var screenLocked by remember { mutableStateOf(false) }
+    var lockHintVisible by remember { mutableStateOf(false) }
+
+    /*
+     * 提示显示的「第几次」。
+     *
+     * 3 秒自动隐藏用 `LaunchedEffect(lockHintTick)` 驱动：
+     * 用户连续点击时 `lockHintVisible` 一直是 true，改它不触发重组，
+     * 计时不会重置 —— 会让提示提前消失。
+     * 递增这个计数才能让 effect 重启、重新计满 3 秒。
+     */
+    var lockHintTick by remember { mutableIntStateOf(0) }
 
     /**
      * 当前展开的面板 id；null 表示没有面板展开。
@@ -1338,6 +1370,20 @@ fun VlcPlayerScreen(
     }
 
     /*
+     * 锁定后解锁提示 3 秒自动隐藏。
+     *
+     * 和上面控制栏那套是**两套独立计时**：锁定时控制栏根本不出现，
+     * 只有这个圆形按钮会亮 3 秒。用 `lockHintTick` 当 key 而不是
+     * `lockHintVisible` —— 连续点击时后者一直是 true，不会重启计时。
+     */
+    LaunchedEffect(lockHintTick) {
+        if (lockHintVisible) {
+            kotlinx.coroutines.delay(3000)
+            lockHintVisible = false
+        }
+    }
+
+    /*
      * 进度轮询。
      *
      * VLC 的 TimeChanged 事件在部分版本里不按固定频率发，
@@ -1997,6 +2043,44 @@ fun VlcPlayerScreen(
 
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+
+                        /*
+                         * ## 锁定状态：独立处理，一次解决所有误触
+                         *
+                         * 锁屏的意义是「躺着看时碰一下不会出事」。所以锁定后
+                         * 这一段**必须在所有手势判定之前**拦掉，否则：
+                         *
+                         * - 横滑会跳进度
+                         * - 竖滑会改音量/亮度
+                         * - 长按会倍速
+                         * - 双击会跳 ±10 秒
+                         *
+                         * 光把「单击切控制栏」拦掉是不够的 —— 那些动作
+                         * 走的是别的分支。
+                         *
+                         * 这里的做法是：只跟踪位移，抬手时位移够小就算
+                         * 一次点击 → 让解锁提示亮 3 秒，然后结束。
+                         */
+                        if (screenLocked) {
+                            var lockMoved = 0f
+                            var lockLast = down.position
+                            var stillDown = true
+                            while (stillDown) {
+                                val ev = awaitPointerEvent()
+                                val ch = ev.changes.firstOrNull() ?: break
+                                lockMoved += (ch.position - lockLast).getDistance()
+                                lockLast = ch.position
+                                stillDown = ev.changes.any { it.pressed }
+                                // 吃掉事件，别让下层再处理
+                                ev.changes.forEach { it.consume() }
+                            }
+                            if (lockMoved < PlayerConfig.tapSlopPx) {
+                                lockHintVisible = true
+                                lockHintTick++
+                            }
+                            return@awaitEachGesture
+                        }
+
                         var maxPointers = 1
                         var totalMoved = 0f
                         var lastPos = down.position
@@ -2542,6 +2626,64 @@ fun VlcPlayerScreen(
                     maxLines = 1,
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        // ---------------------------------------------------------- 屏幕锁定
+        /*
+         * ## 两个按钮，左右各一个
+         *
+         * 单手横握时左手拇指在左、右手拇指在右。只放一个的话，
+         * 总有一只手要跨过屏幕去够，躺床上用特别别扭。
+         *
+         * ## 为什么是「中间偏上」而不是正中
+         *
+         * 正中是画面主体位置，也是拇指自然停留区，最容易误触。
+         * 往上偏一点既够得着，又不挡人脸。
+         *
+         * ## 显隐规则
+         *
+         * - 未锁定 → 完全跟随控制栏（`showControls`）
+         * - 已锁定 → 只看 `lockHintVisible`，3 秒后自己消失
+         *
+         * 锁定时 `showControls` 恒为 false，所以这时屏幕上除了这两个
+         * 圆按钮什么都没有 —— 这就是「锁定」的体感。
+         */
+        if (isFullscreen) {
+            val lockUiVisible = if (screenLocked) lockHintVisible else showControls
+
+            if (lockUiVisible) {
+                val onLockClick: () -> Unit = {
+                    if (screenLocked) {
+                        // 解锁：控制栏一起回来
+                        screenLocked = false
+                        lockHintVisible = false
+                        showControls = true
+                        android.util.Log.i("VlcPlayer", "解除屏幕锁定")
+                    } else {
+                        // 上锁：收起控制栏，提示亮 3 秒后自动隐藏
+                        screenLocked = true
+                        showControls = false
+                        lockHintVisible = true
+                        lockHintTick++
+                        android.util.Log.i("VlcPlayer", "屏幕已锁定")
+                    }
+                }
+
+                LockButton(
+                    locked = screenLocked,
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .offset(x = 24.dp, y = (-32).dp),
+                    onClick = onLockClick,
+                )
+                LockButton(
+                    locked = screenLocked,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .offset(x = (-24).dp, y = (-32).dp),
+                    onClick = onLockClick,
                 )
             }
         }
@@ -3374,6 +3516,44 @@ private fun DolbyVisionMark(
         )
     }
 }
+
+/**
+ * 屏幕锁定按钮。
+ *
+ * ## 为什么做成圆形半透明而不是普通 IconButton
+ *
+ * 它**浮在画面上**，没有控制栏那条黑底衬着。纯图标在亮场景里会
+ * 完全看不见，所以需要一层 40% 黑的圆底 —— 既保证可读，又不至于
+ * 像控制栏那样挡掉一大片画面。
+ *
+ * ## 两个都调同一个 `onClick`
+ *
+ * 左右两个按钮不是「左锁右解」这种分工，而是**同一个动作的两个
+ * 落点**，方便左右手。所以它们永远同图标、同状态、同行为。
+ */
+@Composable
+private fun LockButton(
+    locked: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .size(44.dp)
+            .clip(CircleShape)
+            .background(Color(0x66000000))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = if (locked) Icons.Filled.Lock else Icons.Filled.LockOpen,
+            contentDescription = if (locked) "解除屏幕锁定" else "锁定屏幕",
+            tint = Color(0xFFE8EDF7),
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
 
 
 

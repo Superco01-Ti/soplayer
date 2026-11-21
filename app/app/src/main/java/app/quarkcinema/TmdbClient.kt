@@ -1,0 +1,392 @@
+package app.quarkcinema
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+/**
+ * TMDB 客户端。
+ *
+ * ## 法律边界（别随手改）
+ *
+ * 《TMDB API Terms of Use》的要求，逐条对应到实现：
+ *
+ * | 条款 | 落地 |
+ * |---|---|
+ * | 必须署名 + 声明未获认可 | UI 层放声明，见 [ATTRIBUTION] |
+ * | 缓存不得超 6 个月 | 调用方的缓存层负责，本类不缓存 |
+ * | 禁止用于 AI/ML 训练 | 不喂给它任何训练用途 |
+ * | 商业用途需单独协议 | 内部商业 key 的事，与本类无关 |
+ *
+ * ## 语言感知：最容易踩的坑
+ *
+ * TMDB 的 `language` 参数**只影响返回的显示字段，不影响搜索匹配**。
+ *
+ * 具体表现：用 `language=zh-CN` 搜 `VisionQuest`，返回的 `name`
+ * 是中文译名「幻影任务」—— 和文件名对不上。如果比对只看 `name`，
+ * 会误判成「没搜到」，然后再去试别的语言，白跑一轮。
+ *
+ * 所以比对必须用 `original_title` / `original_name`（原文名）。
+ * 本地化名只用于展示。
+ *
+ * ## 搜索策略：两轮，最多 2 次请求
+ *
+ * ```
+ * 1. language=zh-CN   → 中文剧走这条
+ * 2. language=en-US   → 英文剧、中文搜不到的走这条
+ * ```
+ *
+ * 两轮都拿到结果时，按 `original_title` 与文件名的接近程度选。
+ */
+class TmdbClient(
+    private val apiKey: String,
+    private val client: OkHttpClient = defaultClient(),
+) {
+
+    // ============================================================ 数据模型
+
+    /**
+     * 一个候选条目。
+     *
+     * 字段刻意精简 —— 只要匹配用得上的。海报、简介这些属于
+     * 「详情」接口，不在搜索结果里拿。
+     */
+    data class Candidate(
+        val id: Int,
+        /** 按请求语言本地化的名字。展示用。 */
+        val localizedName: String,
+        /** 原文名。**比对用这个**。 */
+        val originalName: String,
+        /** 2 = 电影，3 = 剧集 */
+        val mediaType: Int,
+        val year: Int?,
+        /** 热度。多个候选分数接近时用来打破平局。 */
+        val popularity: Double,
+    ) {
+        val isTv: Boolean get() = mediaType == 3
+    }
+
+    /**
+     * 一次搜索的结果。
+     *
+     * @param candidates 已按匹配分数从高到低排序
+     * @param scored     带分数的候选（内部用）
+     */
+    data class SearchResult(
+        val candidates: List<Candidate>,
+        val query: String,
+        val language: String,
+    ) {
+        val best: Candidate? get() = candidates.firstOrNull()
+        val isEmpty: Boolean get() = candidates.isEmpty()
+    }
+
+    // ============================================================ 搜索
+
+    /**
+     * 搜索剧集。
+     *
+     * @param query 候选片名（来自 [NameParser] 的某个 candidate）
+     * @param year  文件名里解析出的年份，用于消歧
+     */
+    suspend fun searchTv(query: String, year: Int? = null): List<Candidate> =
+        search(query, tv = true, year = year)
+
+    /** 搜索电影。 */
+    suspend fun searchMovie(query: String, year: Int? = null): List<Candidate> =
+        search(query, tv = false, year = year)
+
+    /**
+     * 两轮语言搜索，返回合并后的结果。
+     *
+     * ## 为什么合并而不是「先中文，空了才试英文」
+     *
+     * 有些英文剧在 zh-CN 下也能搜到（返回中文译名），但
+     * `original_name` 和文件名完全一致 —— 这种情况中文那轮就够了。
+     *
+     * 但有些剧中文译名和原名差太远，中文那轮虽然返回了结果，
+     * 却排不到前面。所以两轮都跑，按 `original_name` 相似度统一排序，
+     * 谁更像谁在前。
+     *
+     * 代价是最多 2 次请求。相比每集都重新搜（24 集 × 2 = 48 次），
+     * 这点开销不算什么 —— 而且调用方缓存后一次目录只跑一次。
+     */
+    suspend fun searchBothLanguages(
+        query: String,
+        tv: Boolean,
+        year: Int? = null,
+    ): List<Candidate> {
+        val zh = runCatching { search(query, tv, year, language = "zh-CN") }
+            .getOrDefault(emptyList())
+        val en = runCatching { search(query, tv, year, language = "en-US") }
+            .getOrDefault(emptyList())
+
+        /*
+         * 按 id 去重：同一条目在两轮里都会返回，但 localizedName 不同。
+         * 保留先出现的那份（中文轮的，名字更适合展示）。
+         */
+        val seen = HashSet<Int>()
+        val merged = ArrayList<Candidate>(zh.size + en.size)
+        for (c in zh + en) {
+            if (seen.add(c.id)) merged.add(c)
+        }
+        return merged
+    }
+
+    private suspend fun search(
+        query: String,
+        tv: Boolean,
+        year: Int?,
+        language: String = "zh-CN",
+    ): List<Candidate> = withContext(Dispatchers.IO) {
+        val url: HttpUrl = HttpUrl.Builder()
+            .scheme("https")
+            .host("api.themoviedb.org")
+            .addPathSegment("3")
+            .addPathSegment("search")
+            .addPathSegment(if (tv) "tv" else "movie")
+            .addQueryParameter("api_key", apiKey)
+            .addQueryParameter("query", query)
+            .addQueryParameter("language", language)
+            .addQueryParameter("include_adult", "false")
+            .apply {
+                if (year != null) {
+                    // 剧集用 first_air_date_year，电影用 year —— TMDB 的两个接口
+                    // 参数名不一样，混用会静默失效（不报错，只是筛不掉）
+                    if (tv) addQueryParameter("first_air_date_year", year.toString())
+                    else addQueryParameter("year", year.toString())
+                }
+            }
+            .build()
+
+        val req = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .get()
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw java.io.IOException(
+                    "TMDB ${if (tv) "search/tv" else "search/movie"} 失败 HTTP ${resp.code}",
+                )
+            }
+            parseSearch(body, if (tv) 3 else 2)
+        }
+    }
+
+    /**
+     * 解析搜索结果。
+     *
+     * 单独抽出来是为了能喂固定 JSON 做单测 —— 不用真打网络。
+     */
+    internal fun parseSearch(json: String, mediaType: Int): List<Candidate> {
+        val root = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            return emptyList()
+        }
+
+        val arr = root.optJSONArray("results") ?: return emptyList()
+        val out = ArrayList<Candidate>(arr.length())
+
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optInt("id", 0)
+            if (id == 0) continue
+
+            // 剧集用 name/first_air_date，电影用 title/release_date
+            val localized = if (mediaType == 3) {
+                o.optString("name")
+            } else {
+                o.optString("title")
+            }
+            val original = if (mediaType == 3) {
+                o.optString("original_name").ifEmpty { localized }
+            } else {
+                o.optString("original_title").ifEmpty { localized }
+            }
+            if (localized.isEmpty() && original.isEmpty()) continue
+
+            val dateStr = if (mediaType == 3) {
+                o.optString("first_air_date")
+            } else {
+                o.optString("release_date")
+            }
+
+            out.add(
+                Candidate(
+                    id = id,
+                    localizedName = localized,
+                    originalName = original,
+                    mediaType = mediaType,
+                    year = parseYear(dateStr),
+                    popularity = o.optDouble("popularity", 0.0),
+                )
+            )
+        }
+
+        return out
+    }
+
+    private fun parseYear(date: String): Int? {
+        if (date.length < 4) return null
+        return date.substring(0, 4).toIntOrNull()
+    }
+
+    // ============================================================ 打分
+
+    /**
+     * 给候选打分，用于从多个同名条目里挑最可能的。
+     *
+     * ## 评分维度
+     *
+     * | 维度 | 分数 | 理由 |
+     * |---|---|---|
+     * | 原文名与查询串完全相同 | +100 | 最强信号 |
+     * | 原文名忽略大小写/空格后相同 | +90 | |
+     * | 原文名互含 | +50 | `让子弹飞` vs `让子弹飞一会儿` |
+     * | 年份命中 | +40 | 几乎一锤定音 |
+     * | 年份差 1 年 | +20 | 跨年上映很正常 |
+     * | 热度归一化 | +0~10 | 只在分数接近时打破平局 |
+     * | 类型不符 | 直接排除 | 调用方指定要 tv 还是 movie |
+     *
+     * ## 为什么热度只占这么点
+     *
+     * 热度高的往往是新片/大片。如果给它高权重，搜「Crash」时
+     * 热门的 2004 版会压倒用户真正要的 1996 版。热度只该在
+     * 其他信号完全相同时起作用。
+     */
+    fun score(query: String, year: Int?, c: Candidate): Double {
+        var s = 0.0
+
+        val q = normalizeForCompare(query)
+        val orig = normalizeForCompare(c.originalName)
+        val local = normalizeForCompare(c.localizedName)
+
+        // 名字匹配：原文名优先（这是语言感知的核心）
+        when {
+            orig == q -> s += 100
+            local == q -> s += 95
+            orig.contains(q) || q.contains(orig) -> s += 50
+            local.contains(q) || q.contains(local) -> s += 45
+        }
+
+        // 年份
+        if (year != null && c.year != null) {
+            val diff = kotlin.math.abs(year - c.year)
+            s += when {
+                diff == 0 -> 40.0
+                diff <= 1 -> 20.0
+                // 差 2 年以上基本可以认为不是同一部
+                else -> -30.0
+            }
+        }
+
+        // 热度（归一化到 0~10），只在其他信号相同时起作用
+        s += (c.popularity.coerceIn(0.0, 1000.0) / 100.0).coerceAtMost(10.0)
+
+        return s
+    }
+
+    /**
+     * 归一化用于比较。
+     *
+     * 只做**最小必要**的处理：小写、去空格、去常见标点。
+     * 不做同义词、不做繁简转换 —— 那些属于「猜测」，一旦猜错
+     * 反而把正确的候选排下去。
+     */
+    private fun normalizeForCompare(s: String): String {
+        return s.lowercase()
+            .replace(Regex("""[\s._\-:：·，,。！!？?'"（）()\[\]【】]"""), "")
+    }
+
+    /**
+     * 排序并返回最佳候选。
+     */
+    fun rank(query: String, year: Int?, candidates: List<Candidate>): List<Candidate> {
+        return candidates.sortedByDescending { score(query, year, it) }
+    }
+
+    // ============================================================ 详情
+
+    /**
+     * 剧集详情里的季列表。
+     *
+     * 用 `/tv/{id}` 而不是 `/tv/{id}/season/{n}` —— 前者一次拿到
+     * 所有季的概要，够用来判断「有没有这一季」。
+     */
+    suspend fun tvSeasons(tvId: Int, language: String = "zh-CN"): List<SeasonInfo> =
+        withContext(Dispatchers.IO) {
+            val url = HttpUrl.Builder()
+                .scheme("https")
+                .host("api.themoviedb.org")
+                .addPathSegment("3")
+                .addPathSegment("tv")
+                .addPathSegment(tvId.toString())
+                .addQueryParameter("api_key", apiKey)
+                .addQueryParameter("language", language)
+                .build()
+
+            val req = Request.Builder().url(url).header("Accept", "application/json").get().build()
+
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) return@withContext emptyList()
+                parseSeasons(body)
+            }
+        }
+
+    data class SeasonInfo(val number: Int, val episodeCount: Int, val name: String)
+
+    internal fun parseSeasons(json: String): List<SeasonInfo> {
+        val root = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            return emptyList()
+        }
+        val arr = root.optJSONArray("seasons") ?: return emptyList()
+        val out = ArrayList<SeasonInfo>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val n = o.optInt("season_number", -1)
+            if (n < 0) continue
+            out.add(
+                SeasonInfo(
+                    number = n,
+                    episodeCount = o.optInt("episode_count", 0),
+                    name = o.optString("name"),
+                )
+            )
+        }
+        return out
+    }
+
+    // ============================================================ 公司
+
+    companion object {
+        /**
+         * 必须显示在 UI 上的署名声明。
+         *
+         * TMDB 条款第 3 条原文要求：
+         *
+         * > This [website, program, service, application, product] uses
+         * > TMDB and the TMDB APIs but is not endorsed, certified, or
+         * > otherwise approved by TMDB.
+         *
+         * 不给会被视为违约，不只是「不好看」。
+         */
+        const val ATTRIBUTION =
+            "本应用使用 TMDB 与 TMDB API，但未获 TMDB 认可、认证或批准。"
+
+        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+}

@@ -130,6 +130,24 @@ dependencies {
      * 秒级验证。文档里那 4 个真实样本可以直接变成回归用例。
      */
     testImplementation("junit:junit:4.13.2")
+
+    /*
+     * org.json 的 JVM 实现。
+     *
+     * ## 为什么必须有这一行（踩过）
+     *
+     * Android SDK 里的 `org.json` 只是个**桩**：所有方法在 JVM 单测里
+     * 都抛 `RuntimeException: Method ... not mocked`。它只在真机/模拟器
+     * 上有真正实现。
+     *
+     * 于是 `TmdbClient` 的 JSON 解析单测全部失败，而代码本身没错 ——
+     * 报错信息是「not mocked」，不是逻辑错误。
+     *
+     * 加这个依赖后，JVM 单测用的是真正的 JSON 实现，
+     * 和手机上行为一致。这是 AGP 官方推荐的做法（`unitTests.returnDefaultValues`
+     * 那个开关只是把异常变成静默返回 null，更糟 —— 测试会假通过）。
+     */
+    testImplementation("org.json:json:20240303")
 }
 
 

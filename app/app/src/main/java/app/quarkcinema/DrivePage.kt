@@ -193,6 +193,46 @@ fun DrivePage(
     val currentFid = crumbs.lastOrNull()?.first ?: "0"
 
     /*
+     * 刮削。
+     *
+     * ## 识别的是「当前所在目录」而不是「列表里的每一项」
+     *
+     * 这才是降级链第 1 级的正确用法：用户点进「谷雨」这个文件夹，
+     * 我们拿**目录名**去搜 TMDB，认出整部剧，然后把下面每个文件
+     * 标成第几集。
+     *
+     * 如果对列表里每个子目录都去搜一遍，那是 N 次请求，而且识别
+     * 结果也没地方显示（用户还没进去）。
+     *
+     * ## 没配 key 时 service 为 null
+     *
+     * 整个识别区不显示，不发任何请求。**不影响播放**。
+     */
+    val scrapeService = remember(uiContext) {
+        val cfg = ScrapeConfig(uiContext)
+        val svc = ScrapeService.createOrNull(
+            config = cfg,
+            storeDir = java.io.File(uiContext.filesDir, "scrape"),
+            log = { msg -> android.util.Log.w("Scrape", msg) },
+        )
+
+        svc
+    }
+
+    /** 当前目录的识别结果。null = 还没识别过 / 正在识别。 */
+    var scrapeOutcome by remember(currentFid) {
+        mutableStateOf<ScrapeService.Outcome?>(null)
+    }
+
+    /**
+     * 上一次识别时的「文件指纹」（fid + 名字的拼接）。
+     *
+     * 防重复识别用：`state` 进 LaunchedEffect 的 key 之后会因无关
+     * 刷新而重跑，靠这个判断「文件真的有变化吗」。
+     */
+    var scrapeFingerprint by remember(currentFid) { mutableStateOf<String?>(null) }
+
+    /*
      * 扫描用**独立的 scope**，不用 LaunchedEffect 那个。
      *
      * ## 为什么必须分开
@@ -314,6 +354,122 @@ fun DrivePage(
             val snapshot = (state as? DriveState.Ready)?.entries ?: return@launch
             DriveCache.save(uiContext, currentFid, snapshot, mediaMark.toMap())
         }
+    }
+
+    /*
+     * 刮削识别。
+     *
+     * ## key 里必须有 `state`
+     *
+     * 这是一个**真机上才暴露的 bug**：
+     *
+     * 早先 key 只有 `(currentFid, reloadTick, scrapeService)`，然后在
+     * 函数体里 `val ready = state as? DriveState.Ready ?: return`。
+     *
+     * 问题：第一次组合时 `state` 还是 `Loading`（网络请求还没回来），
+     * 于是直接 return —— 而 `state` 不是 key，它从 Loading 变成 Ready
+     * 时这个 effect **不会重跑**。结果：识别一次都没执行过，
+     * 界面上永远没有识别区，日志里一条记录都没有。
+     *
+     * 这类 bug 的隐蔽点在于「代码看着完全正确」—— 逻辑没错，
+     * 是 Compose 的重启条件漏了一项。
+     *
+     * ## 用 `state` 而不是 `readyEntries` 做 key
+     *
+     * `DriveState.Ready` 是 data class，`entries` 相同时 equals 相等，
+     * Compose 不会因「重建了等价对象」而重跑。所以直接用 `state` 安全，
+     * 不用再抽一个派生 key。
+     *
+     * ## 根目录不识别
+     *
+     * fid = "0" 是网盘顶层的一堆分类文件夹，不是某部剧。
+     * 对它搜 TMDB 毫无意义，还白烧一次请求。
+     */
+    LaunchedEffect(currentFid, reloadTick, scrapeService, state) {
+
+        val svc = scrapeService ?: return@LaunchedEffect
+        val crumb = crumbs.lastOrNull() ?: return@LaunchedEffect
+        if (currentFid == "0") return@LaunchedEffect
+
+        val ready = state as? DriveState.Ready ?: return@LaunchedEffect
+
+        /*
+         * 收集要识别的文件。
+         *
+         * ## 先看当前层，不够再往下钻
+         *
+         * 真实资源常常是「剧名目录 / 画质分类目录 / 具体文件」三层：
+         *
+         * ```
+         * 伟大的长征/
+         *   ├── 4K HDR 高码率 60帧/01.mkv
+         *   └── 4K SDR/01.mkv
+         * ```
+         *
+         * 只取当前层会拿到 0 个文件 → 判成「无法识别」。
+         * 而让用户点进去，目录名就变成「4K SDR」了 —— 剧名信息丢了。
+         *
+         * 所以：当前层有音视频就直接用；没有就往下钻一层层的收集。
+         * 这样「剧名在上层、文件在下层」的结构也能正确配对。
+         */
+        val currentFiles = ready.entries
+            .filter { it.isMedia }
+            .map { ScrapeService.FileInput(fid = it.fid, name = it.name) }
+
+        val files: List<ScrapeService.FileInput> = if (currentFiles.isNotEmpty()) {
+            currentFiles
+        } else if (ready.entries.any { it.isDir }) {
+            MediaTreeWalker.collect(currentFid) { fid ->
+                quark.listDrive(store.cookie, fid)
+            }
+        } else {
+            emptyList()
+        }
+
+        /*
+         * 防重复识别。
+         *
+         * `state` 进 key 之后，它从 Ready 变成**另一个** Ready 时
+         * effect 会重跑 —— 比如后台扫描完媒体标记后会 setState 一次。
+         * 那不该导致再查一遍 TMDB（浪费请求，而且识别区会闪一下）。
+         *
+         * 判据：这个目录已经有结果了，且文件集合没变，就跳过。
+         *
+         * 用 fid 集合做比对而不是整个对象：文件名可能被改（重命名），
+         * 那时应该重新识别 —— 所以比的是 fid 序列 + 名字。
+         */
+        val fingerprint = files.joinToString("|") { "${it.fid}:${it.name}" }
+        if (scrapeOutcome != null && scrapeFingerprint == fingerprint) {
+
+            return@LaunchedEffect
+        }
+        scrapeFingerprint = fingerprint
+
+
+        scrapeOutcome = null
+        val outcome = try {
+            svc.scrapeDirectory(
+                ScrapeService.DirInput(
+                    fid = currentFid,
+                    name = crumb.second,
+                    files = files,
+                )
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            /*
+             * 识别失败不该影响看片。
+             *
+             * 网络不通、key 失效、TMDB 挂了 —— 都走这里。
+             * 界面上会显示一句「识别失败」而不是彻底静默 ——
+             * 静默的话用户会以为功能不存在，反复进目录也找不到原因。
+             */
+            android.util.Log.w("Scrape", "识别失败：${e.message}")
+            ScrapeService.Outcome.Failed(e.message ?: "识别失败")
+        }
+        scrapeOutcome = outcome
+
     }
 
     /*
@@ -477,6 +633,20 @@ fun DrivePage(
                         )
 
                         /*
+                         * 识别结果。
+                         *
+                         * 放在统计信息下面、列表上面 —— 用户一进来先看到
+                         * 「这是什么片」，再往下看是第几集。
+                         *
+                         * 顺序上必须是「先有列表再识别」（识别依赖文件列表），
+                         * 所以这里按状态渲染，识别完自动出现，不打断浏览。
+                         */
+                        scrapeOutcome?.let { outcome ->
+                            Spacer(Modifier.height(8.dp))
+                            ScrapeCard(outcome)
+                        }
+
+                        /*
                          * 隐藏提示条。
                          *
                          * 只在真的有东西被藏起来时出现 —— 没有噪音的目录
@@ -524,6 +694,20 @@ fun DrivePage(
                                     entry = entry,
                                     disabled = isHidden(entry),
                                     snapshot = progress[entry.fid],
+                                    /*
+                                     * 集号。
+                                     *
+                                     * 从识别结果里按 fid 反查 —— 识别时
+                                     * `assignEpisodes` 已经算好了每个文件
+                                     * 是第几集，这里只是查表显示。
+                                     *
+                                     * 没识别出来就是 null，行上不显示集号
+                                     * （而不是显示「第 0 集」这种垃圾）。
+                                     */
+                                    episodeLabel = (scrapeOutcome as? ScrapeService.Outcome.Matched)
+                                        ?.episodes
+                                        ?.firstOrNull { it.fileFid == entry.fid }
+                                        ?.let { "第 ${it.episode} 集" },
                                     onOpenDir = { viewModel.enterDir(entry.fid, entry.name) },
                                     onPlay = { onPlay(entry, current.entries) },
                                     /*
@@ -606,6 +790,13 @@ private fun DriveEntryRow(
     disabled: Boolean = false,
     /** 播放进度。null 表示不是视频、或还没看过。 */
     snapshot: PlaySnapshot? = null,
+    /**
+     * 刮削识别出的集号标签，如「第 3 集」。
+     *
+     * null = 没识别出来。**不显示空占位** —— 没识别时说一句
+     * 「第 ? 集」是垃圾信息，宁可什么都不显示。
+     */
+    episodeLabel: String? = null,
     onOpenDir: () -> Unit,
     onPlay: () -> Unit,
     /** 长按重命名。 */
@@ -705,13 +896,42 @@ private fun DriveEntryRow(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (entry.readableSize.isNotEmpty()) {
+                if (entry.readableSize.isNotEmpty() || episodeLabel != null) {
                     Spacer(Modifier.height(2.dp))
-                    Text(
-                        entry.readableSize,
-                        color = DpTextDim.copy(alpha = if (disabled) 0.4f else 1f),
-                        fontSize = 10.sp,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (entry.readableSize.isNotEmpty()) {
+                            Text(
+                                entry.readableSize,
+                                color = DpTextDim.copy(alpha = if (disabled) 0.4f else 1f),
+                                fontSize = 10.sp,
+                            )
+                        }
+                        /*
+                         * 集号。
+                         *
+                         * 和文件大小同一行、放在它前面 —— 集号比体积重要，
+                         * 用户的视线先扫到「第几集」，再看多大。
+                         *
+                         * 用主色小标签而不是纯文字：一眼能看出「这是识别
+                         * 出来的」而不是文件名的一部分。
+                         */
+                        episodeLabel?.let { label ->
+                            if (entry.readableSize.isNotEmpty()) {
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text(
+                                text = label,
+                                color = DpAccent,
+                                fontSize = 10.sp,
+                                modifier = Modifier
+                                    .background(
+                                        DpAccent.copy(alpha = 0.12f),
+                                        RoundedCornerShape(4.dp),
+                                    )
+                                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
                 }
             }
             Spacer(Modifier.width(8.dp))

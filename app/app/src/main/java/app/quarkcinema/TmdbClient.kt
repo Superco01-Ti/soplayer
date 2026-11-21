@@ -180,10 +180,37 @@ class TmdbClient(
         tv: Boolean,
         year: Int? = null,
     ): List<Candidate> {
-        val zh = runCatching { search(query, tv, year, language = "zh-CN") }
-            .getOrDefault(emptyList())
-        val en = runCatching { search(query, tv, year, language = "en-US") }
-            .getOrDefault(emptyList())
+        /*
+         * 两轮搜索都用 runCatching 兜住。
+         *
+         * ## 为什么这里必须留日志（踩过）
+         *
+         * 早先只有 `runCatching { ... }.getOrDefault(emptyList())` ——
+         * 异常被吞得干干净净。真机上表现为「搜索返回 0 条」，
+         * 完全看不出是网络问题、key 问题还是 JSON 解析问题。
+         *
+         * 排查时我在上层加了探针，但上层只能看到「0 条」，
+         * 看不到原因 —— 白花了两轮编译装机。
+         *
+         * 所以失败必须留痕，哪怕调用方不关心。
+         */
+        val zh = try {
+            search(query, tv, year, language = "zh-CN")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("Scrape", "TMDB zh-CN 搜索「$query」失败：${e.message}")
+            emptyList()
+        }
+
+        val en = try {
+            search(query, tv, year, language = "en-US")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("Scrape", "TMDB en-US 搜索「$query」失败：${e.message}")
+            emptyList()
+        }
 
         /*
          * 按 id 去重：同一条目在两轮里都会返回，但 localizedName 不同。

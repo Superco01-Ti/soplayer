@@ -42,6 +42,63 @@ class ScrapeService(
     private val store: ScrapeStore,
 ) {
 
+    companion object {
+        /**
+         * 逐集识别时探测几个文件。
+         *
+         * 3 个足够：同一部剧的集名高度相似，2 个指向同一条目就能定。
+         * 24 集全探是 24 次请求，完全没必要。
+         */
+        private const val PROBE_COUNT = 3
+
+        /**
+         * 按配置造一个 Service；**没配 key 时返回 null**。
+         *
+         * ## 为什么用 null 而不是「返回一个空实现的 Service」
+         *
+         * 空实现会让调用方写出「调了但什么都没发生」的代码 ——
+         * 那种代码看着能跑，实际什么都不做，排查时最难。
+         *
+         * 返回 null 逼调用方显式处理「刮削没开」这个状态
+         * （不显示识别区、不发请求），意图清楚。
+         *
+         * ## 为什么工厂放这里
+         *
+         * 「有没有 key / 用 v3 还是 v4」是凭证层的事，不该散到 UI。
+         * 收在 companion 里，UI 只问一句「能不能用」。
+         */
+        fun createOrNull(
+            config: ScrapeConfig,
+            storeDir: java.io.File,
+            log: ((String) -> Unit)? = null,
+        ): ScrapeService? {
+            val key = config.tmdbApiKey
+            if (key.isBlank()) return null
+
+            val tmdb = TmdbClient(key)
+            return ScrapeService(
+                search = { query, tv, year ->
+                    /*
+                     * 走两轮语言搜索。
+                     *
+                     * 单轮（只有 zh-CN）会漏掉「中文译名与文件名差太远」的情况：
+                     * 比如文件名是 `VisionQuest`，zh-CN 返回 `幻视任务` ——
+                     * 靠 original_name 能命中，但有些冷门条目中文轮压根搜不到。
+                     */
+                    val raw = tmdb.searchBothLanguages(query, tv, year)
+                    /*
+                     * 排序在 Service 层做（它有自己的 score/rank 实现），
+                     * 这里只返回原始候选。但 TmdbClient 也有一份排序 ——
+                     * 那份是给直接调用方用的，两条路径共用同一套打分规则，
+                     * 见两个类里各自的 score()。
+                     */
+                    raw
+                },
+                store = ScrapeStore(storeDir, log),
+            )
+        }
+    }
+
     // ============================================================ 输入输出
 
     /** 一个待识别的媒体文件。 */
@@ -232,12 +289,13 @@ class ScrapeService(
             input.files.any { NameParser.parseFile(it.name).hasEpisodeMark }
 
         for (query in parsed.candidates) {
+
             val found = try {
                 search(query, tv, parsed.year)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // 一次查询失败不该让整个识别失败，换下一个候选继续
+                android.util.Log.w("Scrape", "搜索「$query」异常：${e.message}")
                 continue
             }
             if (found.isEmpty()) continue
@@ -555,15 +613,5 @@ class ScrapeService(
             first >= 95 -> Confidence.MEDIUM
             else -> Confidence.LOW
         }
-    }
-
-    private companion object {
-        /**
-         * 逐集识别时探测几个文件。
-         *
-         * 3 个足够：同一部剧的集名高度相似，2 个指向同一条目就能定。
-         * 24 集全探是 24 次请求，完全没必要。
-         */
-        const val PROBE_COUNT = 3
     }
 }

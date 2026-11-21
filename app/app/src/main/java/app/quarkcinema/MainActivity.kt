@@ -598,6 +598,8 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
 
                 is Screen.Library -> MediaLibraryPage(
                     viewModel = viewModel,
+                    quark = quark,
+                    cookie = store.cookie,
                     onBack = { viewModel.onBackPressed() },
                     onOpenWork = { viewModel.goWorkDetail(it) },
                 )

@@ -191,12 +191,47 @@ class MediaLibrary(
 
         for ((tmdbId, sources) in grouped) {
             /*
-             * 元信息拿不到就跳过 —— 没有标题海报的卡片放出来只是噪音。
+             * 元信息拿不到时**先放进去**，用占位标题。
              *
-             * 用 metaStale：过期了也照用，聚合页不该因为缓存过期空一半。
-             * 刷新是异步的事，见 refreshMissingMeta。
+             * ## 早先这里是 `?: continue`，被真机打了脸
+             *
+             * 扫描时进度显示「已识别 6 部」，海报墙却只有 3 张 ——
+             * 因为另外 3 部刚识别出来，元信息（海报/标题）还没拉到，
+             * 被这里直接跳过了。
+             *
+             * 用户看到的是：进度条说识别了 6 部，墙上只有 3 部。
+             * 会以为丢数据。
+             *
+             * 正确做法是**先占位、后补图**：标题用绑定表里存的名字
+             * （识别时就有），海报先空着，等详情拉回来自然显示。
+             *
+             * 占位标题从来源里取 —— 那些都是用户网盘里的真实目录名，
+             * 比「未知」有用得多。
              */
-            val m = metaStale(tmdbId) ?: continue
+            val m = metaStale(tmdbId) ?: Meta(
+                tmdbId = tmdbId,
+                mediaType = sources.first().let { s ->
+                    // 用绑定里带的类型；拿不到就当剧集（最常见）
+                    bindings.firstOrNull { it.dirFid == s.dirFid }?.mediaType ?: 3
+                },
+                title = sources.first().dirName.ifBlank { "未识别 $tmdbId" },
+                originalTitle = "",
+                overview = "",
+                posterPath = null,
+                backdropPath = null,
+                year = null,
+                voteAverage = 0.0,
+                episodeCount = null,
+                seasonCount = null,
+                /*
+                 * cachedAt = 0 是关键标记：表示「这是占位，
+                 * 还没真正拉过详情」。missingMeta 靠 metaCache
+                 * 有没有键来判断，所以占位不能写进缓存 ——
+                 * 这里只是临时对象，不 putMeta。
+                 */
+                cachedAt = 0L,
+            )
+
             val work = Work(meta = m, sources = sources.sortedByDescending { it.episodeCount })
             when (m.mediaType) {
                 2 -> movies.add(work)

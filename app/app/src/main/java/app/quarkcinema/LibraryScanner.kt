@@ -1,0 +1,409 @@
+package app.quarkcinema
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
+/**
+ * 全库扫描：把网盘里所有「看起来像影视」的目录一次识别完。
+ *
+ * ## 为什么需要它（真实缺口）
+ *
+ * 原来的设计是「用户进目录 → 识别 → 写入绑定表」，媒体库只是绑定表的
+ * 投影。听起来没问题，但实测暴露：
+ *
+ * ```
+ * 用户网盘「来自：分享」下有 41 个文件夹，
+ * 其中至少 7 个是影视剧。
+ *
+ * 旧逻辑 = 用户要手动点 7 次才能让媒体库有 7 部片。
+ * ```
+ *
+ * Master 的原话：「只识别出了两部剧吗，我记得可不只这些」——
+ * 不是识别不准，是**根本没触发识别**。
+ *
+ * 媒体库的前提是「一次扫描，全部入库」，不是「走一步算一步」。
+ *
+ * ## 扫描策略
+ *
+ * ```
+ * 遍历网盘目录树（限深度、限数量）
+ *   ↓
+ * 对每个候选目录：
+ *   · 只看名字像不像影视（跳过明显是文档/备份/工具的）
+ *   · 名字像 + 里面有音视频 → 送去识别
+ *   ↓
+ * 识别成功 → 写入绑定表 → 媒体库自动出现
+ * ```
+ *
+ * ## 为什么先做「名字预筛」
+ *
+ * 网盘里 80% 的目录是噪音（`我的备份`、`文档工具`、`夸克快传`）。
+ * 每个都去查 TMDB 是浪费配额 —— 而 TMDB 免费额度并不宽裕。
+ *
+ * 预筛只看名字和结构，不发网络请求，成本几乎为零。
+ *
+ * ## 为什么必须可中断
+ *
+ * 一次全扫可能要几十次 TMDB 请求，几十秒到几分钟。
+ * 用户随时可能想退出。所以用 `onProgress` 回报进度，
+ * 靠协程取消来中断 —— 已写入的绑定保留，不浪费。
+ */
+class LibraryScanner(
+    private val listDir: suspend (String) -> List<DriveEntry>,
+    private val scrape: ScrapeService,
+    private val store: ScrapeStore,
+) {
+
+    /** 扫描进度。 */
+    data class Progress(
+        val scanned: Int,
+        val total: Int,
+        val currentName: String,
+        /** 已识别成功的数量。 */
+        val matched: Int,
+    ) {
+        val fraction: Float
+            get() = if (total <= 0) 0f else (scanned.toFloat() / total).coerceIn(0f, 1f)
+    }
+
+    /** 扫描结果。 */
+    data class Result(
+        val scanned: Int,
+        val matched: Int,
+        val skipped: Int,
+        val cancelled: Boolean,
+    )
+
+    /**
+     * 扫描整个网盘。
+     *
+     * @param onProgress 每处理一个目录回调一次，UI 用它更新进度
+     */
+    suspend fun scanAll(
+        onProgress: suspend (Progress) -> Unit = {},
+    ): Result = withContext(Dispatchers.IO) {
+        var scanned = 0
+        var matched = 0
+        var skipped = 0
+        var cancelled = false
+
+        // ① 找出所有候选目录
+        val candidates = collectCandidates()
+        val total = candidates.size
+
+        for ((fid, name) in candidates) {
+            /*
+             * 检查取消。
+             *
+             * `ensureActive()` 会抛 CancellationException —— 这是对的：
+             * 让它向上传播，调用方（协程作用域）自然知道被取消了。
+             * 已写入的绑定保留，不浪费已经花掉的请求。
+             */
+            try {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            } catch (e: CancellationException) {
+                cancelled = true
+                break
+            }
+
+            onProgress(Progress(scanned, total, name, matched))
+
+            /*
+             * 已经有绑定的目录跳过。
+             *
+             * 这是「增量扫描」：第二次点扫描只处理新增的，
+             * 不是从头再来一遍。
+             *
+             * 但要检查名字 —— 用户改名后旧绑定作废（那正是
+             * 「改名后重刮」的机制）。
+             */
+            val existing = store.loadSeries(fid)
+            if (existing != null && existing.dirName == name) {
+                scanned++
+                if (existing.tmdbId > 0) matched++
+                continue
+            }
+
+            val files = try {
+                listDir(fid)
+                    .filter { it.isMedia }
+                    .map { ScrapeService.FileInput(fid = it.fid, name = it.name) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 单个目录读失败不该让整个扫描停下来
+                skipped++
+                scanned++
+                continue
+            }
+
+            /*
+             * 目录里没直接文件时往下找一层。
+             *
+             * 真实结构：`剧名/4K SDR/01.mkv`。这一层全是子目录，
+             * 直接判「没有文件」会漏掉整部剧。
+             */
+            val deepFiles = if (files.isEmpty()) {
+                try {
+                    MediaTreeWalker.collect(fid) { f -> listDir(f) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    emptyList()
+                }
+            } else {
+                files
+            }
+
+            if (deepFiles.isEmpty()) {
+                skipped++
+                scanned++
+                continue
+            }
+
+            val outcome = try {
+                scrape.scrapeDirectory(
+                    ScrapeService.DirInput(fid = fid, name = name, files = deepFiles),
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // TMDB 挂了不该让整个扫描失败，记一笔跳过继续
+                android.util.Log.w("Scrape", "扫描「$name」失败：${e.message}")
+                null
+            }
+
+            scanned++
+            when (outcome) {
+                is ScrapeService.Outcome.Matched -> matched++
+                else -> skipped++
+            }
+        }
+
+        Result(scanned = scanned, matched = matched, skipped = skipped, cancelled = cancelled)
+    }
+
+    /**
+     * 找出候选目录。
+     *
+     * ## 广度优先，限深限量
+     *
+     * 网盘可能是几千个目录。全遍历会：
+     *   · 把夸克接口打急
+     *   · 让用户等很久
+     *
+     * 所以限 [MAX_DEPTH] 层、[MAX_DIRS] 个目录。
+     * 真实的影视组织很少超过 3 层（`来源/剧名/季/集`）。
+     */
+    private suspend fun collectCandidates(): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>()
+        var level = listOf("0")
+        var depth = 0
+        var budget = MAX_DIRS
+
+        while (level.isNotEmpty() && depth <= MAX_DEPTH && budget > 0) {
+            val batch = level.take(budget)
+            budget -= batch.size
+
+            val next = ArrayList<String>()
+            for (fid in batch) {
+                val children = try {
+                    listDir(fid)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    continue
+                }
+
+                for (c in children) {
+                    if (!c.isDir) continue
+
+                    /*
+                     * 名字预筛。
+                     *
+                     * 通过 → 当候选，同时**继续往下找**（可能还有子层）
+                     * 不通过 → 仍往下找（`我的备份/电影/xxx` 这种）
+                     *
+                     * 所以预筛只决定「要不要当候选」，不决定「要不要
+                     * 往下走」—— 后者用 [isPromisingContainer] 单独判，
+                     * 否则会漏掉整棵子树。
+                     */
+                    if (looksLikeMedia(c.name)) {
+                        out.add(c.fid to c.name)
+                    }
+                    if (isPromisingContainer(c.name)) {
+                        next.add(c.fid)
+                    }
+                }
+            }
+            level = next
+            depth++
+        }
+
+        return out
+    }
+
+    companion object {
+        /** 最多往下几层。真实的影视组织通常不超过 3 层。 */
+        private const val MAX_DEPTH = 3
+
+        /** 最多遍历多少个目录。控住请求量。 */
+        private const val MAX_DIRS = 120
+
+        /**
+         * 这个名字像不像影视目录。
+         *
+         * ## 正向特征（命中任一即通过）
+         *
+         *   · 有年份：`(2024)` `2024`
+         *   · 有季集标记：`S01` `第一季`
+         *   · 有画质标记：`1080p` `4K` `HDR`
+         *   · 纯中文短名（2-20 字，且不是通用词）—— 国产剧常见
+         *
+         * ## 反向特征（命中任一即排除）
+         *
+         * 文档、备份、工具、系统目录 —— 这些占了网盘一大半。
+         */
+        internal fun looksLikeMedia(rawName: String): Boolean {
+            val name = rawName.trim()
+            if (name.isEmpty()) return false
+
+            // 先排除明显不是影视的
+            if (isDefinitelyNotMedia(name)) return false
+
+            // 有季集/画质/年份标记 → 几乎肯定是
+            /*
+             * ## 为什么这里必须写成单行
+             *
+             * 早先用 `"""..."""` 三引号分多行写，为了让正则可读。
+             * 但三引号**保留换行和缩进** —— 于是正则里混进了
+             * `\n` 和一堆空格，`|` 分隔的备选全被污染：
+             *
+             * ```
+             * """(?:S\d{1,2}E\d{1,3}|
+             *    \b(?:19|20)\d{2}\b)"""
+             * ```
+             *
+             * 展开后是 `(?:S\d{1,2}E\d{1,3}|\n   \b(?:19|20)\d{2}\b)`，
+             * 前半段能匹配，后半段几乎永远匹配不到 —— 表现为
+             * 「带年份的目录判不出来」。
+             *
+             * 8 个测试同时失败就是这么来的。改成单行拼接。
+             */
+            val strongPatterns = listOf(
+                """S\d{1,2}E\d{1,3}""",
+                """\bS\d{1,2}\b""",
+                """第\s*\d+\s*[集季话]""",
+                """\b(?:19|20)\d{2}\b""",
+                """\b(?:2160|1080|720|480)p\b""",
+                """\b[48]K\b""",
+                """Blu-?Ray""",
+                """WEB-?DL""",
+                """\bHDR\b""",
+                """REMUX""",
+                """\bHEVC\b""",
+                """\bx26[45]\b""",
+            )
+            if (strongPatterns.any { Regex(it, RegexOption.IGNORE_CASE).containsMatchIn(name) }) {
+                return true
+            }
+
+            /*
+             * 兜底：名字有实质内容就当候选。
+             *
+             * ## 为什么需要这条（两次误判换来的）
+             *
+             * 前两版只认「有明显标记」或「纯中文短名」，结果：
+             *
+             *   · `Her`、`The Silent Storm` 这类纯英文片名全被判死
+             *   · `期-S` 这种中文 + 符号的也过不了
+             *
+             * 而 `来自：分享`（装着一堆子目录的容器）反倒因为
+             * 「含中文」被当成候选，进去白查一次 TMDB。
+             *
+             * ## 正确的判断逻辑应该是
+             *
+             * **目录名说不准里面装什么。** 「云收藏」可能全是电影，
+             * 「来自：分享」可能全是子目录。靠名字猜必然出错。
+             *
+             * 所以只排除**确定不可能**装媒体的（壁纸/备份/文档工具，
+             * 见 [isDefinitelyNotMedia]），其余一律当候选，让识别
+             * 自己判断 —— 识别不出来只是浪费一次请求，
+             * 而误排除是用户永远看不到那部片。
+             *
+             * 长度 >= 2 且含至少一个字母或中日韩字符，就算有实质内容。
+             * 纯符号、纯数字的跳过。
+             */
+            val hasMeaningfulChar = name.any {
+                it in 'a'..'z' || it in 'A'..'Z' || it in '\u4e00'..'\u9fff'
+            }
+            if (hasMeaningfulChar && name.length >= 2) return true
+
+            return false
+        }
+
+        /** 不该往下走的目录（省请求）。 */
+        internal fun isPromisingContainer(rawName: String): Boolean {
+            val name = rawName.trim()
+            if (name.isEmpty()) return false
+            if (isDefinitelyNotMedia(name)) return false
+            return true
+        }
+
+        /**
+         * 明确不属于影视的目录名。
+         *
+         * ## 这份名单来自真机观察
+         *
+         * 本机网盘根目录 17 个文件夹里，14 个是这类噪音：
+         *
+         * ```
+         * YunX临时转存 / 三方打开预览 / 夸克上传文件 / 夸克云解压
+         * 夸克快传 / 夸克精选壁纸 / 我的备份 / 文件 / 文件还原
+         * 文档工具 / 来自：BT磁力链下载 / 来自：OpenClaw
+         * 来自：云收藏 / 私货
+         * ```
+         *
+         * 漏掉一个的代价是多发一堆请求；多排除一个的代价是
+         * 漏掉一部片。所以宁可少排除 —— 只排明显不可能的。
+         */
+        internal fun isDefinitelyNotMedia(name: String): Boolean {
+            val lower = name.lowercase()
+
+            val banned = listOf(
+                // 系统/平台目录
+                "临时转存", "三方打开", "上传文件", "云解压", "快传",
+                "精选壁纸", "文件还原", "文档工具", "回收站",
+                /*
+                 * 相册放的是照片，不是影视。
+                 *
+                 * 但「相册」这两个字要小心：它只该匹配到照片目录。
+                 * 目前没有「XX相册」当剧名的，先排除。
+                 */
+                "相册",
+                // 备份/同步
+                "我的备份", "备份", "backup", "同步", "sync",
+                // 下载/传输
+                "bt磁力", "磁力链", "openclaw", "download",
+                // 明显的内容类型
+                "壁纸", "图片", "照片", "文档", "资料", "课件",
+                "法考", "考研", "题库", "笔记", "简历",
+            )
+            if (banned.any { lower.contains(it) }) return true
+
+            /*
+             * 纯英文单字且很短（`img`、`ab`）—— 不是片名。
+             *
+             * 阈值取 3：`Her`(3) 是真片名要留，`ab`(2) 不是。
+             * 3~4 的交给后续识别判断 —— 识别失败会进 NeedsRename，
+             * 不占媒体库。
+             */
+            val letters = name.count { it in 'a'..'z' || it in 'A'..'Z' }
+            if (letters == name.length && name.length < 3) return true
+
+            return false
+        }
+    }
+}

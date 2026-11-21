@@ -178,24 +178,49 @@ class MediaLibraryTest {
     }
 
     @Test
-    fun `缺元信息的作品不显示`() {
+    fun `缺元信息的作品先占位显示 不丢数据`() {
         /*
-         * 有绑定但没拉到 TMDB 详情 → 跳过。
-         * 没标题没海报的卡片放出来只是噪音。
+         * ## 这条断言被真机纠正过
          *
-         * 这不是丢数据：missingMeta 会告诉调用方要去补哪些。
+         * 早先的行为是「没元信息就跳过」，测试也这么写的。
+         * 扫描时真机打脸：进度显示「已识别 6 部」，海报墙只有 3 张。
+         *
+         * 用户视角就是丢数据。
+         *
+         * 改成先占位（标题用网盘目录名），等详情拉回来再补海报。
          */
         val (lib, _) = library()
         // 故意不 putMeta
 
-        val catalog = lib.buildCatalog(listOf(binding("d1", "谷雨", 100)))
-        assertEquals("没有元信息不该显示", 0, catalog.tvShows.size)
+        val catalog = lib.buildCatalog(
+            listOf(binding("d1", "谷雨", 100)),
+        )
+        assertEquals("占位也要显示出来", 1, catalog.tvShows.size)
+        assertEquals("标题用目录名", "谷雨", catalog.tvShows[0].title)
+        assertNull("但海报是空的", catalog.tvShows[0].meta.posterUrl)
 
-        // 但应该报出缺什么
+        // 并且要能报出缺什么，好让调用方去补
         val missing = lib.missingMeta(listOf(binding("d1", "谷雨", 100)))
         assertEquals(1, missing.size)
         assertEquals(100, missing[0].first)
         assertEquals(3, missing[0].second)
+    }
+
+    @Test
+    fun `占位不写入元信息缓存`() {
+        /*
+         * 占位对象的 cachedAt = 0，不能进 metaCache ——
+         * 否则 missingMeta 会认为「已经拉过了」，永远不去补详情。
+         */
+        val (lib, _) = library()
+        lib.buildCatalog(listOf(binding("d1", "谷雨", 100)))
+
+        assertNull("占位不该进缓存", lib.metaStale(100))
+        assertEquals(
+            "仍然报缺",
+            1,
+            lib.missingMeta(listOf(binding("d1", "谷雨", 100))).size,
+        )
     }
 
     @Test

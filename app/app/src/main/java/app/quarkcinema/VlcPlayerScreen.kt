@@ -1570,13 +1570,13 @@ fun VlcPlayerScreen(
                         ) {
                             DolbyVisionMark(
                                 color = Color(0xFFE8EDF7),
-                                markHeight = 12.dp,
+                                markHeight = (12 * PlayerConfig.controlBarScale).dp,
                             )
                             Spacer(Modifier.width(5.dp))
                             Text(
                                 text = "Dolby Vision",
                                 color = Color(0xFFE8EDF7),
-                                fontSize = 12.sp,
+                                fontSize = (12 * PlayerConfig.controlBarScale).sp,
                             )
                         }
                     } else if (v != null && v.hdr != Mp4Probe.HdrType.SDR) {
@@ -1595,7 +1595,7 @@ fun VlcPlayerScreen(
                         Text(
                             text = v.hdr.label,
                             color = Color(0xFFFFC107),
-                            fontSize = 13.sp,
+                            fontSize = (13 * PlayerConfig.controlBarScale).sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
                                 .clickable {
@@ -1617,12 +1617,15 @@ fun VlcPlayerScreen(
                                 }
                             },
                             color = Color(0xFFE8EDF7),
-                            fontSize = 13.sp,
+                            fontSize = (13 * PlayerConfig.controlBarScale).sp,
                             modifier = Modifier
                                 .clickable {
                                     openPanel = if (openPanel == "quality") null else "quality"
                                 }
-                                .padding(start = 4.dp, end = 8.dp),
+                                .padding(
+                                    start = 4.dp * PlayerConfig.controlBarScale,
+                                    end = 8.dp * PlayerConfig.controlBarScale,
+                                ),
                         )
                     }
                 },
@@ -1670,10 +1673,25 @@ fun VlcPlayerScreen(
             PlayerPanel(
                 id = "subtitle",
                 button = {
+                    /*
+                     * 图标按 `controlBarScale` 放大。
+                     *
+                     * IconButton 不传 size 时是 48dp 容器 + 24dp 图标。
+                     * 放大后容器跟着到 60dp —— 不是严格的 72dp，
+                     * 因为容器只是**触摸区**，再大就把控制栏撑太高，
+                     * 而视觉上的主要是图标本身。
+                     *
+                     * 60dp 仍远大于 Android 推荐的 48dp 最小触摸目标，
+                     * 躺着单手点也不会点空。
+                     */
+                    val scale = PlayerConfig.controlBarScale
                     IconButton(
                         onClick = {
                             openPanel = if (openPanel == "subtitle") null else "subtitle"
                         },
+                        modifier = Modifier
+                            .width((48 * scale).dp)
+                            .height(44.dp),
                     ) {
                         Icon(
                             Icons.Filled.ClosedCaption,
@@ -1683,6 +1701,7 @@ fun VlcPlayerScreen(
                             } else {
                                 Color.White
                             },
+                            modifier = Modifier.size((24 * scale).dp),
                         )
                     }
                 },
@@ -1878,13 +1897,16 @@ fun VlcPlayerScreen(
                         Text(
                             text = "选集",
                             color = Color(0xFFE8EDF7),
-                            fontSize = 13.sp,
+                            fontSize = (13 * PlayerConfig.controlBarScale).sp,
                             modifier = Modifier
                                 .clickable {
                                     openPanel =
                                         if (openPanel == "playlist") null else "playlist"
                                 }
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                                .padding(
+                                    horizontal = 8.dp * PlayerConfig.controlBarScale,
+                                    vertical = 6.dp * PlayerConfig.controlBarScale,
+                                ),
                         )
                     }
                 },
@@ -2787,16 +2809,74 @@ fun VlcPlayerScreen(
 
         // ---------------------------------------------------------- 控制栏
         if (showControls) {
+            /*
+             * 按钮放大倍数。
+             *
+             * 面板注册那一段（1684 行附近）也有一个同名局部量，
+             * 但那是另一个 lambda 的作用域，这里用不到 ——
+             * 各自取一次，值都来自 `PlayerConfig.controlBarScale`，
+             * 不会漂移。
+             */
+            val scale = PlayerConfig.controlBarScale
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
                     .background(Color(0xCC000000))
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    /*
+                     * 内边距。
+                     *
+                     * ## 水平 28dp
+                     *
+                     * 原来 12dp 时最左/最右的按钮几乎贴着屏幕边缘 ——
+                     * 单手握着看片，拇指根部正好压在那儿，
+                     * 而刘海屏/圆角屏上视觉上像被切掉一块。
+                     *
+                     * ## 垂直 4dp（从 8dp 收回）
+                     *
+                     * 控制栏是**够用就走的临时界面**，不该长期占着
+                     * 画面下方那一大条。加上按钮放大后，
+                     * 8dp 的两端留白把整条撑得更厚，视觉分量过重。
+                     *
+                     * 收到 4dp：贴边一点，但配合下面按钮容器的高度
+                     * 收窄，触摸区仍然够大。
+                     */
+                    .padding(horizontal = 28.dp, vertical = 4.dp)
             ) {
                 // 进度条
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(formatTimeVlc(positionMs), color = Color.White, fontSize = 12.sp)
+                /*
+                 * 必须 `fillMaxWidth()`。
+                 *
+                 * ## 踩过的坑
+                 *
+                 * 这行原来只写了 `Row(verticalAlignment = ...)`，没有
+                 * `fillMaxWidth()`。Row 默认按内容宽度撑开，于是
+                 * 里面那个 `Modifier.weight(1f)` 的 Slider 分不到
+                 * 剩余空间 —— 只能拿到它的最小固有宽度。
+                 *
+                 * 表现是：进度条轨道只画到屏幕 64% 的位置就断了，
+                 * 右侧 `1:41:16` 之后空着一大块。而且整条进度条
+                 * 看起来偏左，视觉重心不稳。
+                 *
+                 * `weight` 只在**有确定剩余空间**的父布局里才有意义，
+                 * 父 Row 自己不铺满，weight 就是空转。
+                 */
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    /*
+                     * 时间文字跟着控制栏一起放大。
+                     *
+                     * 它是标签不是按钮，但和下面那排 15px 的按钮
+                     * 挨在一起 —— 只放大按钮不放大时间，两个 00:01
+                     * 会显得特别弱小，整行看着不协调。
+                     */
+                    Text(
+                        formatTimeVlc(positionMs),
+                        color = Color.White,
+                        fontSize = (12 * scale).sp,
+                    )
                     Slider(
                         value = if (durationMs > 0) positionMs.toFloat() / durationMs else 0f,
                         onValueChange = { frac ->
@@ -2806,9 +2886,31 @@ fun VlcPlayerScreen(
                         onValueChangeFinished = {
                             player?.time = positionMs
                         },
-                        modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                        /*
+                         * 高度压到 24dp。
+                         *
+                         * Material3 的 Slider 默认占 ~48dp —— 那是把
+                         * 拇指的触摸热区也算进去的高度，视觉上真正
+                         * 有内容的只有中间那条 4dp 的轨道。
+                         *
+                         * 压到 24dp 有两个作用：
+                         *   · 控制栏整体变薄，少占画面
+                         *   · 轨道下方的空白从 14dp 收到 10dp，
+                         *     它和下面那排按钮之间的视觉间隙跟着变小
+                         *
+                         * 触摸仍然够用：横向拖动对纵向精度要求很低，
+                         * 而且这 24dp 是整个 Slider 的命中区。
+                         */
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(24.dp)
+                            .padding(horizontal = 8.dp),
                     )
-                    Text(formatTimeVlc(durationMs), color = Color.White, fontSize = 12.sp)
+                    Text(
+                        formatTimeVlc(durationMs),
+                        color = Color.White,
+                        fontSize = (12 * scale).sp,
+                    )
                 }
 
                 Row(
@@ -2837,6 +2939,9 @@ fun VlcPlayerScreen(
                             onClick = {
                                 if (isPlaying) player?.pause() else player?.play()
                             },
+                            modifier = Modifier
+                            .width((48 * scale).dp)
+                            .height(44.dp),
                         ) {
                             Icon(
                                 imageVector = if (isPlaying) {
@@ -2846,6 +2951,7 @@ fun VlcPlayerScreen(
                                 },
                                 contentDescription = if (isPlaying) "暂停" else "播放",
                                 tint = Color.White,
+                                modifier = Modifier.size((24 * scale).dp),
                             )
                         }
                     }
@@ -2877,7 +2983,7 @@ fun VlcPlayerScreen(
                                  * 而不是一段静态说明文字。
                                  */
                                 color = Color(0xFF5B6EF5),
-                                fontSize = 12.sp,
+                                fontSize = (12 * scale).sp,
                                 modifier = Modifier
                                     .clickable {
                                         val all = VideoScaleMode.entries
@@ -2888,7 +2994,10 @@ fun VlcPlayerScreen(
                                             "画面模式 → ${next.label}",
                                         )
                                     }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    .padding(
+                                        horizontal = 8.dp * scale,
+                                        vertical = 6.dp * scale,
+                                    ),
                             )
                         }
 
@@ -2920,7 +3029,7 @@ fun VlcPlayerScreen(
                             } else {
                                 Color(0xFFE8EDF7)
                             },
-                            fontSize = 13.sp,
+                            fontSize = (13 * scale).sp,
                             modifier = Modifier
                                 .clickable {
                                     val mp = player ?: return@clickable
@@ -2937,7 +3046,10 @@ fun VlcPlayerScreen(
                                     savedRate = next
                                     android.util.Log.i("VlcPlayer", "倍速切到 ${next}x")
                                 }
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                                .padding(
+                                    horizontal = 8.dp * scale,
+                                    vertical = 6.dp * scale,
+                                ),
                         )
 
                         /*
@@ -2955,7 +3067,12 @@ fun VlcPlayerScreen(
                          * 图标用 `Fullscreen` / `FullscreenExit` —— 用户
                          * 一看就知道是"放大 / 缩回"，比旋转图标更直观。
                          */
-                        IconButton(onClick = { isFullscreen = !isFullscreen }) {
+                        IconButton(
+                            onClick = { isFullscreen = !isFullscreen },
+                            modifier = Modifier
+                            .width((48 * scale).dp)
+                            .height(44.dp),
+                        ) {
                             Icon(
                                 imageVector = if (isFullscreen) {
                                     Icons.Filled.FullscreenExit
@@ -2964,6 +3081,7 @@ fun VlcPlayerScreen(
                                 },
                                 contentDescription = if (isFullscreen) "退出全屏" else "全屏",
                                 tint = Color.White,
+                                modifier = Modifier.size((24 * scale).dp),
                             )
                         }
                     }

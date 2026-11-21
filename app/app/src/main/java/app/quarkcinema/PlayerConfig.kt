@@ -1,6 +1,7 @@
 package app.quarkcinema
 
 import android.content.Context
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -75,7 +76,69 @@ object PlayerConfig {
 
         const val panelBgAlpha = 0xA6
         const val panelMaxWidthDp = 340f
+
+        /*
+         * 控制栏缩放的基准与夹持范围。
+         *
+         * 基准 315dp 是怎么来的：这台机器短边 394dp 时，
+         * 手工把倍数调到 1.25 刚好 —— 394 / 1.25 ≈ 315。
+         * 于是「主流大屏 → 1.25」这条锚点被保住了，
+         * 小屏按比例降、平板按比例升。
+         *
+         * 夹持范围不能省：
+         *   · 下限 0.9 —— 再小按钮就低于可读阈值了，
+         *     小屏宁可挤一点也别让人看不清
+         *   · 上限 1.5 —— 平板横屏短边能到 600dp，
+         *     算出来 1.9，那会让一排按钮大到像老人机
+         */
+        const val controlBarBaseShortSideDp = 315f
+        const val controlBarScaleMin = 0.9f
+        const val controlBarScaleMax = 1.5f
     }
+
+    /**
+     * 控制栏缩放。
+     *
+     * ## 为什么不能写死一个倍数
+     *
+     * 一开始写的是固定 `1.25f`。那是在我这台机器上调出来的 ——
+     * 1280×2772 @ 520dpi，折合 **394×853 dp**，横屏高度只有 394dp。
+     *
+     * 换成别的机器这个数就不对了：
+     *
+     * | 设备 | 短边 dp | 固定 1.25 时按钮占比 |
+     * |---|---|---|
+     * | 5.5 寸小屏 | ~320 | 偏大，挤 |
+     * | 6.8 寸主流大屏 | ~394 | 合适 |
+     * | 8 寸平板横屏 | ~600 | 偏小，要凑近看 |
+     *
+     * `dp` 已经吸收了像素密度（48dp 在任何手机上物理大小一致），
+     * 但它吸收不了**屏幕整体尺寸**。同样 48dp，在 5.5 寸屏上占
+     * 七分之一高，在 8 寸平板上只占十分之一 —— 后者就是「显得小」。
+     *
+     * 要推向市场，必须按屏幕算。
+     *
+     * ## 算法
+     *
+     * ```
+     * scale = 屏幕短边dp / 基准短边dp
+     * ```
+     *
+     * 短边取 `min(宽, 高)`，在横屏时就是高度 —— 而控制栏正是
+     * 贴着屏幕底部横铺的一条，它的「合适大小」由横屏高度决定。
+     *
+     * [controlBarBaseShortSideDp] = 315dp，令主流大屏（394dp）
+     * 恰好落在 1.25 —— 也就是在这台机器上调好的那个值。
+     *
+     * 上下夹住：小屏不至于缩到看不清，平板/折叠屏不至于大到失控。
+     */
+    val controlBarScale: Float
+        @Composable get() {
+            val cfg = androidx.compose.ui.platform.LocalConfiguration.current
+            val shortSide = minOf(cfg.screenWidthDp, cfg.screenHeightDp).toFloat()
+            return (shortSide / D.controlBarBaseShortSideDp)
+                .coerceIn(D.controlBarScaleMin, D.controlBarScaleMax)
+        }
 
     // ------------------------------------------------------------ 字幕
 

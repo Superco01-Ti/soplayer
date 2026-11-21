@@ -219,11 +219,33 @@ sealed interface SearchState {
 /**
  * 当前在哪一页。
  *
- * `Play` 里带 `from` 是刻意的：从播放页返回应该回到**来源页**
+ * ## 两层结构
+ *
+ * ```
+ * 底部 Tab（有导航栏）       子页（没有导航栏）
+ * ─────────────────────      ────────────────────
+ * Search    搜索              Files   分享文件列表
+ * Accounts  我的网盘          Drive   网盘目录浏览
+ * Settings  设置              Play    播放器
+ * ```
+ *
+ * 根页之间切换靠底部导航，不走返回栈；子页返回回到它们的入口。
+ *
+ * `Play` 里带 `origin` 是刻意的：从播放页返回应该回到**来源页**
  * （搜索流程回文件列表，网盘流程回网盘），而不是一路跳回搜索。
  */
 sealed interface Screen {
+    // ---------------------------------------------------- 底部 Tab 根页
+
     data object Search : Screen
+
+    /** 我的网盘：账号总览，点进去才到 [Drive]。 */
+    data object Accounts : Screen
+
+    data object Settings : Screen
+
+    // ---------------------------------------------------- 子页
+
     data class Files(val hit: SearchHit) : Screen
     data object Drive : Screen
 
@@ -234,6 +256,14 @@ sealed interface Screen {
         val origin: PlayOrigin,
     ) : Screen
 }
+
+/**
+ * 是不是底部导航的三个根页。
+ *
+ * 根页才显示导航栏；进到子页（目录、文件、播放器）时让内容占满。
+ */
+val Screen.isTabRoot: Boolean
+    get() = this is Screen.Search || this is Screen.Accounts || this is Screen.Settings
 
 /** 播放页的来源，用于决定返回目标。 */
 sealed interface PlayOrigin {

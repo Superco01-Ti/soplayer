@@ -84,6 +84,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         persistRoute()
     }
 
+    /** 切到「我的网盘」账号总览（底部 Tab 之一）。 */
+    fun goAccounts() {
+        clearCrumbs()
+        screen = Screen.Accounts
+        persistRoute()
+    }
+
+    /** 切到设置页（底部 Tab 之一）。 */
+    fun goSettings() {
+        clearCrumbs()
+        screen = Screen.Settings
+        persistRoute()
+    }
+
     fun goFiles(hit: SearchHit) {
         clearCrumbs()
         screen = Screen.Files(hit)
@@ -167,9 +181,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         // ② 再退页面
         return when (current) {
-            is Screen.Search -> false
+            // 三个 Tab 根页之间靠底部导航切换，返回键不该拦截
+            is Screen.Search, is Screen.Accounts, is Screen.Settings -> false
             is Screen.Files -> { goSearch(); true }
-            is Screen.Drive -> { goSearch(); true }
+            /*
+             * 网盘目录浏览的上一级是「我的网盘」账号页（它才是入口），
+             * 不是搜索页 —— 用户是从账号卡点进来的，退出去该回到那里。
+             */
+            is Screen.Drive -> { goAccounts(); true }
             is Screen.Play -> {
                 screen = when (val origin = current.origin) {
                     is PlayOrigin.FromShare -> Screen.Files(origin.hit)
@@ -206,7 +225,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         // 搜索页是根，没有退路
         return when (current) {
-            is Screen.Search -> false
+            is Screen.Search, is Screen.Accounts, is Screen.Settings -> false
             is Screen.Files, is Screen.Drive, is Screen.Play -> true
         }
     }
@@ -275,6 +294,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
          */
         val route = NavSnapshot.load(app)
         when (route) {
+            ROUTE_ACCOUNTS -> screen = Screen.Accounts
+            ROUTE_SETTINGS -> screen = Screen.Settings
             ROUTE_DRIVE -> screen = Screen.Drive
             else -> if (route != null) {
                 snapshot.hits.firstOrNull { it.shareUrl == route }?.let {
@@ -288,6 +309,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun persistRoute() {
         val route = when (val current = screen) {
             is Screen.Search -> ""
+            is Screen.Accounts -> ROUTE_ACCOUNTS
+            is Screen.Settings -> ROUTE_SETTINGS
             is Screen.Files -> current.hit.shareUrl
             is Screen.Drive -> ROUTE_DRIVE
             is Screen.Play -> when (val origin = current.origin) {
@@ -381,6 +404,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         /** 路由哨兵：表示上次停在「我的网盘」。 */
         const val ROUTE_DRIVE = "__drive__"
+
+        /** 路由哨兵：上次停在「我的网盘」账号总览（底部 Tab）。 */
+        const val ROUTE_ACCOUNTS = "__accounts__"
+
+        /** 路由哨兵：上次停在「设置」（底部 Tab）。 */
+        const val ROUTE_SETTINGS = "__settings__"
     }
 }
 

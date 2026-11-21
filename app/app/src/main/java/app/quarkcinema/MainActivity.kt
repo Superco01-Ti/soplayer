@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -53,14 +54,28 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val Bg = Color(0xFF0B0E14)
-private val Card = Color(0xFF161B26)
-private val Accent = Color(0xFF5B6EF5)
-private val TextMain = Color(0xFFE8EDF7)
-private val TextDim = Color(0xFF8A93A6)
-private val Warn = Color(0xFFFFB020)
-private val Danger = Color(0xFFFF6B6B)
-private val Ok = Color(0xFF3DD68C)
+/*
+ * 配色一律从主题读，不写死。
+ *
+ * ## 为什么用 @Composable getter 而不是字段
+ *
+ * 这些名字在 SearchPage 里被引用了二十多处。全改成 `colors.xxx`
+ * 是一次大面积无意义 diff，还容易漏一处就留下一个写死的深色。
+ *
+ * 定义成 `@Composable get()` 之后调用点一个字都不用动：
+ * 读 `TextMain` 时进组合、拿当前主题的值。换主题整棵树重组，
+ * 颜色自然跟着换。
+ *
+ * 前提是只在 composable 上下文里读 —— 本文件确实如此。
+ */
+private val Bg: Color @Composable get() = LocalAppColors.current.bg
+private val Card: Color @Composable get() = LocalAppColors.current.surface
+private val Accent: Color @Composable get() = LocalAppColors.current.accent
+private val TextMain: Color @Composable get() = LocalAppColors.current.textMain
+private val TextDim: Color @Composable get() = LocalAppColors.current.textDim
+private val Warn: Color @Composable get() = LocalAppColors.current.warning
+private val Danger: Color @Composable get() = LocalAppColors.current.danger
+private val Ok: Color @Composable get() = LocalAppColors.current.success
 
 class MainActivity : ComponentActivity() {
 
@@ -120,9 +135,25 @@ class MainActivity : ComponentActivity() {
         }
 
         enableEdgeToEdge()
+        // 主题是长期偏好，启动时读一次
+        AppTheme.load(this)
         setContent {
-            Surface(modifier = Modifier.fillMaxSize(), color = Bg) {
-                AppRoot(viewModel = viewModel, initialKeyword = initialKeyword)
+            /*
+             * 主题包裹。
+             *
+             * `LocalAppColors` 用 staticCompositionLocalOf 提供，
+             * 换主题时整棵树重组一次 —— 这正是我们要的效果，
+             * 而 static 版本比 dynamic 版本在这个场景下更省。
+             */
+            val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
+            val colors = AppTheme.resolve(systemDark)
+
+            androidx.compose.runtime.CompositionLocalProvider(
+                LocalAppColors provides colors,
+            ) {
+                Surface(modifier = Modifier.fillMaxSize(), color = colors.bg) {
+                    AppRoot(viewModel = viewModel, initialKeyword = initialKeyword)
+                }
             }
         }
     }
@@ -333,109 +364,185 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
     }
 
 
-    when (val current = viewModel.screen) {
-        is Screen.Search -> SearchPage(
-            keyword = viewModel.keyword,
-            onKeywordChange = { viewModel.updateKeyword(it) },
-            onSearch = { runSearch() },
-            state = viewModel.searchState,
-            store = store,
-            sessionVersion = sessionVersion,
-            // 未登录时点这条会直接拉起登录 —— 用户不需要知道 cookie 是什么
-            onLogin = launchLogin,
-            onLogout = {
-                store.clear()
-                sessionVersion += 1
-            },
-            transientError = transientError,
-            onOpenHit = { hit ->
-                if (!store.hasCookie) {
-                    transientError = "请先登录夸克网盘"
-                    launchLogin()
-                } else {
-                    viewModel.goFiles(hit)
-                }
-            },
-            onOpenDrive = {
-                if (!store.hasCookie) {
-                    transientError = "请先登录夸克网盘"
-                    launchLogin()
-                } else {
-                    viewModel.goDrive()
-                }
-            },
-            cacheBytes = cacheBytes,
-            cacheInfo = cacheInfo,
-            onClearCache = {
-                scope.launch {
-                    busyText = "正在清理播放缓存…"
-                    try {
-                        /*
-                         * 在 IO 线程做 —— deleteRecursively 可能几 GB，
-                         * 主线程做会卡住界面几百毫秒到几秒。
-                         */
-                        val freed = withContext(Dispatchers.IO) { PlayCache.clear(context) }
-                        cacheBytes = PlayCache.usedBytes(context)
-                        busyText = null
-                        transientError = if (freed > 0) {
-                            "已清理 ${PlayCache.formatSize(freed)} 播放缓存"
+    /*
+     * 页面容器。
+     *
+     * ## 为什么底部导航放在这里而不是每个页面自己画
+     *
+     * 根页（搜索/网盘/设置）要带导航栏，子页（目录/文件/播放器）
+     * 不能带 —— 集中在一处分发，判断一次就够了。
+     * 让每个页面自己关心「我该不该有导航栏」是重复且容易漏的。
+     */
+    Column(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.weight(1f)) {
+            when (val current = viewModel.screen) {
+                is Screen.Search -> SearchPage(
+                    keyword = viewModel.keyword,
+                    onKeywordChange = { viewModel.updateKeyword(it) },
+                    onSearch = { runSearch() },
+                    state = viewModel.searchState,
+                    store = store,
+                    sessionVersion = sessionVersion,
+                    // 未登录时点这条会直接拉起登录 —— 用户不需要知道 cookie 是什么
+                    onLogin = launchLogin,
+                    onLogout = {
+                        store.clear()
+                        sessionVersion += 1
+                    },
+                    transientError = transientError,
+                    onOpenHit = { hit ->
+                        if (!store.hasCookie) {
+                            transientError = "请先登录夸克网盘"
+                            launchLogin()
                         } else {
-                            "播放缓存本来就是空的"
+                            viewModel.goFiles(hit)
                         }
-                    } catch (e: Exception) {
-                        busyText = null
-                        transientError = "清理失败：${e.message}"
+                    },
+                    onOpenDrive = {
+                        if (!store.hasCookie) {
+                            transientError = "请先登录夸克网盘"
+                            launchLogin()
+                        } else {
+                            viewModel.goDrive()
+                        }
+                    },
+                    cacheBytes = cacheBytes,
+                    cacheInfo = cacheInfo,
+                    onClearCache = {
+                        scope.launch {
+                            busyText = "正在清理播放缓存…"
+                            try {
+                                /*
+                                 * 在 IO 线程做 —— deleteRecursively 可能几 GB，
+                                 * 主线程做会卡住界面几百毫秒到几秒。
+                                 */
+                                val freed = withContext(Dispatchers.IO) { PlayCache.clear(context) }
+                                cacheBytes = PlayCache.usedBytes(context)
+                                busyText = null
+                                transientError = if (freed > 0) {
+                                    "已清理 ${PlayCache.formatSize(freed)} 播放缓存"
+                                } else {
+                                    "播放缓存本来就是空的"
+                                }
+                            } catch (e: Exception) {
+                                busyText = null
+                                transientError = "清理失败：${e.message}"
+                            }
+                        }
+                    },
+                )
+
+                /*
+                 * 「我的网盘」账号总览。
+                 *
+                 * 未登录时点夸克卡 → 拉起登录；已登录点进去 → 目录浏览。
+                 * 未接入的盘给一句提示，不假装能用。
+                 */
+                is Screen.Accounts -> AccountsPage(
+                    store = store,
+                    sessionVersion = sessionVersion,
+                    onLogin = launchLogin,
+                    onLogout = {
+                        store.clear()
+                        sessionVersion += 1
+                    },
+                    onOpenDrive = { viewModel.goDrive() },
+                    onUnsupported = { provider ->
+                        transientError = "${provider.label}还没接入，暂时只能用夸克"
+                    },
+                )
+
+                is Screen.Settings -> SettingsPage(
+                    cacheBytes = cacheBytes,
+                    cacheCapacity = PlayCache.capacityBytes(context),
+                    onClearCache = {
+                        scope.launch {
+                            busyText = "正在清理播放缓存…"
+                            try {
+                                val freed = withContext(Dispatchers.IO) { PlayCache.clear(context) }
+                                cacheBytes = PlayCache.usedBytes(context)
+                                busyText = null
+                                transientError = if (freed > 0) {
+                                    "已清理 ${PlayCache.formatSize(freed)} 播放缓存"
+                                } else {
+                                    "播放缓存本来就是空的"
+                                }
+                            } catch (e: Exception) {
+                                busyText = null
+                                transientError = "清理失败：${e.message}"
+                            }
+                        }
+                    },
+                )
+
+                is Screen.Files -> FilesPage(
+                    hit = current.hit,
+                    quark = quark,
+                    store = store,
+                    viewModel = viewModel,
+                    // 返回到搜索页：保留结果，不重搜
+                    onBack = { viewModel.goSearch() },
+                )
+
+                is Screen.Drive -> DrivePage(
+                    quark = quark,
+                    store = store,
+                    viewModel = viewModel,
+                    /* 上一级是账号总览，不是搜索页 —— 用户是从账号卡点进来的 */
+                    onBack = { viewModel.goAccounts() },
+                    onPlay = { entry, siblings ->
+                        scope.launch {
+                            playVideo(
+                                fid = entry.fid,
+                                siblings = siblings,
+                                displayName = entry.name,
+                            )
+                        }
+                    },
+                )
+
+                is Screen.Play -> VlcPlayerScreen(
+                    session = current.session,
+                    displayName = current.title,
+                    onBack = { viewModel.onBackPressed() },
+                    api = quark,
+                    /*
+                     * 切集。
+                     *
+                     * 复用 `playVideo` —— 它已经做全了「取会话 + 找字幕 + 进播放页」。
+                     * 不传 siblings：换集后目录可能不同（跨季），让它自己查更保险；
+                     * 而且这一步本来就要等网络，多一次列目录不额外拖慢体感。
+                     *
+                     * 起一个独立协程：`onPickEpisode` 是普通回调，
+                     * 不能直接 suspend。
+                     */
+                    onPickEpisode = { fid, name ->
+                        scope.launch {
+                            playVideo(fid = fid, siblings = null, displayName = name)
+                        }
+                    },
+                )
+            }
+        }
+
+        /*
+         * 底部导航。
+         *
+         * 只在三个根页出现；子页（目录、文件、播放器）让内容占满 ——
+         * 看片和翻目录时多一条栏就是多一条干扰。
+         */
+        viewModel.screen.tabOf()?.let { activeTab ->
+            AppBottomBar(
+                current = activeTab,
+                onSelect = { tab ->
+                    when (tab) {
+                        Tab.SEARCH -> viewModel.goSearch()
+                        Tab.ACCOUNTS -> viewModel.goAccounts()
+                        Tab.SETTINGS -> viewModel.goSettings()
                     }
-                }
-            },
-        )
-
-        is Screen.Files -> FilesPage(
-            hit = current.hit,
-            quark = quark,
-            store = store,
-            viewModel = viewModel,
-            // 返回到搜索页：保留结果，不重搜
-            onBack = { viewModel.goSearch() },
-        )
-
-        is Screen.Drive -> DrivePage(
-            quark = quark,
-            store = store,
-            viewModel = viewModel,
-            onBack = { viewModel.goSearch() },
-            onPlay = { entry, siblings ->
-                scope.launch {
-                    playVideo(
-                        fid = entry.fid,
-                        siblings = siblings,
-                        displayName = entry.name,
-                    )
-                }
-            },
-        )
-
-        is Screen.Play -> VlcPlayerScreen(
-            session = current.session,
-            displayName = current.title,
-            onBack = { viewModel.onBackPressed() },
-            api = quark,
-            /*
-             * 切集。
-             *
-             * 复用 `playVideo` —— 它已经做全了「取会话 + 找字幕 + 进播放页」。
-             * 不传 siblings：换集后目录可能不同（跨季），让它自己查更保险；
-             * 而且这一步本来就要等网络，多一次列目录不额外拖慢体感。
-             *
-             * 起一个独立协程：`onPickEpisode` 是普通回调，
-             * 不能直接 suspend。
-             */
-            onPickEpisode = { fid, name ->
-                scope.launch {
-                    playVideo(fid = fid, siblings = null, displayName = name)
-                }
-            },
-        )
+                },
+            )
+        }
     }
 
     // 全局遮罩：转存 / 取播放地址期间挡住交互，避免重复点击

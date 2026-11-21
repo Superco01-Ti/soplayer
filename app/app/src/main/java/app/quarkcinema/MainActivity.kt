@@ -245,7 +245,15 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
     val launchLogin = rememberLoginLauncher { cookie ->
         scope.launch {
             val account = SessionProbe.probe(cookie)
-            store.saveSession(cookie, account)
+            /*
+             * 会员与容量单独取一次。
+             *
+             * 它和账号信息不在同一个接口上 —— `/account/info` 只给
+             * 昵称头像，会员类型和容量在 `drive-member-h.quark.cn`。
+             * 失败不阻断登录（返回 null），只是少显示容量那一行。
+             */
+            val member = SessionProbe.fetchMember(cookie)
+            store.saveSession(cookie, account, member)
             sessionVersion += 1
             transientError = null
         }

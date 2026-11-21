@@ -46,14 +46,35 @@ class CookieStore(context: Context) {
         get() = prefs.getString(KEY_UID, "").orEmpty()
         set(value) = prefs.edit { putString(KEY_UID, value) }
 
+    /*
+     * 容量。
+     *
+     * 和会员信息一起来自 `/1/clouddrive/member`，登录时顺手存下 ——
+     * 网盘页显示「已用 / 总共」不需要额外请求。
+     *
+     * 这两个值会变（删文件、扩容），所以读取时如果发现是 0，
+     * 说明还没探测过或探测失败，UI 该隐藏那一行而不是显示 0 B。
+     */
+    var usedBytes: Long
+        get() = prefs.getLong(KEY_USED, 0L)
+        set(value) = prefs.edit { putLong(KEY_USED, value) }
+
+    var totalBytes: Long
+        get() = prefs.getLong(KEY_TOTAL, 0L)
+        set(value) = prefs.edit { putLong(KEY_TOTAL, value) }
+
     val hasCookie: Boolean get() = cookie.isNotEmpty()
 
     /** 登录后写入整套信息。 */
-    fun saveSession(cookie: String, account: AccountInfo?) {
+    fun saveSession(cookie: String, account: AccountInfo?, member: SessionProbe.MemberInfo? = null) {
         this.cookie = cookie
         this.nickname = account?.nickname.orEmpty()
         this.memberType = account?.memberType.orEmpty()
         this.uidTail = account?.uidTail.orEmpty()
+        if (member != null) {
+            this.usedBytes = member.usedBytes
+            this.totalBytes = member.totalBytes
+        }
     }
 
     /** 退出登录。 */
@@ -75,5 +96,7 @@ class CookieStore(context: Context) {
         private const val KEY_NICK = "nickname"
         private const val KEY_MEMBER = "member_type"
         private const val KEY_UID = "uid_tail"
+        private const val KEY_USED = "used_bytes"
+        private const val KEY_TOTAL = "total_bytes"
     }
 }

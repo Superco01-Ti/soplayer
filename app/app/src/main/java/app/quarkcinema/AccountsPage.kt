@@ -76,7 +76,16 @@ enum class DriveProvider(
  */
 private sealed interface AccountState {
     data object NotLoggedIn : AccountState
-    data class LoggedIn(val nickname: String, val memberType: String) : AccountState
+    data class LoggedIn(
+        val nickname: String,
+        val memberType: String,
+        /** 已用字节；0 表示没探测到，此时不显示容量。 */
+        val usedBytes: Long = 0L,
+        /** 总字节；0 表示没探测到。 */
+        val totalBytes: Long = 0L,
+    ) : AccountState {
+        val hasCapacity: Boolean get() = totalBytes > 0
+    }
     data object Unsupported : AccountState
 }
 
@@ -109,6 +118,8 @@ fun AccountsPage(
             AccountState.LoggedIn(
                 nickname = store.nickname.ifBlank { "已登录" },
                 memberType = store.memberType,
+                usedBytes = store.usedBytes,
+                totalBytes = store.totalBytes,
             )
         } else {
             AccountState.NotLoggedIn
@@ -225,6 +236,20 @@ private fun AccountCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+
+            /*
+             * 容量行。
+             *
+             * 只在**确实探测到**时显示 —— 老账号的 prefs 里可能还没有
+             * 这两个值（这个字段是后加的），显示「0 B / 0 B」比不显示更糟。
+             *
+             * 主指标是**剩余空间**而不是已用：用户真正关心的是
+             * 「我还能存多少」，这也是各家网盘 App 的一致做法。
+             */
+            if (state is AccountState.LoggedIn && state.hasCapacity) {
+                Spacer(Modifier.height(4.dp))
+                CapacityBar(state.usedBytes, state.totalBytes)
+            }
         }
 
         when (state) {
@@ -259,8 +284,23 @@ private fun AccountCard(
 @Composable
 private fun MemberBadge(memberType: String) {
     val colors = LocalAppColors.current
-    val isVip = memberType.isNotBlank() &&
-        (memberType.contains("VIP", true) || memberType.contains("SVIP", true))
+    /*
+     * 会员等级。
+     *
+     * `SUPER_VIP` 是夸克的 SVIP（实测接口原文），早先按
+     * 「含 VIP 就算会员」一刀切，把 SVIP 和 VIP 显示成同一个样子，
+     * 而且真正的会员类型因为查错接口一直是空串 —— 见 SessionProbe
+     * 里的说明。
+     */
+    val (label, isVip) = when (memberType) {
+        "SUPER_VIP" -> "SVIP" to true
+        "Z_VIP" -> "超级会员" to true
+        "VIP" -> "VIP" to true
+        "MINI_VIP" -> "轻享" to true
+        "" -> return          // 没探测到，不显示标签
+        "UNPAID" -> "普通" to false
+        else -> memberType to false
+    }
 
     Spacer(Modifier.width(6.dp))
     Box(
@@ -272,11 +312,80 @@ private fun MemberBadge(memberType: String) {
             .padding(horizontal = 5.dp, vertical = 1.dp),
     ) {
         Text(
-            text = if (isVip) "VIP" else "普通",
+            text = label,
             color = if (isVip) colors.warning else colors.textDim,
             fontSize = 9.sp,
             fontWeight = FontWeight.SemiBold,
         )
+    }
+}
+
+/**
+ * 容量条。
+ *
+ * ## 为什么剩余空间做主指标
+ *
+ * 用户关心的是「还能存多少」，不是「已经用了多少」——
+ * 各家网盘 App 都是这么显示的。
+ *
+ * ## 为什么画条而不是只写数字
+ *
+ * 数字要说清「用了 2.1TB / 6.6TB」得读两遍；一条进度条
+ * 扫一眼就知道还剩多少。两者一起给，信息最全。
+ */
+@Composable
+private fun CapacityBar(usedBytes: Long, totalBytes: Long) {
+    val colors = LocalAppColors.current
+    val free = (totalBytes - usedBytes).coerceAtLeast(0L)
+    val fraction = if (totalBytes > 0) {
+        (usedBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
+    Column {
+        Text(
+            text = "剩余 ${formatCapacity(free)} / 共 ${formatCapacity(totalBytes)}",
+            color = colors.textDim,
+            fontSize = 10.sp,
+        )
+        Spacer(Modifier.height(4.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(3.dp)
+                .background(colors.surfaceHigh, RoundedCornerShape(1.5.dp)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(fraction)
+                    .height(3.dp)
+                    .background(
+                        // 快满了变红，提醒该清理
+                        if (fraction > 0.9f) colors.danger else colors.accent,
+                        RoundedCornerShape(1.5.dp),
+                    ),
+            )
+        }
+    }
+}
+
+/**
+ * 字节 → 人话。
+ *
+ * 用 1024 进制（TB/GB），保留一位小数；小于 1GB 时用 MB 更直观。
+ */
+private fun formatCapacity(bytes: Long): String {
+    if (bytes <= 0L) return "0"
+    val kb = bytes / 1024.0
+    val mb = kb / 1024.0
+    val gb = mb / 1024.0
+    val tb = gb / 1024.0
+    return when {
+        tb >= 1.0 -> String.format(java.util.Locale.US, "%.2f TB", tb)
+        gb >= 1.0 -> String.format(java.util.Locale.US, "%.1f GB", gb)
+        mb >= 1.0 -> String.format(java.util.Locale.US, "%.0f MB", mb)
+        else -> String.format(java.util.Locale.US, "%.0f KB", kb)
     }
 }
 

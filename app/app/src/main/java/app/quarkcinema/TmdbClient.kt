@@ -425,6 +425,96 @@ class TmdbClient(
 
     data class SeasonInfo(val number: Int, val episodeCount: Int, val name: String)
 
+    // ============================================================ 单季集列表
+
+    /**
+     * 一集的概要。
+     *
+     * AI 用它验证「第 5 集到底存不存在」「这一集的标题和文件名对得上吗」。
+     */
+    data class EpisodeInfo(
+        val number: Int,
+        val name: String,
+        val overview: String,
+        val airDate: String?,
+        val runtime: Int?,
+    )
+
+    /**
+     * 某一季的全部集。
+     *
+     * ## 为什么 AI 需要它
+     *
+     * AI 的知识有截止时间。2026 年的《幻视任务》它可能完全不知道，
+     * 但它可以：
+     *
+     * ```
+     * 1. 搜 TMDB → 拿到 tvId=213375、共 8 集
+     * 2. 拉第 1 季的集列表 → 确认第 1~8 集的标题
+     * 3. 拿文件名里的 "No.Strings" 去比对 → 确认是第 1 集
+     * ```
+     *
+     * 有了这个接口，AI 能**自己验证**而不是凭记忆猜。
+     */
+    suspend fun seasonEpisodes(
+        tvId: Int,
+        seasonNumber: Int,
+        language: String = "zh-CN",
+    ): List<EpisodeInfo> = withContext(Dispatchers.IO) {
+        val builder = HttpUrl.Builder()
+            .scheme("https")
+            .host("api.themoviedb.org")
+            .addPathSegment("3")
+            .addPathSegment("tv")
+            .addPathSegment(tvId.toString())
+            .addPathSegment("season")
+            .addPathSegment(seasonNumber.toString())
+            .addQueryParameter("language", language)
+
+        val req = buildRequest(builder)
+
+        try {
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    android.util.Log.w("Scrape", "TMDB 季 $tvId/$seasonNumber 失败 HTTP ${resp.code}")
+                    return@withContext emptyList()
+                }
+                parseEpisodes(body)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("Scrape", "TMDB 季 $tvId/$seasonNumber 请求失败：${e.message}")
+            emptyList()
+        }
+    }
+
+    internal fun parseEpisodes(json: String): List<EpisodeInfo> {
+        val root = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            return emptyList()
+        }
+        val arr = root.optJSONArray("episodes") ?: return emptyList()
+        val out = ArrayList<EpisodeInfo>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val n = o.optInt("episode_number", -1)
+            if (n < 0) continue
+            out.add(
+                EpisodeInfo(
+                    number = n,
+                    name = o.optString("name"),
+                    overview = o.optString("overview"),
+                    airDate = o.optString("air_date").takeIf { it.isNotBlank() },
+                    runtime = o.optInt("runtime", 0).takeIf { it > 0 },
+                )
+            )
+        }
+        return out
+    }
+
     internal fun parseSeasons(json: String): List<SeasonInfo> {
         val root = try {
             JSONObject(json)

@@ -69,6 +69,35 @@ class ScrapeComponents(context: Context) {
     }
 
     /**
+     * 网盘映射表。
+     *
+     * ## 它是什么
+     *
+     * 本地缓存的完整目录树 —— 网盘里每个目录、每个文件、每个虚拟分组。
+     *
+     * ## 为什么要它
+     *
+     * 刮削现在每次都要问网盘 + 问 TMDB。有了映射表：
+     *   · 判断「这几个目录是不是同一部剧」不用再请求网盘
+     *   · AI 能一次看到整棵树（API 一次只能列一层）
+     *
+     * ## 和 ScrapeStore 的分工
+     *
+     * | | 存什么 |
+     * |---|---|
+     * | `ScrapeStore` | 识别**结果**（哪个 fid 是哪个 tmdbId） |
+     * | `DriveIndex` | 网盘**结构**（有哪些目录、哪些文件） |
+     *
+     * 两者独立：清掉识别结果不该丢目录树，反之亦然。
+     */
+    val driveIndex: DriveIndex by lazy {
+        DriveIndex(
+            dir = File(app.filesDir, "scrape"),
+            log = { msg -> android.util.Log.w("Scrape", msg) },
+        )
+    }
+
+    /**
      * 造一个刮削服务；没凭证或没客户端时返回 null。
      *
      * 每次调用都新建 Service 是刻意的 —— 它本身无状态

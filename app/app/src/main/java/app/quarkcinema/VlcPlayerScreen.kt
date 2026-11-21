@@ -3119,6 +3119,38 @@ fun VlcPlayerScreen(
         panels.firstOrNull { it.id == openPanel }?.let { panel ->
             panel.content()
         }
+
+        /*
+         * ---------------------------------------------------------- HDR 特效
+         *
+         * 放在这里（面板之后）而不是更早：它是纯视觉提示，
+         * 不该被任何面板或控制栏盖住。
+         *
+         * ## 为什么用「每集一次」的键
+         *
+         * `session.fid` 变化 = 换集，特效重新播一次（新的一集
+         * 可能画质不同，值得重新提示）。切解码模式时 fid 不变，
+         * 不会重播 —— 那是同一场观看的中间动作，再闪一次很吵。
+         *
+         * 只在 `mp4Info` 已就绪时取 hdr：探测是异步的，
+         * 早于它就拿到 null，特效会漏掉。
+         */
+        val splashHdr = mp4Info?.video?.hdr
+        if (splashHdr != null && splashHdr != Mp4Probe.HdrType.SDR) {
+            /*
+             * 用 fid 当 key 的「已播过」标记。
+             *
+             * 不用 `remember { mutableStateOf(false) }` 裸状态 ——
+             * 换集时要重置，而裸 remember 不会。
+             */
+            var splashPlayed by remember(session.fid) { mutableStateOf(false) }
+            if (!splashPlayed) {
+                HdrSplashOverlay(
+                    hdr = splashHdr,
+                    onFinished = { splashPlayed = true },
+                )
+            }
+        }
     }
 }
 

@@ -191,8 +191,31 @@ fun VlcPlayerScreen(
         onDispose { proxy.stop() }
     }
 
-    var positionMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember { mutableLongStateOf(0L) }
+    /*
+     * 播放进度状态。
+     *
+     * ## 为什么要按 `session.fid` 分（关键）
+     *
+     * 早先是裸的 `remember { }`，没有 key —— 切集时 Compose 复用同一个
+     * State，于是**新的集一进来就继承了上一集的进度和时长**：
+     *
+     *   · 没看过的第 2 集，进度条直接显示第 1 集停下的位置
+     *   · `durationMs` 也是第 1 集的，进度百分比算出来是错的
+     *   · 更糟的是 `LengthChanged` 到来前若有一次保存，
+     *     会把「新集 fid + 旧集时长」写进存档，把没看过的集污染成
+     *     「看到一半」
+     *
+     * 用 fid 当 key 之后：换集 → State 重建 → 归零，界面从 0:00 开始。
+     *
+     * ## 为什么不是用 mediaUrl 当 key
+     *
+     * `mediaUrl` 在同一集的**切解码模式**时不变，理论上也行。
+     * 但 fid 是更根本的身份 —— url 可能因重定向/带签名参数而变，
+     * 而 fid 永远指同一集。切解码模式时 fid 不变，`positionMs` 得以保留，
+     * 这正是 [resumeMs] 里 `decoderEpoch > 0` 分支依赖的。
+     */
+    var positionMs by remember(session.fid) { mutableLongStateOf(0L) }
+    var durationMs by remember(session.fid) { mutableLongStateOf(0L) }
     var isPlaying by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
 
@@ -411,8 +434,18 @@ fun VlcPlayerScreen(
      * 改它必须重建 Media 和 MediaPlayer，不能热切。
      *
      * 用一个递增的 key 触发 `DisposableEffect` 重跑。
+     *
+     * ## 按 `session.fid` 分（切集归零）
+     *
+     * 这个计数属于「这一集的解码器切换次数」。带着上一集的计数进新集
+     * 没有意义，还会让 [resumeMs] 里的 `decoderEpoch > 0` 分支误以为
+     * 「这是同一次观看中途重建」，从而去用 `positionMs` 续播 ——
+     * 而切集后 `positionMs` 已经归零，虽然当前逻辑下不会误用，
+     * 但把这个前提交给两个独立状态去互相保证太脆弱。
+     *
+     * 归零之后语义清晰：epoch > 0 只可能来自「这一集」的切换动作。
      */
-    var decoderEpoch by remember { mutableStateOf(0) }
+    var decoderEpoch by remember(session.fid) { mutableStateOf(0) }
 
     /*
      * 音轨列表与当前选中。
@@ -985,7 +1018,23 @@ fun VlcPlayerScreen(
 
                 MediaPlayer.Event.EndReached -> mainHandler.post {
                     isPlaying = false
-                    PlaybackProgress.save(context, session.fid, durationMs, durationMs)
+                    /*
+                     * 看完：位置和时长都按「全长」存，PlaylistPanel 据此
+                     * 把这一集标成已看完、进度条拉满。
+                     *
+                     * ## 为什么要判 `durationMs > 0`
+                     *
+                     * `durationMs` 现在按 `session.fid` 分，切集后归零。
+                     * 若新集极短或刚起播就 EndReached（或解码异常导致的
+                     * 假 EndReached），此时 durationMs 还是 0 —— 存下去就是
+                     * 「位置 0、时长 0」，等于把这一集标记成「刚开头」，
+                     * 与「看完了」正好相反。
+                     *
+                     * 拿不到时长就干脆不存，留待下一次真实的保存。
+                     */
+                    if (durationMs > 0L) {
+                        PlaybackProgress.save(context, session.fid, durationMs, durationMs)
+                    }
                 }
 
                 MediaPlayer.Event.TimeChanged -> mainHandler.post {
@@ -1151,7 +1200,22 @@ fun VlcPlayerScreen(
         }
 
         onDispose {
-            runCatching { PlaybackProgress.save(context, session.fid, positionMs, durationMs) }
+            /*
+             * 保存「这一集」的进度。
+             *
+             * ## 为什么显式取到局部变量
+             *
+             * `session` 是函数参数，每次重组是新值。理论上这个 lambda
+             * 捕获的是 effect 创建那次的值（旧集 = 正确）。但这是
+             * **Compose 闭包捕获的隐性语义**，一旦哪天这里被改成
+             * 读别处的状态就会悄悄写错集。
+             *
+             * 显式固定下来，让「保存的是哪一集」变成读代码就能确定的事。
+             */
+            val savedFid = session.fid
+            val savedPos = positionMs
+            val savedDur = durationMs
+            runCatching { PlaybackProgress.save(context, savedFid, savedPos, savedDur) }
             /*
              * 顺序：先 stop 再 release。
              *
@@ -1419,6 +1483,22 @@ fun VlcPlayerScreen(
      * （内存写 + 异步落盘，可忽略），换来的是「杀进程也不丢进度」。
      */
     LaunchedEffect(player) {
+        /*
+         * 把「这一集是谁」在协程启动时就固定下来。
+         *
+         * ## 为什么不能实时读 `session.fid`
+         *
+         * 切集时 `session` 参数先变、`player` 后变（要等 DisposableEffect
+         * 先 dispose 旧的）。在那个空档里，这个协程可能还在跑最后一轮 ——
+         * 此时读 `session.fid` 会拿到**新集**，而 `it.time` 是**旧集的
+         * 播放位置**。一存就是「新集 fid + 旧集位置」，
+         * 把从没看过的集污染成「看到一半」。
+         *
+         * 这正是「切到没看过的集，进度却和上一集一样」的成因之一。
+         *
+         * 协程启动时捕获，之后全程用它，无论 session 怎么变都不会写错。
+         */
+        val fidOfThisRun = session.fid
         var sinceLastSave = 0L
         while (player != null) {
             player?.let {
@@ -1434,7 +1514,7 @@ fun VlcPlayerScreen(
                     sinceLastSave += 500
                     if (sinceLastSave >= 5_000) {
                         sinceLastSave = 0
-                        PlaybackProgress.save(context, session.fid, p, durationMs)
+                        PlaybackProgress.save(context, fidOfThisRun, p, durationMs)
                     }
                 }
             }

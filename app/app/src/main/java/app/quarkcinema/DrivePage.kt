@@ -37,6 +37,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -68,6 +69,31 @@ private sealed interface DriveState {
     data object Loading : DriveState
     data class Ready(val entries: List<DriveEntry>) : DriveState
     data class Failed(val message: String) : DriveState
+}
+
+/**
+ * 一个视频的播放进度快照。
+ *
+ * 在这个页面里不用 `Playlist.Item` —— 那个带 `name`、`sizeBytes`、
+ * `isCurrent` 等一堆播放列表才需要的字段，这里只要进度三件套。
+ * 用一个窄的类型，避免为了显示进度去构造半个播放列表。
+ */
+private data class PlaySnapshot(
+    val positionMs: Long,
+    val durationMs: Long,
+    val finished: Boolean,
+) {
+    /** 0f..1f。时长未知时返回 0（此时不画进度条）。 */
+    val fraction: Float
+        get() = when {
+            finished -> 1f
+            durationMs <= 0L -> 0f
+            else -> (positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
+        }
+
+    /** 是否值得显示进度（看过一点或已看完）。 */
+    val hasProgress: Boolean
+        get() = finished || (positionMs > 10_000L && durationMs > 0L)
 }
 
 /**
@@ -128,6 +154,34 @@ fun DrivePage(
     /** 是否把「非媒体资源」也摆出来（摆出来但不可点）。 */
     val showNonMedia = viewModel.driveShowNonMedia
     val setShowNonMedia: (Boolean) -> Unit = { viewModel.driveShowNonMedia = it }
+
+    /*
+     * 播放进度快照。
+     *
+     * ## 为什么要一次性算好，不让每行自己读
+     *
+     * `PlaybackProgress` 背后是 SharedPreferences。一个目录可能几十上百
+     * 个视频，逐行调 `positionOf` + `durationOf` + `isFinished` 就是
+     * 每行三次跨进程-ish 的读，重组时全部重跑 —— 列表会肉眼可见地顿。
+     *
+     * 按「当前目录的条目列表」做一次 `remember`，一次算完。
+     * 目录变了列表引用就变，自然重算。
+     *
+     * ## 为什么只算视频
+     *
+     * 文件夹和字幕文件没有播放进度，算它们纯属浪费。
+     */
+    val uiContext = androidx.compose.ui.platform.LocalContext.current
+    val progress: Map<String, PlaySnapshot> = remember(state, uiContext) {
+        val entries = (state as? DriveState.Ready)?.entries ?: return@remember emptyMap()
+        entries.filter { it.isVideo }.associate { e ->
+            e.fid to PlaySnapshot(
+                positionMs = PlaybackProgress.positionOf(uiContext, e.fid),
+                durationMs = PlaybackProgress.durationOf(uiContext, e.fid),
+                finished = PlaybackProgress.isFinished(uiContext, e.fid),
+            )
+        }
+    }
 
     val currentFid = crumbs.lastOrNull()?.first ?: "0"
 
@@ -368,6 +422,7 @@ fun DrivePage(
                                 DriveEntryRow(
                                     entry = entry,
                                     disabled = isHidden(entry),
+                                    snapshot = progress[entry.fid],
                                     onOpenDir = { viewModel.enterDir(entry.fid, entry.name) },
                                     onPlay = { onPlay(entry, current.entries) },
                                 )
@@ -391,61 +446,162 @@ private fun DriveEntryRow(
      * 「系统没把我的东西弄丢」，而不是让他去操作。
      */
     disabled: Boolean = false,
+    /** 播放进度。null 表示不是视频、或还没看过。 */
+    snapshot: PlaySnapshot? = null,
     onOpenDir: () -> Unit,
     onPlay: () -> Unit,
 ) {
-    Row(
+    /*
+     * 进度展示规则（与选集面板保持一致）：
+     *
+     * | 状态 | 右侧文字 | 进度条 |
+     * |---|---|---|
+     * | 已看完 | 「已看完」 | 满格，压暗 |
+     * | 看过一点 | 百分比两位小数 | 实际比例 |
+     * | 没看过 | 播放按钮 | 不画 |
+     *
+     * 没看过的不画空槽 —— 一条空进度条是视觉噪音，反而看不清
+     * 哪些真的有进度。
+     */
+    val showProgress = snapshot != null && snapshot.hasProgress
+    val fraction = snapshot?.fraction ?: 0f
+
+    /*
+     * 用 Column 包住「主行 + 进度条」。
+     *
+     * 进度条要通栏画在卡片底部（横跨整行），而 Row 里的子项
+     * 只能横向排 —— 所以拆成两行。进度条那块自己有 start/end
+     * padding，与文字左缘对齐。
+     */
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(DpCard, RoundedCornerShape(8.dp))
             .clickable(enabled = !disabled) {
                 if (entry.isDir) onOpenDir() else if (entry.isVideo) onPlay()
-            }
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = if (entry.isDir) Icons.Default.Folder else Icons.Default.Movie,
-            contentDescription = null,
-            tint = when {
-                disabled -> DpTextDim.copy(alpha = 0.35f)
-                entry.isDir -> DpFolder
-                else -> DpTextDim
             },
-            modifier = Modifier.size(18.dp),
-        )
-        Spacer(Modifier.width(10.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                entry.name,
-                color = if (disabled) DpTextDim.copy(alpha = 0.5f) else DpTextMain,
-                fontSize = 13.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = if (entry.isDir) Icons.Default.Folder else Icons.Default.Movie,
+                contentDescription = null,
+                tint = when {
+                    disabled -> DpTextDim.copy(alpha = 0.35f)
+                    entry.isDir -> DpFolder
+                    else -> DpTextDim
+                },
+                modifier = Modifier.size(18.dp),
             )
-            if (entry.readableSize.isNotEmpty()) {
-                Spacer(Modifier.height(2.dp))
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    entry.readableSize,
-                    color = DpTextDim.copy(alpha = if (disabled) 0.4f else 1f),
-                    fontSize = 10.sp,
+                    entry.name,
+                    color = if (disabled) DpTextDim.copy(alpha = 0.5f) else DpTextMain,
+                    fontSize = 13.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (entry.readableSize.isNotEmpty()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        entry.readableSize,
+                        color = DpTextDim.copy(alpha = if (disabled) 0.4f else 1f),
+                        fontSize = 10.sp,
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+
+            when {
+                disabled -> Text("非媒体", color = DpTextDim.copy(alpha = 0.5f), fontSize = 10.sp)
+                entry.isDir -> Text("›", color = DpTextDim, fontSize = 18.sp)
+                /*
+                 * 视频：**进度文字 + 播放按钮并排**。
+                 *
+                 * ## 一次改错的地方（记下来）
+                 *
+                 * 我最初写成 `showProgress -> 进度文字`，把播放按钮
+                 * 整个顶掉了，理由是「整行本来就能点」。
+                 *
+                 * 那是想当然：绿色按钮是**明确的操作入口**，
+                 * 用户扫一眼就知道这里能按。换成一行灰色百分比之后，
+                 * 「能点」这件事只存在于设计者的脑子里，界面上没有。
+                 * 有进度的视频反倒比没进度的更不像能播的东西，
+                 * 逻辑整个反了。
+                 *
+                 * 正确做法是两者都留：进度说明「看到哪」，
+                 * 按钮说明「能播」。信息不冲突，并排占不了多少宽度。
+                 */
+                entry.isVideo -> {
+                    if (showProgress) {
+                        ProgressLabel(snapshot!!)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Box(
+                        modifier = Modifier
+                            .background(DpPlay, RoundedCornerShape(6.dp))
+                            .clickable(onClick = onPlay)
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text("播放", color = Color(0xFF06281A), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                else -> Text("无法播放", color = DpTextDim, fontSize = 10.sp)
+            }
+        }
+
+        if (showProgress && !disabled) {
+            Box(
+                modifier = Modifier
+                    .padding(start = 40.dp, end = 12.dp, bottom = 8.dp)
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .background(DpTextDim.copy(alpha = 0.2f), RoundedCornerShape(1.5.dp)),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(fraction)
+                        .height(3.dp)
+                        .background(
+                            // 看完的压暗，避免和「正在看」抢注意力
+                            if (snapshot?.finished == true) {
+                                DpTextDim.copy(alpha = 0.6f)
+                            } else {
+                                DpAccent
+                            },
+                            RoundedCornerShape(1.5.dp),
+                        ),
                 )
             }
         }
-        Spacer(Modifier.width(8.dp))
-
-        when {
-            disabled -> Text("非媒体", color = DpTextDim.copy(alpha = 0.5f), fontSize = 10.sp)
-            entry.isDir -> Text("›", color = DpTextDim, fontSize = 18.sp)
-            entry.isVideo -> Box(
-                modifier = Modifier
-                    .background(DpPlay, RoundedCornerShape(6.dp))
-                    .clickable(onClick = onPlay)
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
-            ) {
-                Text("播放", color = Color(0xFF06281A), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-            }
-            else -> Text("无法播放", color = DpTextDim, fontSize = 10.sp)
-        }
     }
+}
+
+/**
+ * 右侧的进度文字。
+ *
+ * 两位小数，`Locale.US` 强制小数点 —— 中文/欧洲 locale 下 `%.2f`
+ * 可能输出逗号，和「百分比」的认知不符。
+ */
+@Composable
+private fun ProgressLabel(snapshot: PlaySnapshot) {
+    Text(
+        text = if (snapshot.finished) {
+            "已看完"
+        } else {
+            String.format(
+                java.util.Locale.US,
+                "%.2f%%",
+                snapshot.fraction * 100f,
+            )
+        },
+        color = if (snapshot.finished) DpTextDim else DpAccent,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Medium,
+    )
 }

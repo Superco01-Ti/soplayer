@@ -178,101 +178,118 @@ fun FilesPage(
         mutableStateOf<Pair<DirListing, DriveEntry>?>(null)
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(FpBg)
-            /*
-             * 让开系统状态栏。
-             *
-             * 和 DrivePage 同一个理由：`enableEdgeToEdge()` 全局开着，
-             * 不退避的话顶栏「返回 + 标题」会被状态栏压住。
-             */
-            .statusBarsPadding(),
-    ) {
-        // 顶栏：返回 + 标题 + 转存全部
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 8.dp, start = 4.dp, end = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
+    /*
+     * 最外层必须是 Box 而不是 Column。
+     *
+     * ## 踩过的坑
+     *
+     * 一开始把 FolderPickerSheet 直接放在 Column 的末尾。它内部是
+     * `Box(Modifier.fillMaxSize())` —— 在 Column 里，前面那个
+     * `LazyColumn(fillMaxSize)` 已经把所有空间吃光了，剩下的高度是 0，
+     * 于是选择器被渲染成一条 0 像素的线。
+     *
+     * 表现就是「点转存没反应」：其实状态变了、Composable 也执行了，
+     * 只是什么都看不见。
+     *
+     * 放进 Box 之后它能盖在内容之上，这才是弹层该有的位置。
+     */
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(FpBg)
+                /*
+                 * 让开系统状态栏。
+                 *
+                 * 和 DrivePage 同一个理由：`enableEdgeToEdge()` 全局开着，
+                 * 不退避的话顶栏「返回 + 标题」会被状态栏压住。
+                 */
+                .statusBarsPadding(),
         ) {
-            IconButton(
-                onClick = {
-                    if (crumbs.isEmpty()) onBack() else viewModel.onBackPressed()
-                },
-            ) {
-                Icon(
-                    Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "返回",
-                    tint = FpTextMain,
-                )
-            }
-            Text(
-                text = crumbs.lastOrNull()?.second ?: hit.title,
-                color = FpTextMain,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-        }
-
-        // 面包屑
-        if (crumbs.isNotEmpty()) {
+            // 顶栏：返回 + 标题 + 转存全部
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp, start = 4.dp, end = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = { viewModel.exitToRoot() }) {
-                    Text("根目录", color = FpAccent, fontSize = 11.sp)
+                IconButton(
+                    onClick = {
+                        if (crumbs.isEmpty()) onBack() else viewModel.onBackPressed()
+                    },
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "返回",
+                        tint = FpTextMain,
+                    )
                 }
-                Text("/", color = FpTextDim, fontSize = 11.sp)
                 Text(
-                    crumbs.last().second,
-                    color = FpTextDim,
-                    fontSize = 11.sp,
+                    text = crumbs.lastOrNull()?.second ?: hit.title,
+                    color = FpTextMain,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
             }
-        }
 
-        when (val current = state) {
-            is LayerState.Loading -> CenterBox {
-                CircularProgressIndicator(color = FpAccent)
-                Spacer(Modifier.height(12.dp))
-                Text("正在读取分享内容…", color = FpTextDim, fontSize = 12.sp)
-            }
-
-            is LayerState.Failed -> CenterBox {
-                Text(current.message, color = FpDanger, fontSize = 13.sp)
-            }
-
-            is LayerState.Ready -> {
-                val entries = current.listing.entries
-                Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-                    Spacer(Modifier.height(8.dp))
+            // 面包屑
+            if (crumbs.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = { viewModel.exitToRoot() }) {
+                        Text("根目录", color = FpAccent, fontSize = 11.sp)
+                    }
+                    Text("/", color = FpTextDim, fontSize = 11.sp)
                     Text(
-                        "${entries.count { it.isDir }} 个文件夹 · ${entries.count { !it.isDir }} 个文件",
+                        crumbs.last().second,
                         color = FpTextDim,
                         fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(Modifier.height(10.dp))
+                }
+            }
 
-                    if (entries.isEmpty()) {
-                        CenterBox { Text("这个文件夹是空的", color = FpTextDim, fontSize = 13.sp) }
-                    } else {
-                        LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.fillMaxSize(),
-                        ) {
-                            items(entries, key = { it.fid }) { entry ->
-                                EntryRow(
-                                    entry = entry,
-                                    isSaved = viewModel.savedNames.contains(entry.name),
-                                    onOpenDir = { viewModel.enterDir(entry.fid, entry.name) },
-                                    onSave = { pendingSave = current.listing to entry },
-                                )
+            when (val current = state) {
+                is LayerState.Loading -> CenterBox {
+                    CircularProgressIndicator(color = FpAccent)
+                    Spacer(Modifier.height(12.dp))
+                    Text("正在读取分享内容…", color = FpTextDim, fontSize = 12.sp)
+                }
+
+                is LayerState.Failed -> CenterBox {
+                    Text(current.message, color = FpDanger, fontSize = 13.sp)
+                }
+
+                is LayerState.Ready -> {
+                    val entries = current.listing.entries
+                    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "${entries.count { it.isDir }} 个文件夹 · ${entries.count { !it.isDir }} 个文件",
+                            color = FpTextDim,
+                            fontSize = 11.sp,
+                        )
+                        Spacer(Modifier.height(10.dp))
+
+                        if (entries.isEmpty()) {
+                            CenterBox { Text("这个文件夹是空的", color = FpTextDim, fontSize = 13.sp) }
+                        } else {
+                            LazyColumn(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                items(entries, key = { it.fid }) { entry ->
+                                    EntryRow(
+                                        entry = entry,
+                                        isSaved = viewModel.savedNames.contains(entry.name),
+                                        onOpenDir = { viewModel.enterDir(entry.fid, entry.name) },
+                                        onSave = { pendingSave = current.listing to entry },
+                                    )
+                                }
                             }
                         }
                     }
@@ -280,24 +297,24 @@ fun FilesPage(
             }
         }
 
-        /*
-         * 转存位置选择器。
-         *
-         * 弹在内容之上：`pendingSave` 非空才渲染，用户选完文件夹
-         * （或取消）就置空。
-         */
-        pendingSave?.let { (listing, entry) ->
-            FolderPickerSheet(
-                quark = quark,
-                cookie = store.cookie,
-                entryName = entry.name,
-                onPick = { fid, _ ->
-                    pendingSave = null
-                    save(listing, entry, toPdirFid = fid)
-                },
-                onDismiss = { pendingSave = null },
-            )
-        }
+    /*
+     * 转存位置选择器。
+     *
+     * 在 Box 里、Column 之后 —— 盖在内容之上。
+     * `pendingSave` 非空才渲染，选完或取消就置空。
+     */
+    pendingSave?.let { (listing, entry) ->
+        FolderPickerSheet(
+            quark = quark,
+            cookie = store.cookie,
+            entryName = entry.name,
+            onPick = { fid, _ ->
+                pendingSave = null
+                save(listing, entry, toPdirFid = fid)
+            },
+            onDismiss = { pendingSave = null },
+        )
+    }
     }
 }
 

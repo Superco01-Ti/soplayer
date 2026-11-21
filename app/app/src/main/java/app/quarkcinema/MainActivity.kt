@@ -381,14 +381,6 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     onKeywordChange = { viewModel.updateKeyword(it) },
                     onSearch = { runSearch() },
                     state = viewModel.searchState,
-                    store = store,
-                    sessionVersion = sessionVersion,
-                    // 未登录时点这条会直接拉起登录 —— 用户不需要知道 cookie 是什么
-                    onLogin = launchLogin,
-                    onLogout = {
-                        store.clear()
-                        sessionVersion += 1
-                    },
                     transientError = transientError,
                     onOpenHit = { hit ->
                         if (!store.hasCookie) {
@@ -396,38 +388,6 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             launchLogin()
                         } else {
                             viewModel.goFiles(hit)
-                        }
-                    },
-                    onOpenDrive = {
-                        if (!store.hasCookie) {
-                            transientError = "请先登录夸克网盘"
-                            launchLogin()
-                        } else {
-                            viewModel.goDrive()
-                        }
-                    },
-                    cacheBytes = cacheBytes,
-                    cacheInfo = cacheInfo,
-                    onClearCache = {
-                        scope.launch {
-                            busyText = "正在清理播放缓存…"
-                            try {
-                                /*
-                                 * 在 IO 线程做 —— deleteRecursively 可能几 GB，
-                                 * 主线程做会卡住界面几百毫秒到几秒。
-                                 */
-                                val freed = withContext(Dispatchers.IO) { PlayCache.clear(context) }
-                                cacheBytes = PlayCache.usedBytes(context)
-                                busyText = null
-                                transientError = if (freed > 0) {
-                                    "已清理 ${PlayCache.formatSize(freed)} 播放缓存"
-                                } else {
-                                    "播放缓存本来就是空的"
-                                }
-                            } catch (e: Exception) {
-                                busyText = null
-                                transientError = "清理失败：${e.message}"
-                            }
                         }
                     },
                 )
@@ -567,24 +527,9 @@ private fun SearchPage(
     onKeywordChange: (String) -> Unit,
     onSearch: () -> Unit,
     state: SearchState,
-    store: CookieStore,
-    sessionVersion: Int,
-    onLogin: () -> Unit,
-    onLogout: () -> Unit,
     transientError: String?,
     onOpenHit: (SearchHit) -> Unit,
-    onOpenDrive: () -> Unit,
-    /** 播放缓存占用的字节数。0 表示没缓存过。 */
-    cacheBytes: Long,
-    /** 缓存占用的人话描述，例如 `已用 1.2 GB / 上限 8.0 GB`。 */
-    cacheInfo: String,
-    /** 清空播放缓存（只清视频分片，不动字幕和登录态）。 */
-    onClearCache: () -> Unit,
 ) {
-    // sessionVersion 参与读取，保证登录态变化后这里会重组
-    val loggedIn = remember(sessionVersion) { store.hasCookie }
-    val label = remember(sessionVersion, loggedIn) { store.displayLabel }
-
     /**
      * imePadding：软键盘弹出时把整列往上顶，列表才不会被遮住。
      *
@@ -643,116 +588,23 @@ private fun SearchPage(
             }
         }
 
-        Spacer(Modifier.height(12.dp))
-
-        // 账号卡片：未登录 -> 引导登录；已登录 -> 显示昵称与退出
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Card, RoundedCornerShape(10.dp))
-                .clickable { if (!loggedIn) onLogin() }
-                .padding(horizontal = 12.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .background(if (loggedIn) Ok else Danger, RoundedCornerShape(4.dp))
-            )
-            Spacer(Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = label,
-                    color = if (loggedIn) TextMain else Warn,
-                    fontSize = 13.sp,
-                    fontWeight = if (loggedIn) FontWeight.Normal else FontWeight.Medium,
-                )
-                if (!loggedIn) {
-                    Text("点击登录你自己的夸克网盘", color = TextDim, fontSize = 11.sp)
-                }
-            }
-            if (loggedIn) {
-                TextButton(onClick = onLogout) {
-                    Text("退出", color = TextDim, fontSize = 12.sp)
-                }
-            } else {
-                Box(
-                    modifier = Modifier
-                        .background(Accent, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 14.dp, vertical = 7.dp),
-                ) {
-                    Text("登录", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                }
-            }
-        }
-
-        // 「我的网盘」入口 —— 播放只在这里发生
-        if (loggedIn) {
-            Spacer(Modifier.height(8.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Card, RoundedCornerShape(10.dp))
-                    .clickable(onClick = onOpenDrive)
-                    .padding(horizontal = 12.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("📁", fontSize = 15.sp)
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    "我的网盘",
-                    color = TextMain,
-                    fontSize = 13.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                Text("播放已转存的内容", color = TextDim, fontSize = 11.sp)
-                Spacer(Modifier.width(6.dp))
-                Text("›", color = TextDim, fontSize = 16.sp)
-            }
-
-            /*
-             * 播放缓存管理。
-             *
-             * ## 为什么单独做一行而不是塞进设置页
-             *
-             * 网盘播放会缓存看过的片段，占几百 MB 到几 GB。
-             * 用户需要能随时看到占了多少、随时清掉 —— 藏进二级菜单
-             * 的话，等他发现空间不够时已经找不到入口了。
-             *
-             * ## 清空范围（重要）
-             *
-             * 只清 `play-cache`（视频分片），不动字幕缓存、登录态、
-             * 搜索缓存。见 PlayCache.clear 里的 assertSafeTarget。
-             */
-            Spacer(Modifier.height(8.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Card, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 12.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("💾", fontSize = 15.sp)
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("播放缓存", color = TextMain, fontSize = 13.sp)
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        cacheInfo,
-                        color = TextDim,
-                        fontSize = 11.sp,
-                    )
-                }
-                Text(
-                    "清空",
-                    color = if (cacheBytes > 0) Accent else TextDim,
-                    fontSize = 12.sp,
-                    modifier = Modifier
-                        .clickable(enabled = cacheBytes > 0) { onClearCache() }
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                )
-            }
-        }
+        /*
+         * 这里只留搜索框。
+         *
+         * ## 为什么搬走了三块内容
+         *
+         * 早先这一页同时挂着「账号卡 + 我的网盘入口 + 播放缓存 + 搜索结果」。
+         * 加了底部导航之后它们各有归属：
+         *
+         * | 原来在搜索页 | 现在 |
+         * |---|---|
+         * | 登录态卡片 | 网盘 Tab（账号中心，能管多个盘） |
+         * | 我的网盘入口 | 网盘 Tab（点账号卡进目录） |
+         * | 播放缓存 | 设置 Tab → 播放 |
+         *
+         * 留着会有两份入口、两处状态，改一处忘一处就是 bug。
+         * 搜索页的职责收敛成一句话：**给我一个输入框和结果列表**。
+         */
 
         transientError?.let {
             Spacer(Modifier.height(10.dp))

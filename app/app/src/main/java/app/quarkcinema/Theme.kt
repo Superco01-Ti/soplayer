@@ -23,6 +23,13 @@ import androidx.compose.ui.graphics.Color
  *
  * `surface` / `textDim` / `accent` 这种名字在换主题时不会骗人；
  * 叫 `darkGray` / `lightGray` 的，浅色主题里就名不副实了。
+ *
+ * ## 例外：播放器浮层**不**用这套
+ *
+ * `VlcPlayerScreen` 里的颜色（约 59 处）是刻意写死的，不是漏改。
+ * 理由见那边的文件头注释 —— 一句话：它的背景是**视频画面**，
+ * 不是主题背景，半透明黑底 + 浅字是唯一在任意画面内容上都能读的
+ * 组合。别来「统一」它。
  */
 data class AppColors(
     /** 页面底色。 */

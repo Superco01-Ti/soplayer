@@ -44,14 +44,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
-private val DpBg = Color(0xFF0B0E14)
-private val DpCard = Color(0xFF161B26)
-private val DpAccent = Color(0xFF5B6EF5)
-private val DpTextMain = Color(0xFFE8EDF7)
-private val DpTextDim = Color(0xFF8A93A6)
-private val DpDanger = Color(0xFFFF6B6B)
-private val DpFolder = Color(0xFFFFB020)
-private val DpPlay = Color(0xFF3DD68C)
+/*
+ * 配色一律从主题读。
+ *
+ * ## 为什么是 `@Composable get()` 而不是字段
+ *
+ * 这些名字在文件里被引用了几十处。全改成 `colors.xxx` 是一次
+ * 大面积无意义 diff，还容易漏一处就留下写死的深色 —— 真机表现
+ * 就是浅色主题下「标题看得见、卡片还是黑的」这种半吊子状态。
+ *
+ * 定义成 getter 后调用点一个字不用动，读的时候进组合拿当前主题的值。
+ */
+private val DpBg: Color @Composable get() = LocalAppColors.current.bg
+private val DpCard: Color @Composable get() = LocalAppColors.current.surface
+private val DpAccent: Color @Composable get() = LocalAppColors.current.accent
+private val DpTextMain: Color @Composable get() = LocalAppColors.current.textMain
+private val DpTextDim: Color @Composable get() = LocalAppColors.current.textDim
+private val DpDanger: Color @Composable get() = LocalAppColors.current.danger
+private val DpFolder: Color @Composable get() = LocalAppColors.current.warning
+private val DpPlay: Color @Composable get() = LocalAppColors.current.success
 
 private sealed interface DriveState {
     data object Loading : DriveState

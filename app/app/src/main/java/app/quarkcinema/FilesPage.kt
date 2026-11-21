@@ -43,14 +43,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
-private val FpBg = Color(0xFF0B0E14)
-private val FpCard = Color(0xFF161B26)
-private val FpAccent = Color(0xFF5B6EF5)
-private val FpTextMain = Color(0xFFE8EDF7)
-private val FpTextDim = Color(0xFF8A93A6)
-private val FpDanger = Color(0xFFFF6B6B)
-private val FpOk = Color(0xFF3DD68C)
-private val FpFolder = Color(0xFFFFB020)
+/*
+ * 配色一律从主题读。理由同 DrivePage：getter 让调用点不用动，
+ * 也不会漏下写死的色值。
+ */
+private val FpBg: Color @Composable get() = LocalAppColors.current.bg
+private val FpCard: Color @Composable get() = LocalAppColors.current.surface
+private val FpAccent: Color @Composable get() = LocalAppColors.current.accent
+private val FpTextMain: Color @Composable get() = LocalAppColors.current.textMain
+private val FpTextDim: Color @Composable get() = LocalAppColors.current.textDim
+private val FpDanger: Color @Composable get() = LocalAppColors.current.danger
+private val FpOk: Color @Composable get() = LocalAppColors.current.success
+private val FpFolder: Color @Composable get() = LocalAppColors.current.warning
 
 /** 一层目录的加载状态。 */
 private sealed interface LayerState {

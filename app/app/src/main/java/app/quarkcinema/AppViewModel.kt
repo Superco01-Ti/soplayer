@@ -62,13 +62,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 用户点开提示条把隐藏项展开后，往往紧接着就点进某个目录去看 ——
      * 返回时如果状态丢了、又全部收起，就得再点一次，很烦。
      *
-     * `remember` 只在 DrivePage 参与组合期间有效，页面一离开就重置。
-     * 放到 ViewModel 里，活到进程结束，进目录、切页面、返回都还在。
+     * ## 为什么现在改成持久化
      *
-     * 不做到 SharedPreferences 持久化：这是「当前这一会儿想不想看
-     * 噪音」的临时意图，跨进程保留反而奇怪。
+     * 早先这里判断「这是当前这一会儿想不想看噪音的临时意图，
+     * 跨进程保留反而奇怪」，所以只活到进程结束。
+     *
+     * 实际用下来不是这样：习惯展开的用户每次重开 App 都得再点一次，
+     * 而他们之所以展开，往往是因为**自己的资源本来就以非标准格式
+     * 存在**（比如把剧集当文档存、混着图片目录）—— 那是长期偏好，
+     * 不是一次性的临时好奇。
+     *
+     * 所以改成写 SharedPreferences，记住上次的状态。
      */
-    var driveShowNonMedia by mutableStateOf(false)
+    var driveShowNonMedia: Boolean
+        get() = _driveShowNonMedia
+        set(value) {
+            _driveShowNonMedia = value
+            runCatching {
+                getApplication<Application>()
+                    .getSharedPreferences(PREFS_UI, android.content.Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_SHOW_NON_MEDIA, value)
+                    .apply()
+            }
+        }
+
+    private var _driveShowNonMedia by mutableStateOf(
+        /*
+         * 启动时读上次的状态。
+         *
+         * 用 constructor 参数 `app` 而不是 `getApplication()` ——
+         * 属性初始化阶段 `getApplication()` 还没保证可用，
+         * 而 `app` 是构造参数，此时一定有效。
+         */
+        app.getSharedPreferences(PREFS_UI, android.content.Context.MODE_PRIVATE)
+            .getBoolean(KEY_SHOW_NON_MEDIA, false),
+    )
 
     /** 当前页面对应的目录栈。 */
     private fun crumbsOf(current: Screen): MutableList<Pair<String, String>>? =
@@ -423,6 +452,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
          * 15 分钟够覆盖"进列表 → 回搜索 → 再进列表"这个来回。
          */
         const val SHARE_TTL_MS = 15 * 60 * 1000L
+
+        /** UI 偏好的 SharedPreferences 文件名。和会话/主题分开，互不干扰。 */
+        const val PREFS_UI = "ui_prefs"
+
+        /** 网盘页是否展开非媒体资源。 */
+        const val KEY_SHOW_NON_MEDIA = "drive_show_non_media"
 
         /** 路由哨兵：表示上次停在「我的网盘」。 */
         const val ROUTE_DRIVE = "__drive__"

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -45,7 +46,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /*
  * 配色一律从主题读。
@@ -204,55 +207,112 @@ fun DrivePage(
      */
     val scanScope = rememberCoroutineScope()
 
-    /*
-     * 上次扫描过的目录集合。
-     *
-     * 防止同一个目录被反复扫。真机日志见过每 7~8 秒重复触发一次
-     * （`LaunchedEffect` 因为上层状态变化重启），虽然缓存让第二次
-     * 瞬间完成，但 `mediaMark.clear()` + 重填会让列表闪一下，
-     * 而且白跑一遍协程调度。
-     */
-    var lastScannedDirs by remember { mutableStateOf<List<String>?>(null) }
-
     LaunchedEffect(currentFid, reloadTick) {
         if (!store.hasCookie) {
             state = DriveState.Failed("请先登录夸克网盘")
             return@LaunchedEffect
         }
         /*
-         * 只有用户主动点刷新（reloadTick 变化）才清缓存。
+         * 只有用户主动点刷新才清缓存。
          * 单纯切目录时缓存仍然有效，能省掉重复请求。
          */
         if (reloadTick > 0) {
             MediaScanner.invalidate()
-            lastScannedDirs = null
-        }
-
-        state = DriveState.Loading
-        state = try {
-            val loaded = quark.listDrive(store.cookie, currentFid)
-            DriveState.Ready(loaded)
-        } catch (e: Exception) {
-            DriveState.Failed(e.message ?: "读取网盘失败")
+            DriveCache.invalidate(uiContext, currentFid)
         }
 
         /*
-         * 列表已上屏，再在后台扫目录。
+         * ── 第一步：缓存先上屏 ─────────────────────────────────
          *
-         * 顺序很重要：先 setState 让用户立刻看到东西，再逐格标记。
-         * 反过来的话首屏要多等好几秒（几十个目录 × 每次请求）。
+         * 有缓存就**不进 Loading**。白屏闪一下是进目录最刺眼的体感问题，
+         * 缓存命中时完全没必要闪。
+         *
+         * 缓存里的 mediaMark 一并恢复，所以列表一出来该藏的目录
+         * 已经是藏好的，不会先冒出来再收回去 —— 那是最难看的一种抖动。
+         */
+        val cached = DriveCache.load(uiContext, currentFid)
+        if (cached != null) {
+            mediaMark.clear()
+            mediaMark.putAll(cached.mediaMarks)
+            state = DriveState.Ready(cached.entries)
+        } else {
+            state = DriveState.Loading
+        }
+
+        /*
+         * ── 第二步：后台拉最新列表 ─────────────────────────────
+         *
+         * 这一步才是「网盘有了新资源要出现、删了要消失」的来源。
+         * 缓存只是先给用户看点东西，**不是最终答案**。
+         */
+        val fresh = try {
+            withContext(Dispatchers.IO) { quark.listDrive(store.cookie, currentFid) }
+        } catch (e: Exception) {
+            /*
+             * 拉取失败：有缓存就继续用缓存，**不要**把界面打成失败。
+             *
+             * 用户已经看到可用的列表了，一句「读取网盘失败」把它抹掉
+             * 是负优化 —— 多数情况只是网络抖一下。只有完全没缓存才报错。
+             */
+            if (cached == null) {
+                state = DriveState.Failed(e.message ?: "读取网盘失败")
+            }
+            return@LaunchedEffect
+        }
+
+        /*
+         * 比对：内容和缓存一致时不动 UI。
+         *
+         * 除了 fid 还要比 name —— 重命名上线后名字会变，
+         * 只比 fid 的话改完名字界面不刷新。
+         */
+        val changed = cached == null ||
+            cached.entries.size != fresh.size ||
+            cached.entries.zip(fresh).any { (a, b) -> a.fid != b.fid || a.name != b.name }
+
+        if (changed) {
+            state = DriveState.Ready(fresh)
+            // 目录内容变了，清掉已不存在的目录的标记，避免内存里留垃圾
+            if (cached != null) {
+                val freshFids = fresh.filter { it.isDir }.map { it.fid }.toSet()
+                mediaMark.keys.retainAll(freshFids)
+            }
+        }
+
+        /*
+         * ── 第三步：后台扫媒体标记 ─────────────────────────────
          */
         val ready = state as? DriveState.Ready ?: return@LaunchedEffect
         val dirFids = ready.entries.filter { it.isDir }.map { it.fid }
-        if (dirFids.isEmpty()) return@LaunchedEffect
-        if (lastScannedDirs == dirFids) return@LaunchedEffect
-        lastScannedDirs = dirFids
+        if (dirFids.isEmpty()) {
+            DriveCache.save(uiContext, currentFid, ready.entries, mediaMark.toMap())
+            return@LaunchedEffect
+        }
 
-        mediaMark.clear()
+        /*
+         * 只扫**还没标记过**的目录。
+         *
+         * 从缓存恢复的目录已经有标记，跳过；新出现的目录才需要扫。
+         * 这就是「增量」—— 而不是每次都从头来一遍。
+         */
+        val unscanned = dirFids.filter { mediaMark[it] == null }
+        if (unscanned.isEmpty()) {
+            DriveCache.save(uiContext, currentFid, ready.entries, mediaMark.toMap())
+            return@LaunchedEffect
+        }
+
         scanScope.launch {
-            MediaScanner.detectAll(quark, store.cookie, dirFids) { fid, isMedia ->
+            MediaScanner.detectAll(quark, store.cookie, unscanned) { fid, isMedia ->
                 mediaMark[fid] = isMedia
             }
+            /*
+             * 扫完落盘。
+             *
+             * 存**扫描完成后的完整状态**，下次进来能直接复用，
+             * 不用重启后的第一轮再扫一遍。
+             */
+            val snapshot = (state as? DriveState.Ready)?.entries ?: return@launch
+            DriveCache.save(uiContext, currentFid, snapshot, mediaMark.toMap())
         }
     }
 
@@ -368,18 +428,31 @@ fun DrivePage(
                         }
                     } else {
                         /*
-                         * 媒体识别过滤。
+                         * 显示过滤。
                          *
-                         * 三态处理，每一态都有明确理由：
+                         * ## 产品规则：只显示视频与音频
                          *
-                         * | 状态 | 显示 | 理由 |
+                         * 网盘里混着的图片、文档、压缩包、字幕（.ass/.srt）
+                         * 全部不显示。字幕虽然播放时要用，但它是**附属资源**，
+                         * 不该在列表里占一行跟影片平起平坐。
+                         *
+                         * ## 三态
+                         *
+                         * | 类型 | 显示 | 理由 |
                          * |---|---|---|
-                         * | 是文件 | 显示 | 文件本身就能判（视频/字幕），不需要扫 |
-                         * | 还没扫完 | 显示 | 先给用户看到东西，扫完再收敛，避免首屏空白 |
-                         * | 扫完=非媒体 | 藏（可展开） | 这才是要清理的噪音 |
+                         * | 目录 | 扫到有音视频才显示 | 见 MediaScanner |
+                         * | 音视频文件 | 显示 | 就是用户要的 |
+                         * | 其他文件 | 藏（可展开） | 图片/文档/压缩包/字幕都是噪音 |
                          */
                         val isHidden: (DriveEntry) -> Boolean = { e ->
-                            e.isDir && mediaMark[e.fid] == false
+                            if (e.isDir) {
+                                // 目录：扫完确认没音视频才藏
+                                mediaMark[e.fid] == false
+                            } else {
+                                // 文件：不是音视频就藏。这一条以前漏了，
+                                // 导致目录里图片、字体、压缩包全在列表里。
+                                !e.isMedia
+                            }
                         }
                         val hiddenCount = current.entries.count(isHidden)
                         val visible = current.entries.filter { e ->
@@ -387,8 +460,18 @@ fun DrivePage(
                         }
 
                         Text(
-                            "${current.entries.count { it.isDir }} 个文件夹 · " +
-                                "${current.entries.count { it.isVideo }} 个视频",
+                            buildString {
+                                append(current.entries.count { it.isDir })
+                                append(" 个文件夹 · ")
+                                append(current.entries.count { it.isVideo })
+                                append(" 个视频")
+                                val audio = current.entries.count { it.isAudio }
+                                if (audio > 0) {
+                                    append(" · ")
+                                    append(audio)
+                                    append(" 个音频")
+                                }
+                            },
                             color = DpTextDim,
                             fontSize = 11.sp,
                         )
@@ -572,7 +655,17 @@ private fun DriveEntryRow(
             .combinedClickable(
                 enabled = !disabled,
                 onClick = {
-                    if (entry.isDir) onOpenDir() else if (entry.isVideo) onPlay()
+                    /*
+                     * 音频也走播放。
+                     *
+                     * 音频和视频在播放器那边是同一套（VLC 都能放），
+                     * 区别只是有没有画面。`isMedia` 覆盖两者。
+                     */
+                    if (entry.isDir) {
+                        onOpenDir()
+                    } else if (entry.isMedia) {
+                        onPlay()
+                    }
                 },
                 onLongClick = onRename,
             ),
@@ -584,7 +677,17 @@ private fun DriveEntryRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
-                imageVector = if (entry.isDir) Icons.Default.Folder else Icons.Default.Movie,
+                imageVector = when {
+                    entry.isDir -> Icons.Default.Folder
+                    /*
+                     * 音频用音符图标，和视频区分开。
+                     *
+                     * 虽然都能播，但用户扫列表时需要一眼认出
+                     * 「这条是歌不是片」—— 用同一个影片图标会误导。
+                     */
+                    entry.isAudio -> Icons.Default.MusicNote
+                    else -> Icons.Default.Movie
+                },
                 contentDescription = null,
                 tint = when {
                     disabled -> DpTextDim.copy(alpha = 0.35f)
@@ -617,14 +720,19 @@ private fun DriveEntryRow(
                 disabled -> Text("非媒体", color = DpTextDim.copy(alpha = 0.5f), fontSize = 10.sp)
                 entry.isDir -> Text("›", color = DpTextDim, fontSize = 18.sp)
                 /*
-                 * 视频：**进度文字 + 播放按钮并排**。
+                 * 音视频：**进度文字 + 播放按钮并排**。
+                 *
+                 * 用 `isMedia` 而不是 `isVideo` —— 音频也要有播放按钮。
+                 * 音频没有「看到哪」，但 `snapshot` 对它恒为 null
+                 * （进度表只收视频），所以 `showProgress` 天然是 false，
+                 * 只显示按钮，不会画错进度条。
                  *
                  * ## 一次改错的地方（记下来）
                  *
                  * 我最初写成 `showProgress -> 进度文字`，把播放按钮
                  * 整个顶掉了，理由是「整行本来就能点」。
                  *
-                 * 那是想当然：绿色按钮是**明确的操作入口**，
+                 * 那是想当然：主色按钮是**明确的操作入口**，
                  * 用户扫一眼就知道这里能按。换成一行灰色百分比之后，
                  * 「能点」这件事只存在于设计者的脑子里，界面上没有。
                  * 有进度的视频反倒比没进度的更不像能播的东西，
@@ -633,7 +741,7 @@ private fun DriveEntryRow(
                  * 正确做法是两者都留：进度说明「看到哪」，
                  * 按钮说明「能播」。信息不冲突，并排占不了多少宽度。
                  */
-                entry.isVideo -> {
+                entry.isMedia -> {
                     if (showProgress) {
                         ProgressLabel(snapshot!!)
                         Spacer(Modifier.width(8.dp))

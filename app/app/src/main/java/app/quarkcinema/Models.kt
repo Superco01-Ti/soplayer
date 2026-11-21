@@ -32,6 +32,25 @@ data class DriveEntry(
     val isVideo: Boolean
         get() = !isDir && VIDEO_EXT.containsMatchIn(name)
 
+    /** 是不是音频文件。 */
+    val isAudio: Boolean
+        get() = !isDir && AUDIO_EXT.containsMatchIn(name)
+
+    /**
+     * 是不是音视频媒体文件。
+     *
+     * ## 为什么单独加这个而不是复用 [isVideo]
+     *
+     * 产品上「只显示视频与音频」，所以在**识别一个目录有没有内容**时，
+     * 音频和视频等价 —— 一个只有音乐专辑的目录也该显示出来。
+     *
+     * 但两者在**播放**上完全不同：音频走播放器没有画面，
+     * 视频有。所以 `isVideo` 和 `isAudio` 都要保留，
+     * 调用方各取所需，不能用 `isMedia` 一刀切。
+     */
+    val isMedia: Boolean
+        get() = isVideo || isAudio
+
     /** 是不是外挂字幕文件。 */
     val isSubtitle: Boolean
         get() = !isDir && subtitleMime() != null
@@ -67,6 +86,22 @@ data class DriveEntry(
     companion object {
         private val VIDEO_EXT =
             Regex("""\.(mkv|mp4|mov|avi|ts|m2ts|wmv|flv|webm|rmvb|m4v)$""", RegexOption.IGNORE_CASE)
+
+        /*
+         * 音频扩展名。
+         *
+         * 覆盖音乐和有声书两类常见格式：
+         *   · 无损：flac / ape / wav / wv
+         *   · 有损：mp3 / m4a / aac / ogg / opus / wma
+         *
+         * `m4a` 和 `m4b`（有声书）单独列出 —— 它们视频那边也认
+         * `m4v`，但音频不能混进视频列表，否则播放器没画面。
+         */
+        private val AUDIO_EXT =
+            Regex(
+                """\.(mp3|flac|wav|ape|wv|m4a|m4b|aac|ogg|oga|opus|wma|aiff|dsf|dff)$""",
+                RegexOption.IGNORE_CASE,
+            )
     }
 }
 

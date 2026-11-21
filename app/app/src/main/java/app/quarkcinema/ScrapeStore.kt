@@ -1,0 +1,247 @@
+package app.quarkcinema
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * 刮削绑定表。
+ *
+ * ## 存什么
+ *
+ * 两级绑定，对应 [ScrapeService] 降级链的前两级：
+ *
+ * ```
+ * SeriesBinding   目录级 —— 「这个文件夹是第 12345 号剧集」
+ * FileBinding     单集级 —— 「这个文件是第 12345 号剧集的 S01E03」
+ * ```
+ *
+ * ## 为什么同时存名字
+ *
+ * 用户改名后 fid 不变，但名字变了意味着**原来的识别可能已不成立**。
+ *
+ * 比如把「新建文件夹」改成「伟大的长征 (2024)」，fid 没变，但旧记录
+ * 是「识别失败」，必须重新刮。存下当时的名字就能比对：名字变了 →
+ * 该绑定作废 → 只重刮这一条，不用清空整库。
+ *
+ * 这正好支撑「改名后刷新可重刮」这个需求。
+ *
+ * ## 为什么用文件不用 SharedPreferences
+ *
+ * 和 [DriveCache] 同理：条目数会增长，SharedPreferences 是整份 XML
+ * 读写的，攒多了明显拖慢主线程。
+ *
+ * ## 零 Android 依赖
+ *
+ * 构造函数只收一个 `File` 目录，调用方传 `context.filesDir`。
+ * 这样 PC 端可以直接复用，JVM 单测也能跑。
+ *
+ * ## 为什么不直接用 android.util.Log
+ *
+ * `android.util.Log` 在 JVM 单测里是**桩**，调用会抛
+ * `RuntimeException: Method w in android.util.Log not mocked`。
+ *
+ * 而这里恰恰是 catch 块里用日志 —— 如果日志本身抛异常，
+ * 会把「读文件失败」升级成「整个构造失败」，比原来的问题更严重。
+ *
+ * 所以做成可注入的回调，默认什么都不做。
+ */
+class ScrapeStore(
+    private val dir: File,
+    /** 出错时的回调。调用方传 `android.util.Log::w` 之类；单测可不传。 */
+    private val log: ((String) -> Unit)? = null,
+) {
+
+    // ============================================================ 数据模型
+
+    /**
+     * 目录级绑定。
+     *
+     * @param season 目录本身指向某个季时才有值（`某剧 S02`）。
+     *        多数情况为 null —— 一个目录对应整部剧。
+     */
+    data class SeriesBinding(
+        val dirFid: String,
+        val dirName: String,
+        val mediaType: Int,
+        val tmdbId: Int,
+        val tmdbName: String,
+        val season: Int?,
+        val confidence: Float,
+        val manual: Boolean,
+        val updatedAt: Long,
+    )
+
+    /** 单集级绑定。目录级识别失败时逐集识别出来的结果。 */
+    data class FileBinding(
+        val fileFid: String,
+        val fileName: String,
+        val mediaType: Int,
+        val tmdbId: Int,
+        val tmdbName: String,
+        val season: Int,
+        val episode: Int,
+        val confidence: Float,
+        val manual: Boolean,
+        val updatedAt: Long,
+    )
+
+    // ============================================================ 读写
+
+    fun loadSeries(dirFid: String): SeriesBinding? = series[dirFid]
+
+    fun loadFile(fileFid: String): FileBinding? = files[fileFid]
+
+    /**
+     * 保存目录级绑定。
+     *
+     * 会**清掉该目录下所有单集绑定** —— 目录级一旦确认，单集级
+     * 那些零散结果就作废了（它们可能是错的不说，还会和目录级冲突）。
+     * 不清的话，用户先逐集识别、后来改名成功，会同时存在两套结论。
+     */
+    fun saveSeries(binding: SeriesBinding) {
+        series[binding.dirFid] = binding
+        files.keys
+            .filter { it.startsWith("${binding.dirFid}/") }
+            .forEach { files.remove(it) }
+        persist()
+    }
+
+    fun saveFile(binding: FileBinding) {
+        files[binding.fileFid] = binding
+        persist()
+    }
+
+    /** 删掉某条绑定（用户手动纠正、或名字变了要重刮时）。 */
+    fun removeSeries(dirFid: String) {
+        series.remove(dirFid)
+        persist()
+    }
+
+    fun removeFile(fileFid: String) {
+        files.remove(fileFid)
+        persist()
+    }
+
+    fun clear() {
+        series.clear()
+        files.clear()
+        persist()
+    }
+
+    // ============================================================ 内部
+
+    private val series = HashMap<String, SeriesBinding>()
+    private val files = HashMap<String, FileBinding>()
+    private var loaded = false
+
+    private fun ensureLoaded() {
+        if (loaded) return
+        loaded = true
+        try {
+            val f = File(dir, "scrape_bindings.json")
+            if (!f.exists()) return
+            val root = JSONObject(f.readText())
+
+            root.optJSONArray("series")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val fid = o.optString("dirFid")
+                    if (fid.isEmpty()) continue
+                    series[fid] = SeriesBinding(
+                        dirFid = fid,
+                        dirName = o.optString("dirName"),
+                        mediaType = o.optInt("mediaType", 3),
+                        tmdbId = o.optInt("tmdbId", 0),
+                        tmdbName = o.optString("tmdbName"),
+                        season = if (o.has("season") && !o.isNull("season")) o.optInt("season") else null,
+                        confidence = o.optDouble("confidence", 0.0).toFloat(),
+                        manual = o.optBoolean("manual", false),
+                        updatedAt = o.optLong("updatedAt", 0L),
+                    )
+                }
+            }
+
+            root.optJSONArray("files")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val fid = o.optString("fileFid")
+                    if (fid.isEmpty()) continue
+                    files[fid] = FileBinding(
+                        fileFid = fid,
+                        fileName = o.optString("fileName"),
+                        mediaType = o.optInt("mediaType", 3),
+                        tmdbId = o.optInt("tmdbId", 0),
+                        tmdbName = o.optString("tmdbName"),
+                        season = o.optInt("season", 1),
+                        episode = o.optInt("episode", 0),
+                        confidence = o.optDouble("confidence", 0.0).toFloat(),
+                        manual = o.optBoolean("manual", false),
+                        updatedAt = o.optLong("updatedAt", 0L),
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            /*
+             * 读失败就从空表开始，不抛。
+             *
+             * 绑定表丢了只是「要重刮一遍」，不该让整个刮削功能不可用。
+             * 但要留痕 —— 静默失败的缓存问题（SearchCache 那次）
+             * 排查了大半天。
+             */
+            log?.invoke("读绑定表失败：${e.message}")
+        }
+    }
+
+    private fun persist() {
+        try {
+            if (!dir.exists()) dir.mkdirs()
+
+            val seriesArr = JSONArray()
+            for (b in series.values) {
+                seriesArr.put(
+                    JSONObject()
+                        .put("dirFid", b.dirFid)
+                        .put("dirName", b.dirName)
+                        .put("mediaType", b.mediaType)
+                        .put("tmdbId", b.tmdbId)
+                        .put("tmdbName", b.tmdbName)
+                        .put("season", b.season ?: JSONObject.NULL)
+                        .put("confidence", b.confidence.toDouble())
+                        .put("manual", b.manual)
+                        .put("updatedAt", b.updatedAt),
+                )
+            }
+
+            val filesArr = JSONArray()
+            for (b in files.values) {
+                filesArr.put(
+                    JSONObject()
+                        .put("fileFid", b.fileFid)
+                        .put("fileName", b.fileName)
+                        .put("mediaType", b.mediaType)
+                        .put("tmdbId", b.tmdbId)
+                        .put("tmdbName", b.tmdbName)
+                        .put("season", b.season)
+                        .put("episode", b.episode)
+                        .put("confidence", b.confidence.toDouble())
+                        .put("manual", b.manual)
+                        .put("updatedAt", b.updatedAt),
+                )
+            }
+
+            val root = JSONObject()
+                .put("series", seriesArr)
+                .put("files", filesArr)
+
+            File(dir, "scrape_bindings.json").writeText(root.toString())
+        } catch (e: Exception) {
+            log?.invoke("写绑定表失败：${e.message}")
+        }
+    }
+
+    /** 初始化时加载一次。 */
+    init {
+        ensureLoaded()
+    }
+}

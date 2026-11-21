@@ -1,6 +1,7 @@
 package app.quarkcinema
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -322,5 +323,129 @@ class NameParserTest {
         assertEquals(2, r.episode)
         assertEquals(1, r.season)
         assertEquals("Some Show", r.primary)
+    }
+
+    // ======================================================== 形态分层
+    /*
+     * ## 为什么需要这组测试
+     *
+     * 早先 Parsed 只有 candidates 一个列表，调用方得靠
+     * `bareNumber != null` 之类反推「这个文件名是什么类型」。
+     *
+     * 结果就是 `17 4k.mkv` 这种歧义文件判不准 ——
+     * 它是电影《17》还是某剧第 17 集？没人说得清。
+     *
+     * 分层后形态在解析层定下来，调用方按形态分支。
+     */
+
+    @Test
+    fun `形态 有片名的是 Titled`() {
+        listOf(
+            "谷雨",
+            "伟大的长征",
+            "Some.Show.S01E02.1080p.mkv",
+            "《偷窥者2021》恐怖片HD.mp4",
+        ).forEach {
+            assertEquals(
+                "「$it」应该是 Titled",
+                NameParser.Parsed.Shape.Titled,
+                NameParser.parseFile(it).shape,
+            )
+        }
+    }
+
+    @Test
+    fun `形态 纯数字是 BareNumber`() {
+        listOf("01.mkv", "2012.mp4", "731.mp4", "1917.mkv").forEach {
+            assertEquals(
+                "「$it」应该是 BareNumber",
+                NameParser.Parsed.Shape.BareNumber,
+                NameParser.parseFile(it).shape,
+            )
+        }
+    }
+
+    @Test
+    fun `形态 数字加画质标签也是 BareNumber`() {
+        /*
+         * `17 4k.mkv` 剥掉 `4k` 后剩 `17` —— 复检后归 BareNumber。
+         *
+         * 这是对的：单看 `17` 无法判断它是电影《17》还是某剧第 17 集。
+         * 归成 BareNumber 后交给 `episodeNumbersAmong` 用同目录序列判断：
+         *
+         *   · 同目录还有 18/19/20 → 是集号
+         *   · 同目录只有它一个     → 是片名
+         */
+        val p = NameParser.parseFile("17 4k.mkv")
+        assertEquals(NameParser.Parsed.Shape.BareNumber, p.shape)
+        assertEquals(17, p.bareNumber)
+    }
+
+    @Test
+    fun `形态 带重名后缀的数字是 BareNumber`() {
+        /*
+         * ## 真机回归（必须守住）
+         *
+         * 网盘里同一文件重复下载会带 `(2)` `(3)` 后缀：
+         *
+         * ```
+         * 32(2).mkv  → 剥掉 (2) 后剩 `32`
+         * 09(3).mkv  → 剥掉 (3) 后剩 `09`
+         * ```
+         *
+         * 这些在「原始名是纯数字」的判断里不成立（`32(2)` 不是数字），
+         * 于是被判成 Titled，拿 `32` 去搜 TMDB 搜出《32》，
+         * 媒体库冒出 `(09)`、`02`、`04` 这些「电影」，还带「6 版」角标。
+         *
+         * 而它们其实是某部剧的分集文件。
+         *
+         * 所以剥完之后必须**再判一次纯数字**。
+         */
+        listOf(
+            "32(2).mkv" to 32,
+            "09(3).mkv" to 9,
+            "04(6).mkv" to 4,
+            "12(2).mkv" to 12,
+        ).forEach { (name, expected) ->
+            val p = NameParser.parseFile(name)
+            assertEquals(
+                "「$name」应该是 BareNumber",
+                NameParser.Parsed.Shape.BareNumber,
+                p.shape,
+            )
+            assertEquals("「$name」的值", expected, p.bareNumber)
+        }
+    }
+
+    @Test
+    fun `形态 纯标签是 OnlyTags`() {
+        listOf("1080p.WEB-DL.x264.mkv", "4K.HDR.mkv").forEach {
+            assertEquals(
+                "「$it」应该是 OnlyTags",
+                NameParser.Parsed.Shape.OnlyTags,
+                NameParser.parseFile(it).shape,
+            )
+        }
+    }
+
+    @Test
+    fun `形态 空名是 Unknown`() {
+        assertEquals(
+            NameParser.Parsed.Shape.Unknown,
+            NameParser.parseFile("").shape,
+        )
+    }
+
+    @Test
+    fun `形态 和 bareNumber 一致`() {
+        // 不变量：BareNumber 形态必须有 bareNumber 值，反之亦然
+        listOf("01.mkv", "2012.mp4", "谷雨", "Some.Show.S01E02.mkv").forEach { name ->
+            val p = NameParser.parseFile(name)
+            if (p.shape == NameParser.Parsed.Shape.BareNumber) {
+                assertNotNull("「$name」是 BareNumber 但没有值", p.bareNumber)
+            } else {
+                assertNull("「$name」不是 BareNumber 却有值", p.bareNumber)
+            }
+        }
     }
 }

@@ -470,8 +470,14 @@ class ScrapeService(
          */
         val bareNumbers = files.mapNotNull { f ->
             val p = NameParser.parseFile(f.name)
-            if (p.bareNumber != null && !p.hasEpisodeMark) f.fid to p.bareNumber else null
-        }
+            /*
+             * 用 shape 判断，不用 `bareNumber != null` 反推。
+             *
+             * 那是分层改造的意义：形态在解析层就定下来了，
+             * 调用方按形态分支，不用猜。
+             */
+            if (p.shape == NameParser.Parsed.Shape.BareNumber) f.fid to p.bareNumber else null
+        }.mapNotNull { (fid, n) -> if (n != null) fid to n else null }
         val episodeFids = episodeNumbersAmong(bareNumbers.map { it.second })
             .let { eps -> bareNumbers.filter { it.second in eps }.map { it.first }.toSet() }
 
@@ -500,7 +506,7 @@ class ScrapeService(
              *
              * `NameParser` 对「整名是数字」返回**空候选** ——
              * 那是刻意的：它不知道 `01` 是集号还是片名，
-             * 交给调用方判断（见 [Parsed.bareNumber]）。
+             * 交给调用方判断（见 [Parsed.shape] == BareNumber）。
              *
              * 但这里已经判定过「不是集号」，那它就只能是片名
              * （`2012.mp4` / `731.mp4` / `1917.mp4`）。
@@ -512,10 +518,10 @@ class ScrapeService(
              * 一旦 NameParser 开始返回候选，`assignEpisodes` 会把
              * `1920.mp4` 当片名处理。两边需求相反，只能在这里补。
              */
-            val queries = if (parsed.bareNumber != null && parsed.candidates.isEmpty()) {
-                listOf(parsed.bareNumber.toString())
-            } else {
-                parsed.candidates
+            val queries = when (parsed.shape) {
+                NameParser.Parsed.Shape.BareNumber ->
+                    listOfNotNull(parsed.bareNumber?.toString())
+                else -> parsed.candidates
             }
 
             for (q in queries) {

@@ -57,12 +57,60 @@ object NameParser {
         val episode: Int? = null,
         val hasEpisodeMark: Boolean = false,
         val bareNumber: Int? = null,
+        /**
+         * 这个文件名属于哪种形态。
+         *
+         * ## 为什么需要它（分层改造）
+         *
+         * 早先 `Parsed` 只有 `candidates` 一个列表，所有信息挤在一起。
+         * 后果是「调用方得自己猜这个文件名是什么类型」：
+         *
+         * ```
+         * 17 4k.mkv   → 是电影《17》？还是某剧第 17 集？
+         * 01.mkv      → 是集号？还是分辨率？
+         * ```
+         *
+         * 靠 `bareNumber != null` 反推，但那个字段本身也说不清。
+         *
+         * 加上这个字段后，形态判断在解析层就定下来，
+         * 调用方按形态分支，不用再猜。
+         *
+         * ## 参考
+         *
+         * 思路借鉴 GuessIt（Sonarr/Radarr 用的解析库）的「属性分层」：
+         * 它把 `title / year / season / episode / screen_size / source`
+         * 分开返回，互不干扰。我们做不到那么细，但至少要分清形态。
+         */
+        val shape: Shape = Shape.Unknown,
     ) {
         /** 最优先的候选名。 */
         val primary: String? get() = candidates.firstOrNull()
 
         /** 什么都没解析出来 —— 这种就交给用户改名。 */
         val isEmpty: Boolean get() = candidates.isEmpty()
+
+        /**
+         * 名字的形态。
+         *
+         * | 形态 | 例子 | 调用方该怎么做 |
+         * |---|---|---|
+         * | [Titled] | `谷雨` / `Some.Show.S01E01.mkv` | 直接拿候选去搜 |
+         * | [BareNumber] | `01` / `2012` | 看同目录有没有序列，再定是集号还是片名 |
+         * | [OnlyTags] | `1080p.WEB-DL.mkv` | 搜不了，跳过 |
+         */
+        enum class Shape {
+            /** 有可用的片名候选。 */
+            Titled,
+
+            /** 整名就是一个数字。歧义最大，要上下文。 */
+            BareNumber,
+
+            /** 剥完只剩标签，没有片名。 */
+            OnlyTags,
+
+            /** 空名字或解析不出任何东西。 */
+            Unknown,
+        }
     }
 
     // ================================================================ 入口
@@ -93,7 +141,11 @@ object NameParser {
         //    交调用方判断，这里只记录。
         val bare = s.toIntOrNull()
         if (bare != null) {
-            return Parsed(candidates = emptyList(), bareNumber = bare)
+            return Parsed(
+                candidates = emptyList(),
+                bareNumber = bare,
+                shape = Parsed.Shape.BareNumber,
+            )
         }
 
         // ③ 先找季集标记 —— **必须在剥标签之前**，因为标记之后的内容
@@ -222,15 +274,68 @@ object NameParser {
                 episode = episode,
                 hasEpisodeMark = hasMark,
                 bareNumber = null,
+                /*
+                 * 剥完什么都不剩。
+                 *
+                 * 两种可能：原串就是空/纯标签（`1080p.WEB-DL.mkv`），
+                 * 或者剥得太狠把片名也剥掉了。
+                 *
+                 * 前者是 OnlyTags（明确没片名），后者是 Unknown
+                 * （可能是我们的规则有问题）。
+                 */
+                shape = if (rawName.isBlank()) {
+                    Parsed.Shape.Unknown
+                } else {
+                    Parsed.Shape.OnlyTags
+                },
+            )
+        }
+
+        val cands = splitCandidates(s)
+
+        /*
+         * ⑨ 剥完之后再判一次纯数字。
+         *
+         * ## 为什么需要这一步（真机回归）
+         *
+         * 第 ② 步只在**原始名**是纯数字时生效。但真实文件名常带重名后缀：
+         *
+         * ```
+         * 32(2).mkv   → 剥掉 (2) 后剩 `32`
+         * 09(3).mkv   → 剥掉 (3) 后剩 `09`
+         * ```
+         *
+         * 这些在 ② 步不是纯数字（`32(2)`），走到这里才变成 `32` ——
+         * 于是被判成 Titled，拿 `32` 去搜 TMDB，搜出《32》这部电影，
+         * 媒体库里冒出 `(09)`、`02`、`04` 这些莫名其妙的「电影」，
+         * 还带「6 版」角标（6 个不同编号归到同一部）。
+         *
+         * 而它们其实是**某部剧的分集文件**（`伟大的长征/4K SDR/01.mkv`
+         * 那种结构被复制成了多份）。
+         *
+         * 复检后归成 BareNumber，交给调用方的 `episodeNumbersAmong`
+         * 用序列判断来定夺。
+         */
+        val reBare = s.toIntOrNull()
+        if (reBare != null) {
+            return Parsed(
+                candidates = emptyList(),
+                year = year,
+                season = season,
+                episode = episode,
+                hasEpisodeMark = hasMark,
+                bareNumber = reBare,
+                shape = Parsed.Shape.BareNumber,
             )
         }
 
         return Parsed(
-            candidates = splitCandidates(s),
+            candidates = cands,
             year = year,
             season = season,
             episode = episode,
             hasEpisodeMark = hasMark,
+            shape = if (cands.isEmpty()) Parsed.Shape.OnlyTags else Parsed.Shape.Titled,
         )
     }
 

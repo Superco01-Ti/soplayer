@@ -270,20 +270,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val app = getApplication<Application>()
 
         if (!savedInstanceStatePresent) {
-            // 干净启动：清掉旧快照，但不碰登录态
-            SearchCache.clear(app)
+            /*
+             * 干净启动：**不再清空搜索缓存**。
+             *
+             * ## 这里踩过一个大坑
+             *
+             * 原先这里调 `SearchCache.clear(app)`。当时缓存只有一份
+             * （`search_cache.json`），意义是「上次残留的快照作废」。
+             *
+             * 后来改成按关键词分文件、并做 stale-while-revalidate，
+             * `clear()` 同时变成了「删整个目录」。于是**每次正常启动
+             * 都把缓存清空** —— 缓存永远命中不了，用户永远要等上游
+             * 聚合那 20 秒。而且因为异常被 catch 吞掉，日志里一点
+             * 线索都没有。
+             *
+             * 现在语义变了：缓存是**资产**不是残留物，
+             * 干净启动应该保留它。真要作废由 TTL 和淘汰策略负责。
+             * `clear()` 只留给用户手动「清除搜索历史」这类显式动作。
+             */
             NavSnapshot.save(app, "")
             return
         }
 
-        val snapshot = SearchCache.load(app) ?: return
-        if (!snapshot.isFresh) return
+        /*
+         * 进程恢复时不知道上次搜的是什么词，所以取「任意一份」
+         * 最近写入的缓存（`loadAny`），不是按词查。
+         *
+         * 这里也不卡 TTL：过期结果照样先显示出来，总比空白好 ——
+         * 用户回来看到的是自己离开时的列表，想刷新再点一次搜索。
+         */
+        val snapshot = SearchCache.loadAny(app) ?: return
 
         keyword = snapshot.keyword
         searchState = SearchState.Success(
             hits = snapshot.hits,
-            // 恢复的结果没有真实耗时，用 0 表示「来自缓存」
-            elapsedMs = 0,
+            // 恢复的结果没有真实耗时，用缓存年龄表示「来自缓存」
+            elapsedMs = snapshot.ageMs,
         )
 
         /**

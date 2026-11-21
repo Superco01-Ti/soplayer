@@ -281,10 +281,45 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
          * 取消要在 scope.launch 之前，否则新旧会短暂并存。
          */
         searchJob?.cancel()
+
+        /*
+         * ## stale-while-revalidate
+         *
+         * 上游聚合热门片要 22 秒，这 22 秒让用户盯着转圈是不可接受的。
+         *
+         * 所以分两步：
+         *   1. 有缓存 → **立刻**显示（哪怕过期），并标注「刷新中」
+         *   2. 无论有没有缓存 → 后台继续拉新，拿到后整体替换
+         *
+         * 关键：**缓存不是终点，只是起点**。结果实时变化（上游会
+         * 源源不断加新分享），只读缓存会让用户永远看到旧列表。
+         *
+         * 缓存里的链接可能已失效（分享被删/改权限），所以显示时
+         * 带一句提示；用户点开报错会自己重搜，比空等 22 秒好。
+         */
+        val cached = SearchCache.load(context, term)
+        android.util.Log.i(
+            "SearchFlow",
+            "缓存查询 term=$term 命中=${cached != null} 条数=${cached?.hits?.size ?: 0} " +
+                "年龄=${cached?.ageMs?.div(1000) ?: -1}s",
+        )
+
         searchJob = scope.launch {
-            viewModel.updateSearchState(SearchState.Loading)
             transientError = null
             val started = System.currentTimeMillis()
+
+            if (cached != null) {
+                viewModel.updateSearchState(
+                    SearchState.Success(
+                        hits = cached.hits,
+                        elapsedMs = cached.ageMs,
+                        streaming = true,
+                    )
+                )
+            } else {
+                viewModel.updateSearchState(SearchState.Loading)
+            }
+
             try {
                 val hits = kuakeku.search(term) { partial ->
                     /*
@@ -294,8 +329,8 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                      * Loading 会把已有结果清空，用户就会看到列表
                      * 「出来→消失→再出来」的闪动。
                      *
-                     * 回调在 IO 线程，但 Compose 的 MutableState 写入
-                     * 本身线程安全，且这里只写不读，切主线程没必要。
+                     * 回调在 IO 线程，但这里只写不读 —— Compose 的
+                     * MutableState 写入本身线程安全。
                      */
                     viewModel.updateSearchState(
                         SearchState.Success(
@@ -313,7 +348,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                         streaming = false,
                     )
                 )
-                // 落盘，供切后台被回收后恢复
+                // 落盘，供下次 stale-while-revalidate 用
                 viewModel.rememberSearch(term, hits)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 /*
@@ -324,7 +359,24 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                  */
                 throw e
             } catch (e: Exception) {
-                viewModel.updateSearchState(SearchState.Failure(e.message ?: "搜索失败"))
+                /*
+                 * 刷新失败但手里有缓存 → **不要**把界面打成失败态。
+                 *
+                 * 用户已经看到可用的列表了，一句「搜索失败」把它
+                 * 抹掉是负优化。只在完全没结果时才报错。
+                 */
+                if (cached == null) {
+                    viewModel.updateSearchState(SearchState.Failure(e.message ?: "搜索失败"))
+                } else {
+                    viewModel.updateSearchState(
+                        SearchState.Success(
+                            hits = cached.hits,
+                            elapsedMs = cached.ageMs,
+                            streaming = false,
+                        )
+                    )
+                    transientError = "刷新失败（${e.message ?: "网络异常"}），显示的是缓存结果"
+                }
             }
         }
     }

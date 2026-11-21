@@ -180,7 +180,22 @@ private fun PlaylistRow(
                 text = when {
                     isCurrent -> "播放中"
                     item.isFinished -> "已看完"
-                    item.isInProgress -> "${(item.progressFraction * 100).toInt()}%"
+                    /*
+                     * 两位小数。
+                     *
+                     * 用 `Locale.US` 强制小数点 —— 中文/欧洲 locale 下
+                     * `%.2f` 可能输出逗号，和「百分比」的认知不符。
+                     *
+                     * 取整会丢掉信息：45.6% 和 45.9% 的观感差别不小，
+                     * 而两位数不占多少宽度。
+                     */
+                    item.isInProgress || item.progressFraction > 0f ->
+                        String.format(
+                            java.util.Locale.US,
+                            "%.2f%%",
+                            item.progressFraction * 100f,
+                        )
+
                     else -> "未看"
                 },
                 color = Color(0xFF8A94A6),
@@ -194,22 +209,32 @@ private fun PlaylistRow(
          *
          * 只给「看过」的项画 —— 未看的项画一条空槽是视觉噪音，
          * 反而看不清哪些有进度。
+         *
+         * 3dp 而不是 2dp：2dp 在 2.17:1 的长条界面上太细，
+         * 加上列表底色本来就暗，实测几乎看不见。
          */
         if (item.progressFraction > 0f) {
             Box(
                 modifier = Modifier
                     .padding(start = 16.dp, top = 4.dp, end = 4.dp)
                     .fillMaxWidth()
-                    .height(2.dp)
-                    .background(Color(0x33FFFFFF), shape = RoundedCornerShape(1.dp)),
+                    .height(3.dp)
+                    .background(Color(0x33FFFFFF), shape = RoundedCornerShape(1.5.dp)),
             ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth(item.progressFraction)
-                        .height(2.dp)
+                        .height(3.dp)
                         .background(
-                            if (isCurrent) Color(0xFF5B6EF5) else Color(0xFF6B7280),
-                            shape = RoundedCornerShape(1.dp),
+                            when {
+                                // 当前正在播：蓝色，最容易一眼定位
+                                isCurrent -> Color(0xFF5B6EF5)
+                                // 已看完：满格但压暗，暗示「可以跳下一集」
+                                item.isFinished -> Color(0xFF4B5563)
+                                // 看到一半：中性灰
+                                else -> Color(0xFF8B95A8)
+                            },
+                            shape = RoundedCornerShape(1.5.dp),
                         ),
                 )
             }

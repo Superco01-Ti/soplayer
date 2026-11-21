@@ -47,6 +47,23 @@ object PlaybackProgress {
      */
     private const val MIN_SAVE_MS = 10_000L
 
+    /*
+     * ## 为什么还要单独存时长和「已看完」标记
+     *
+     * 早先只存 `fid -> 位置`，看完就把记录删掉。这在**播放**上没问题，
+     * 但**播放列表**没法显示进度了：
+     *
+     * - 只知道位置、不知道总长 → 算不出百分比
+     * - 看完即删除 → 列表里那一集永远显示「未看」
+     *
+     * 所以补两个旁路键。用后缀而不是另开一个 prefs 文件，是为了
+     * 「同一份记录一起读写、一起清理」，不会出现位置清了标记还留着。
+     *
+     * fid 是 32 位 hex，不会撞上这两个后缀。
+     */
+    private const val SUFFIX_DURATION = ".dur"
+    private const val SUFFIX_FINISHED = ".fin"
+
     private fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -57,6 +74,36 @@ object PlaybackProgress {
             prefs(context).getLong(fid, 0L)
         } catch (e: Exception) {
             0L
+        }
+    }
+
+    /**
+     * 读上次记录的总时长；没播过返回 0。
+     *
+     * 播放列表靠它算百分比 —— 没有它就只能显示「未看」。
+     */
+    fun durationOf(context: Context, fid: String): Long {
+        if (fid.isEmpty()) return 0L
+        return try {
+            prefs(context).getLong(fid + SUFFIX_DURATION, 0L)
+        } catch (e: Exception) {
+            0L
+        }
+    }
+
+    /**
+     * 这一集是否已经看完。
+     *
+     * 判定依据是 `save` 时打下的标记，不是「位置接近结尾」——
+     * 因为看完会把位置清成 0（好让下次从头播），那时已经
+     * 算不出「接近结尾」了。
+     */
+    fun isFinished(context: Context, fid: String): Boolean {
+        if (fid.isEmpty()) return false
+        return try {
+            prefs(context).getBoolean(fid + SUFFIX_FINISHED, false)
+        } catch (e: Exception) {
+            false
         }
     }
 
@@ -73,11 +120,30 @@ object PlaybackProgress {
             val editor = prefs(context).edit()
 
             val nearEnd = durationMs > 0 && positionMs >= durationMs - NEAR_END_MARGIN_MS
-            if (nearEnd || positionMs < MIN_SAVE_MS) {
-                // 看完/几乎没看，清掉记录比留个坏位置好
+            if (nearEnd) {
+                /*
+                 * 看完了。
+                 *
+                 * 位置清掉（下次从头播，不能跳回片尾），
+                 * 但要留下时长 + 完成标记 —— 播放列表需要知道
+                 * 「这一集看过了」，否则永远显示「未看」。
+                 */
                 editor.remove(fid)
+                if (durationMs > 0) {
+                    editor.putLong(fid + SUFFIX_DURATION, durationMs)
+                }
+                editor.putBoolean(fid + SUFFIX_FINISHED, true)
+            } else if (positionMs < MIN_SAVE_MS) {
+                // 几乎没看，三样一起清干净
+                editor.remove(fid)
+                editor.remove(fid + SUFFIX_DURATION)
+                editor.remove(fid + SUFFIX_FINISHED)
             } else {
                 editor.putLong(fid, positionMs)
+                if (durationMs > 0) {
+                    editor.putLong(fid + SUFFIX_DURATION, durationMs)
+                }
+                editor.remove(fid + SUFFIX_FINISHED)
             }
             editor.apply()
         } catch (e: Exception) {
@@ -87,7 +153,11 @@ object PlaybackProgress {
 
     fun clear(context: Context, fid: String) {
         try {
-            prefs(context).edit().remove(fid).apply()
+            prefs(context).edit()
+                .remove(fid)
+                .remove(fid + SUFFIX_DURATION)
+                .remove(fid + SUFFIX_FINISHED)
+                .apply()
         } catch (e: Exception) {
             // 忽略
         }

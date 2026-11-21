@@ -94,18 +94,94 @@ fun DrivePage(
     // 刷新计数：转存完回来点一下能重拉
     var reloadTick by remember { mutableStateOf(0) }
 
+    /*
+     * 媒体识别的渐进结果：目录 fid → 是否含媒体。
+     *
+     * ## `remember` 不能省（真机踩过）
+     *
+     * 第一版写的是 `val mediaMark = mutableStateMapOf<...>()` ——
+     * 少了 `remember`。后果很隐蔽：
+     *
+     * - 每次重组都新建一个**空** Map
+     * - 扫描协程把结果写进**旧**实例
+     * - UI 读的是**新**实例，永远读不到
+     *
+     * 日志看着一切正常（「扫描完成：隐藏 11 个」），界面却一个不变。
+     * 凡是 `mutableStateXxxOf` 都必须 `remember`，否则它就不是状态。
+     */
+    val mediaMark = remember {
+        androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
+    }
+
+    /** 是否把「非媒体资源」也摆出来（摆出来但不可点）。 */
+    var showNonMedia by remember { mutableStateOf(false) }
+
     val currentFid = crumbs.lastOrNull()?.first ?: "0"
+
+    /*
+     * 扫描用**独立的 scope**，不用 LaunchedEffect 那个。
+     *
+     * ## 为什么必须分开
+     *
+     * `LaunchedEffect` 的 key（currentFid / reloadTick）一变，
+     * 整个 block 会被取消 —— 连带把正在跑的扫描砍掉。
+     * 真机踩过：日志里一片 `The coroutine scope left the composition`，
+     * 扫描刚开始就死，结果一个都没标记上。
+     *
+     * `rememberCoroutineScope` 只要页面还在就一直活着，
+     * 只在真正离开页面时才取消，这才是扫描该有的生命周期。
+     */
+    val scanScope = rememberCoroutineScope()
+
+    /*
+     * 上次扫描过的目录集合。
+     *
+     * 防止同一个目录被反复扫。真机日志见过每 7~8 秒重复触发一次
+     * （`LaunchedEffect` 因为上层状态变化重启），虽然缓存让第二次
+     * 瞬间完成，但 `mediaMark.clear()` + 重填会让列表闪一下，
+     * 而且白跑一遍协程调度。
+     */
+    var lastScannedDirs by remember { mutableStateOf<List<String>?>(null) }
 
     LaunchedEffect(currentFid, reloadTick) {
         if (!store.hasCookie) {
             state = DriveState.Failed("请先登录夸克网盘")
             return@LaunchedEffect
         }
+        /*
+         * 只有用户主动点刷新（reloadTick 变化）才清缓存。
+         * 单纯切目录时缓存仍然有效，能省掉重复请求。
+         */
+        if (reloadTick > 0) {
+            MediaScanner.invalidate()
+            lastScannedDirs = null
+        }
+
         state = DriveState.Loading
         state = try {
-            DriveState.Ready(quark.listDrive(store.cookie, currentFid))
+            val loaded = quark.listDrive(store.cookie, currentFid)
+            DriveState.Ready(loaded)
         } catch (e: Exception) {
             DriveState.Failed(e.message ?: "读取网盘失败")
+        }
+
+        /*
+         * 列表已上屏，再在后台扫目录。
+         *
+         * 顺序很重要：先 setState 让用户立刻看到东西，再逐格标记。
+         * 反过来的话首屏要多等好几秒（几十个目录 × 每次请求）。
+         */
+        val ready = state as? DriveState.Ready ?: return@LaunchedEffect
+        val dirFids = ready.entries.filter { it.isDir }.map { it.fid }
+        if (dirFids.isEmpty()) return@LaunchedEffect
+        if (lastScannedDirs == dirFids) return@LaunchedEffect
+        lastScannedDirs = dirFids
+
+        mediaMark.clear()
+        scanScope.launch {
+            MediaScanner.detectAll(quark, store.cookie, dirFids) { fid, isMedia ->
+                mediaMark[fid] = isMedia
+            }
         }
     }
 
@@ -193,21 +269,79 @@ fun DrivePage(
                             }
                         }
                     } else {
+                        /*
+                         * 媒体识别过滤。
+                         *
+                         * 三态处理，每一态都有明确理由：
+                         *
+                         * | 状态 | 显示 | 理由 |
+                         * |---|---|---|
+                         * | 是文件 | 显示 | 文件本身就能判（视频/字幕），不需要扫 |
+                         * | 还没扫完 | 显示 | 先给用户看到东西，扫完再收敛，避免首屏空白 |
+                         * | 扫完=非媒体 | 藏（可展开） | 这才是要清理的噪音 |
+                         */
+                        val isHidden: (DriveEntry) -> Boolean = { e ->
+                            e.isDir && mediaMark[e.fid] == false
+                        }
+                        val hiddenCount = current.entries.count(isHidden)
+                        val visible = current.entries.filter { e ->
+                            !isHidden(e) || showNonMedia
+                        }
+
                         Text(
                             "${current.entries.count { it.isDir }} 个文件夹 · " +
                                 "${current.entries.count { it.isVideo }} 个视频",
                             color = DpTextDim,
                             fontSize = 11.sp,
                         )
+
+                        /*
+                         * 隐藏提示条。
+                         *
+                         * 只在真的有东西被藏起来时出现 —— 没有噪音的目录
+                         * 说一句「已隐藏 0 项」纯属打扰。
+                         *
+                         * 点一下展开/收起：展开后那些项仍然**不可点**，
+                         * 因为它们的意义只是「我知道这里有东西，但不用」。
+                         */
+                        if (hiddenCount > 0) {
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0x14FFFFFF), RoundedCornerShape(6.dp))
+                                    .clickable { showNonMedia = !showNonMedia }
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = if (showNonMedia) {
+                                        "已显示 $hiddenCount 个非媒体资源（不可交互），点击收起"
+                                    } else {
+                                        "非媒体资源已隐藏（$hiddenCount 个），点击可显示"
+                                    },
+                                    color = DpTextDim,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = if (showNonMedia) "▾" else "▸",
+                                    color = DpTextDim,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+
                         Spacer(Modifier.height(10.dp))
 
                         LazyColumn(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.fillMaxSize(),
                         ) {
-                            items(current.entries, key = { it.fid }) { entry ->
+                            items(visible, key = { it.fid }) { entry ->
                                 DriveEntryRow(
                                     entry = entry,
+                                    disabled = isHidden(entry),
                                     onOpenDir = { viewModel.enterDir(entry.fid, entry.name) },
                                     onPlay = { onPlay(entry, current.entries) },
                                 )
@@ -223,6 +357,14 @@ fun DrivePage(
 @Composable
 private fun DriveEntryRow(
     entry: DriveEntry,
+    /**
+     * 是否为「已确认的非媒体资源」。
+     *
+     * 这类项只在用户主动展开时才渲染，且**完全不可交互** ——
+     * 不响应点击、文字压暗。它们存在的意义只是让用户确认
+     * 「系统没把我的东西弄丢」，而不是让他去操作。
+     */
+    disabled: Boolean = false,
     onOpenDir: () -> Unit,
     onPlay: () -> Unit,
 ) {
@@ -230,33 +372,44 @@ private fun DriveEntryRow(
         modifier = Modifier
             .fillMaxWidth()
             .background(DpCard, RoundedCornerShape(8.dp))
-            .clickable { if (entry.isDir) onOpenDir() else if (entry.isVideo) onPlay() }
+            .clickable(enabled = !disabled) {
+                if (entry.isDir) onOpenDir() else if (entry.isVideo) onPlay()
+            }
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
             imageVector = if (entry.isDir) Icons.Default.Folder else Icons.Default.Movie,
             contentDescription = null,
-            tint = if (entry.isDir) DpFolder else DpTextDim,
+            tint = when {
+                disabled -> DpTextDim.copy(alpha = 0.35f)
+                entry.isDir -> DpFolder
+                else -> DpTextDim
+            },
             modifier = Modifier.size(18.dp),
         )
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 entry.name,
-                color = DpTextMain,
+                color = if (disabled) DpTextDim.copy(alpha = 0.5f) else DpTextMain,
                 fontSize = 13.sp,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             if (entry.readableSize.isNotEmpty()) {
                 Spacer(Modifier.height(2.dp))
-                Text(entry.readableSize, color = DpTextDim, fontSize = 10.sp)
+                Text(
+                    entry.readableSize,
+                    color = DpTextDim.copy(alpha = if (disabled) 0.4f else 1f),
+                    fontSize = 10.sp,
+                )
             }
         }
         Spacer(Modifier.width(8.dp))
 
         when {
+            disabled -> Text("非媒体", color = DpTextDim.copy(alpha = 0.5f), fontSize = 10.sp)
             entry.isDir -> Text("›", color = DpTextDim, fontSize = 18.sp)
             entry.isVideo -> Box(
                 modifier = Modifier

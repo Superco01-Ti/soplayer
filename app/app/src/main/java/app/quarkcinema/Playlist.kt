@@ -51,22 +51,34 @@ data class Playlist(
         val sizeBytes: Long = 0L,
         val progressMs: Long = 0L,
         val durationMs: Long = 0L,
+        /**
+         * 是否已看完。
+         *
+         * ## 为什么不靠 `progressMs >= durationMs - 30s` 算
+         *
+         * 因为看完时会把位置清成 0（让下次从头播）。那一刻之后
+         * 位置和时长对不上，算出来永远是「没进度」——
+         * 列表里那一集就会一直显示「未看」。
+         *
+         * 所以完成状态由 `PlaybackProgress` 单独打标记，这里透传。
+         */
+        val finished: Boolean = false,
     ) {
-        /** 已看进度 0f~1f；没看过或时长未知时返回 0。 */
+        /** 已看进度 0f~1f；看完恒为 1，没看过或时长未知返回 0。 */
         val progressFraction: Float
-            get() = if (durationMs > 0) {
-                (progressMs.toFloat() / durationMs).coerceIn(0f, 1f)
-            } else {
-                0f
+            get() = when {
+                finished -> 1f
+                durationMs > 0 -> (progressMs.toFloat() / durationMs).coerceIn(0f, 1f)
+                else -> 0f
             }
 
-        /** 是否已看完（留 30 秒余量，和 `PlaybackProgress` 的判定一致）。 */
+        /** 是否已看完。 */
         val isFinished: Boolean
-            get() = durationMs > 0 && progressMs >= durationMs - 30_000L
+            get() = finished
 
         /** 是否看过但没看完。 */
         val isInProgress: Boolean
-            get() = progressMs > 10_000L && !isFinished
+            get() = !finished && progressMs > 10_000L
     }
 }
 
@@ -99,6 +111,8 @@ object PlaylistLoader {
                     name = displayName(currentName),
                     sizeBytes = currentSize,
                     progressMs = PlaybackProgress.positionOf(context, currentFid),
+                    durationMs = PlaybackProgress.durationOf(context, currentFid),
+                    finished = PlaybackProgress.isFinished(context, currentFid),
                 )
             ),
             currentIndex = 0,
@@ -139,18 +153,20 @@ object PlaylistLoader {
         val sorted = videos.sortedBy { it.name.lowercase() }
 
         val items = sorted.map { e ->
-            val prog = PlaybackProgress.positionOf(context, e.fid)
+            /*
+             * 三样都从 `PlaybackProgress` 读。
+             *
+             * 早先这里写的是 `durationMs = if (...) 0L else 0L` ——
+             * 三元两边都是 0，等于永远读不到时长，于是进度条一帧都
+             * 没画过、百分比恒为 0%。这次一并修正。
+             */
             Playlist.Item(
                 fid = e.fid,
                 name = displayName(e.name),
                 sizeBytes = e.size,
-                progressMs = prog,
-                /*
-                 * 总时长只有当前播放项能立刻知道（VLC 报的）。
-                 * 其他项要等真正播过才有记录 —— 这里拿不到就留 0，
-                 * 进度条会显示成"未看"，这是可接受的近似。
-                 */
-                durationMs = if (e.fid == currentFid) 0L else 0L,
+                progressMs = PlaybackProgress.positionOf(context, e.fid),
+                durationMs = PlaybackProgress.durationOf(context, e.fid),
+                finished = PlaybackProgress.isFinished(context, e.fid),
             )
         }
 
@@ -174,6 +190,8 @@ object PlaylistLoader {
                         name = displayName(currentName),
                         sizeBytes = currentSize,
                         progressMs = PlaybackProgress.positionOf(context, currentFid),
+                        durationMs = PlaybackProgress.durationOf(context, currentFid),
+                        finished = PlaybackProgress.isFinished(context, currentFid),
                     )
                 ) + items,
                 currentIndex = 0,

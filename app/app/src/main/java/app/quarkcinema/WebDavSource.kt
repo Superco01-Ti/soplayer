@@ -125,12 +125,23 @@ class WebDavSource(
         if (basePath.isNotEmpty() && rel.startsWith(basePath)) {
             rel = rel.removePrefix(basePath)
         }
-        return rel.trim('/')
+        /*
+         * WebDAV 服务端（AList/群晖等）返回的 href 常是 URL-encoded，
+         * 如 `%E5%A4%B8%E5%85%8B` = 「夸克」。不解码的话 fid 是编码串、
+         * 目录名也乱码。解码成 UTF-8。
+         */
+        return java.net.URLDecoder.decode(rel.trim('/'), "UTF-8")
     }
 
     private fun normalizedBase(path: String): String = path.trim('/')
 
     override suspend fun playOf(path: String, siblings: List<DriveEntry>?): PlaySession {
+        /*
+         * 用解码后的中文路径，不手动 percent-encode。
+         *
+         * 真机踩坑：AList 对 `%E5%A4%B8...` 编码路径会返回 401
+         * （鉴权 bug），而明文中文路径反而正常。VLC 能直接读 UTF-8 URL。
+         */
         val url = fullUrl(path)
         /*
          * Basic Auth 很短，直接给 VLC 的 header。

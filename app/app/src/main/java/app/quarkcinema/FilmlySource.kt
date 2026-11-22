@@ -111,15 +111,21 @@ class FilmlySource(
         }
 
         // 匹配并写绑定
-        val matched = applyToBindings(works)
+        val (hits, written) = applyToBindings(works)
         val now = System.currentTimeMillis()
         persistIndex(works, now)
 
+        val message = when {
+            written > 0 -> "爆米花 ${works.size} 部作品，已为 $written 个文件写入识别结果"
+            hits > 0 -> "爆米花 ${works.size} 部作品，$hits 个文件已有正确绑定，无需更新"
+            else -> "爆米花 ${works.size} 部作品，暂无可匹配的网盘文件"
+        }
+
         return Result(
             works = works.size,
-            matched = matched,
+            matched = written,
             success = true,
-            message = "爆米花 ${works.size} 部作品，匹配到 $matched 个可播放资源",
+            message = message,
             syncedAt = now,
         )
     }
@@ -145,10 +151,11 @@ class FilmlySource(
      * 这是外部源给的结论，不该被自动重刮覆盖。
      * manual 标记让原生刮削跳过这些条目。
      *
-     * @return 写入的绑定数
+     * @return 命中文件数（含已有绑定的）和新增写入数
      */
-    private fun applyToBindings(works: List<Work>): Int {
+    private fun applyToBindings(works: List<Work>): Pair<Int, Int> {
         val media = index.allMediaFiles()
+        var hits = 0
         var written = 0
         val now = System.currentTimeMillis()
 
@@ -162,6 +169,7 @@ class FilmlySource(
             for (node in media) {
                 val path = index.pathOf(node.fid)
                 if (keys.none { path.contains(it, ignoreCase = true) }) continue
+                hits++
 
                 // 已经有绑定的不覆盖（尊重已有结论）
                 if (store.loadFile(node.fid) != null) continue
@@ -183,7 +191,7 @@ class FilmlySource(
                 written++
             }
         }
-        return written
+        return hits to written
     }
 
     /** 持久化作品元数据（含海报），供媒体库补图。 */

@@ -27,6 +27,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -85,40 +86,52 @@ fun MediaLibraryPage(
     var catalog by remember { mutableStateOf<MediaLibrary.Catalog?>(null) }
     var loading by remember { mutableStateOf(true) }
     var refreshTick by remember { mutableStateOf(0) }
-    var metaFilling by remember { mutableStateOf(false) }
-
-    /** 扫描进度。null = 没在扫描。 */
-    var scanProgress by remember { mutableStateOf<LibraryScanner.Progress?>(null) }
 
     /*
-     * 同步进度。
+     * 刮削状态来自 ViewModel，不是本页。
      *
-     * 扫描前先同步网盘结构（见 startScan），这是那一阶段的进度。
-     * 和 scanProgress 分开是因为两阶段耗时差异大：
-     * 同步几秒，扫描几分钟 —— 混在一个进度条里会让用户以为卡住了。
+     * ## 这是「刮削不依赖前台」的关键
+     *
+     * 早先所有进度都是 `remember { mutableStateOf(...) }` ——
+     * 那是 Composable 的局部状态，页面销毁就没了，而且
+     * `rememberCoroutineScope` 会连带取消正在跑的刮削。
+     *
+     * 现在：
+     * ```
+     * ScrapeRunner（活到进程结束）
+     *      └─ StateFlow<State> → collectAsState → 本页只负责显示
+     * ```
+     *
+     * 用户切走再回来，StateFlow 里还是当前阶段，进度条照样在转。
      */
-    var syncProgress by remember { mutableStateOf<DriveSync.Progress?>(null) }
+    val runner = viewModel.scrapeRunner
+    val runnerState by runner.state.collectAsState()
 
     /*
      * 刮削方式。
      *
      * 存在本地 —— 用户选过一次就记住，下次进来还是那种。
-     * 不每次重选：他既然选了 AI，说明认可那种方式。
      */
-    var mode by remember { mutableStateOf(loadScrapeMode(appContext)) }
+    var mode by remember { mutableStateOf(ScrapeMode.load(appContext)) }
     var showModeSheet by remember { mutableStateOf(false) }
 
-    /* AI 刮削的进度与结果。 */
-    var aiRunning by remember { mutableStateOf(false) }
-    var aiProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
-    var aiMessage by remember { mutableStateOf<String?>(null) }
-    var aiProposals by remember { mutableStateOf<List<ScrapeTools.GroupProposal>>(emptyList()) }
-    /** 上一次扫描结果。 */
-    var scanResult by remember { mutableStateOf<LibraryScanner.Result?>(null) }
-
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
-    /** 扫描任务句柄，用于取消。 */
-    var scanJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    /**
+     * 从 ScrapeRunner 的状态推导出 UI 需要的几个布尔/数值。
+     *
+     * 这样下面那一大片 UI 代码不用改 —— 它们读的还是
+     * `scanProgress` / `syncProgress` / `aiRunning` 这些名字，
+     * 但值来自 StateFlow 而不是局部状态。
+     */
+    val scanProgress: LibraryScanner.Progress? =
+        (runnerState as? ScrapeRunner.State.Scanning)?.progress
+    val syncProgress: DriveSync.Progress? =
+        (runnerState as? ScrapeRunner.State.Syncing)?.progress
+    val aiRunning: Boolean = runnerState is ScrapeRunner.State.Thinking
+    val aiProgress: Pair<Int, Int>? = (runnerState as? ScrapeRunner.State.Thinking)
+        ?.let { it.done to it.total }
+    val aiProposals: List<ScrapeTools.GroupProposal> =
+        (runnerState as? ScrapeRunner.State.Proposing)?.proposals ?: emptyList()
+    val metaFilling: Boolean = runnerState is ScrapeRunner.State.Scanning
 
     /**
      * 重聚合一次。
@@ -160,7 +173,16 @@ fun MediaLibraryPage(
         val missing = scrape.library.missingMeta(bindings, files)
         if (missing.isEmpty()) return@LaunchedEffect
 
-        metaFilling = true
+        /*
+         * 这里不再维护 `metaFilling` 标志。
+         *
+         * 早先它是本页的局部状态，补元信息时置 true 转圈。
+         * 现在 spinner 跟着 `ScrapeRunner.State.Scanning` 走 ——
+         * 那是「刮削在跑」的准确信号。
+         *
+         * 进入页面时的补元（别的会话留下的缺图）是**静默**的：
+         * 海报一条条出现，不需要一个转圈打断用户。
+         */
         for ((tmdbId, mediaType) in missing) {
             val detail = scrape.tmdb?.detail(tmdbId, mediaType) ?: continue
             scrape.library.putMeta(MediaLibrary.metaOf(detail))
@@ -172,230 +194,31 @@ fun MediaLibraryPage(
              */
             catalog = scrape.library.buildCatalog(bindings = bindings, files = files)
         }
-        metaFilling = false
-    }
-
-    suspend fun runNativeScan(svc: ScrapeService) {
-        scanProgress = LibraryScanner.Progress(0, 0, "正在扫描目录…", 0)
-
-        val scanner = LibraryScanner(
-            listDir = { fid -> quark.listDrive(cookie, fid) },
-            scrape = svc,
-            store = scrape.store,
-        )
-
-        try {
-            scanResult = scanner.scanAll { p ->
-                scanProgress = p
-                rebuild()
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            scanResult = LibraryScanner.Result(0, 0, 0, cancelled = true)
-        } catch (e: Exception) {
-            android.util.Log.w("Scrape", "原生扫描失败：${e.message}")
-            scanResult = LibraryScanner.Result(0, 0, 0, cancelled = true)
-        }
     }
 
     /**
-     * AI 刮削：映射表 + 模型判断。
+     * 启动刮削。
      *
-     * ## 流程
+     * ## 交给 ViewModel 的 ScrapeRunner
      *
-     * ```
-     * 映射表 → 分批 → 每批一轮对话 → 提议
-     *                                    ↓
-     *                            用户确认后落库
-     * ```
+     * 不在这里 `launch` —— 那样协程绑 Composable 生命周期，
+     * 用户切走页面就被取消。
      *
-     * ## 为什么提议要用户确认
-     *
-     * AI 会判错。自动应用意味着用户看到莫名其妙的海报，
-     * 而且不知道是哪一步出的错。
-     *
-     * 让他看一眼提议再决定 —— 比事后排查便宜得多。
-     */
-    suspend fun runAiScan(svc: ScrapeService) {
-        val aiConfig = AiConfig(appContext)
-        if (!aiConfig.isReady) {
-            aiMessage = "还没配置 AI，去设置里填一下"
-            return
-        }
-
-        val tmdb = scrape.tmdb
-        if (tmdb == null) {
-            aiMessage = "AI 刮削需要 TMDB 凭证"
-            return
-        }
-
-        /*
-         * ① 先跑原生识别打底（真机教训）。
-         *
-         * ## 为什么不能跳过这一步
-         *
-         * 早先 AI 模式**完全跳过**原生识别，只写 AI 的提议。
-         * 真机结果：原生能识别 9 部，AI 模式只出 4 部 ——
-         * 谷雨、伟大的长征、偷窥者全丢了。
-         *
-         * 原因很直白：原生擅长「名字规范、带季集标记」的资源，
-         * 那些目录 AI 根本不会被问到（`collectCandidates` 只挑
-         * 混装目录和污染名），于是两头都不管。
-         *
-         * 正确的关系是**叠加**不是**替代**：
-         *
-         * ```
-         * ① 原生识别 → 打底（覆盖大部分规范资源）
-         * ② AI 判断  → 补充（混装目录、污染名、跨目录合并）
-         * ```
-         */
-        aiMessage = "第一步：规则识别打底…"
-        runNativeScan(svc)
-
-        val nativeCount = scrape.store.allSeries().size + scrape.store.allFiles().size
-
-        /*
-         * ② 再让 AI 补充。
-         */
-        aiMessage = "第二步：AI 判断需要合并的目录…"
-        aiRunning = true
-
-        try {
-            val tools = ScrapeTools(
-                driveIndex = scrape.driveIndex,
-                tmdb = tmdb,
-            ).withBudget(ScrapeTools.Budget())
-
-            val orch = AiScrapeOrchestrator(
-                client = AiClient(aiConfig),
-                tools = tools,
-                config = aiConfig,
-            )
-
-            val outcome = orch.run { done, total, note ->
-                aiProgress = done to total
-                aiMessage = "第二步：$note"
-            }
-
-            aiProposals = outcome.proposals
-            aiRunning = false
-
-            if (outcome.proposals.isEmpty()) {
-                aiMessage = if (outcome.failedBatches > 0) {
-                    "规则识别 $nativeCount 条；AI 有 ${outcome.failedBatches} 批出错，检查 API 配置"
-                } else {
-                    "规则识别 $nativeCount 条；AI 没找到需要额外合并的目录"
-                }
-            } else {
-                aiMessage = "规则识别 $nativeCount 条；AI 另有 ${outcome.proposals.size} 组建议合并"
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            aiRunning = false
-            aiMessage = "已取消（规则识别的结果已保留）"
-        } catch (e: Exception) {
-            aiRunning = false
-            aiMessage = "AI 刮削失败：${e.message}"
-        }
-    }
-    /**
-     * 启动全库扫描。
-     *
-     * ## 流式的关键
-     *
-     * `onProgress` 每处理完一个目录就回调一次，回调里做两件事：
-     *
-     *   1. 更新进度条
-     *   2. **重聚合一次** —— 刚识别出的那部剧立刻出现在海报墙上
-     *
-     * 所以扫描过程中用户会看到海报一张张冒出来，而不是等全部扫完
-     * 才 «哗» 地出现一堆。
+     * `ScrapeRunner` 自己持 scope，活到进程结束；本页只订阅状态。
      */
     fun startScan() {
-        val svc = viewModel.scrape.serviceOrNull() ?: return
+        ScrapeMode.save(appContext, mode)
 
         /*
-         * 记住选择。
+         * 把网盘数据源注入给 runner。
          *
-         * 弹窗里选的时候已经存过一次，这里再存一次是**幂等兜底**：
-         * 将来如果从别处（比如设置页、快捷方式）调 startScan，
-         * 也不会漏记。多写一次 prefs 的成本可以忽略。
+         * 每次启动都注入一次 —— `cookie` 是 Composable 参数，
+         * 可能因为重新登录而变化。注入是幂等的，多写一次没成本。
          */
-        saveScrapeMode(appContext, mode)
+        viewModel.bindScrapeRunner { fid -> quark.listDrive(cookie, fid) }
 
-        scanJob = scope.launch {
-            scanResult = null
-
-            /*
-             * ① 先同步网盘结构到映射表。
-             *
-             * ## 两种模式都需要
-             *
-             * 原生模式本来不依赖映射表，但同步本身很快（几秒到几十秒），
-             * 而且同步完能让后续的「列目录」走本地缓存 —— 整体更快。
-             *
-             * AI 模式则**必须**有映射表：AI 要一次看到整棵树才能判断
-             * 「这几个目录是不是同一部剧」，而 API 一次只能列一层。
-             *
-             * 同步失败不阻断 —— 原生模式照样能跑，AI 模式会退化成
-             * 目录级识别（仍然比什么都不做好）。
-             */
-            try {
-                val sync = DriveSync(
-                    listDir = { fid -> quark.listDrive(cookie, fid) },
-                    index = scrape.driveIndex,
-                )
-                syncProgress = DriveSync.Progress(0, 0, 0, "正在同步网盘结构…")
-                sync.sync { p -> syncProgress = p }
-                syncProgress = null
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                syncProgress = null
-                scanResult = LibraryScanner.Result(0, 0, 0, cancelled = true)
-                return@launch
-            } catch (e: Exception) {
-                android.util.Log.w("Scrape", "同步网盘失败：${e.message}")
-                syncProgress = null
-            }
-
-            /*
-             * ② 按模式走不同的识别路径。
-             */
-            when (mode) {
-                ScrapeMode.NATIVE -> runNativeScan(svc)
-                ScrapeMode.AI -> runAiScan(svc)
-            }
-
-            /*
-             * ③ 补齐元信息（两种模式共用）。
-             *
-             * 识别出的新条目还没有海报 —— 这里统一拉详情。
-             * 每条拉完立刻重聚合，海报一张张出现。
-             */
-            try {
-                val bindings = scrape.store.allSeries()
-                val files = scrape.store.allFiles()
-                val missing = scrape.library.missingMeta(bindings, files)
-                if (missing.isNotEmpty()) {
-                    metaFilling = true
-                    for ((tmdbId, mediaType) in missing) {
-                        val detail = scrape.tmdb?.detail(tmdbId, mediaType) ?: continue
-                        scrape.library.putMeta(MediaLibrary.metaOf(detail))
-                        rebuild()
-                    }
-                    metaFilling = false
-                }
-            } finally {
-                scanProgress = null
-                syncProgress = null
-                scanJob = null
-            }
-        }
+        runner.start(mode)
     }
-
-    /**
-     * 原生刮削：规则 + 分数阈值。
-     *
-     * `onProgress` 每处理完一个目录就回调一次，回调里重聚合 ——
-     * 刚识别出的那部剧立刻出现在海报墙上。
-     */
 
     Column(
         modifier = Modifier
@@ -462,7 +285,7 @@ fun MediaLibraryPage(
                     )
                     .clickable {
                         if (scanning) {
-                            scanJob?.cancel()
+                            runner.cancel()
                         } else {
                             showModeSheet = true
                         }
@@ -537,7 +360,7 @@ fun MediaLibraryPage(
                  */
                 onPick = { picked ->
                     mode = picked
-                    saveScrapeMode(appContext, picked)
+                    ScrapeMode.save(appContext, picked)
                 },
                 onStart = {
                     showModeSheet = false
@@ -576,10 +399,26 @@ fun MediaLibraryPage(
             }
         }
 
+        /*
+         * 状态文案。
+         *
+         * 从 ScrapeRunner 的阶段推导 —— 用户离开再回来时，
+         * 这句提示也跟着恢复，不会变成空白。
+         */
+        val aiMessage: String? = when (val s = runnerState) {
+            is ScrapeRunner.State.Syncing -> "正在同步网盘结构…"
+            is ScrapeRunner.State.Thinking ->
+                if (s.total > 0) "第二步：AI 分析 ${s.done}/${s.total} 批" else "第二步：${s.note}"
+            is ScrapeRunner.State.Done -> s.message
+            is ScrapeRunner.State.Failed -> s.message
+            is ScrapeRunner.State.Cancelled -> "已取消"
+            else -> null
+        }
+
         aiMessage?.let { msg ->
             Text(
                 text = msg,
-                color = colors.textDim,
+                color = if (runnerState is ScrapeRunner.State.Failed) colors.danger else colors.textDim,
                 fontSize = 10.sp,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
@@ -687,12 +526,17 @@ fun MediaLibraryPage(
                     // ③ 重聚合 —— 海报墙立刻反映变化
                     rebuild()
 
-                    aiMessage = "已应用 ${aiProposals.size} 组，写入 $written 个条目"
-                    aiProposals = emptyList()
+                    /*
+                     * 清掉 Proposing 状态。
+                     *
+                     * 状态在 runner 里，不能像早先那样直接赋
+                     * `aiProposals = emptyList()` —— 那是局部变量了。
+                     */
+                    runner.clearProposals()
                 },
                 onDismiss = {
-                    aiProposals = emptyList()
-                    aiMessage = "已忽略这些提议"
+                    runner.clearProposals()
+                    rebuild()
                 },
             )
         }
@@ -796,16 +640,13 @@ fun MediaLibraryPage(
         }
 
         // ------------------------------------------------ 扫描结果提示
-        scanResult?.let { r ->
-            if (!r.cancelled) {
-                Text(
-                    text = "扫描完成：${r.scanned} 个目录，识别出 ${r.matched} 部",
-                    color = colors.success,
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                )
-            }
-        }
+        /*
+         * 结果提示已合并进上面的 `aiMessage`。
+         *
+         * 早先是独立的 `scanResult`，但它的内容（「扫描完成：N 个目录，
+         * 识别出 M 部」）和 `ScrapeRunner.State.Done.message` 是同一件事。
+         * 分两处显示会出现两句重复的提示。
+         */
 
         when {
             loading -> Box(
@@ -1030,59 +871,6 @@ private fun PosterCard(work: MediaLibrary.Work, onOpen: (MediaLibrary.Work) -> U
 
 // ============================================================ 刮削方式
 
-/**
- * 刮削方式。
- *
- * ## 两种的本质区别
- *
- * | | 原生 | AI |
- * |---|---|---|
- * | 怎么判 | 正则 + 分数阈值 | 模型读目录树后判断 |
- * | 成本 | 只打 TMDB | TMDB + 模型 token |
- * | 擅长 | 名字规范、带季集标记 | 混装目录、盗版站污染名 |
- * | 速度 | 快（几分钟） | 慢（取决于模型） |
- *
- * 不是「AI 一定更好」—— 名字本来就规范的资源，原生更快更省。
- * 所以让用户选，而不是替他想。
- */
-enum class ScrapeMode(
-    val id: String,
-    val title: String,
-    val hint: String,
-    val detail: String,
-) {
-    NATIVE(
-        id = "native",
-        title = "原生刮削",
-        hint = "按文件名和目录名识别",
-        detail = "用规则解析文件名、搜 TMDB、按分数阈值判定。" +
-            "快、省额度，适合名字规范的资源。",
-    ),
-    AI(
-        id = "ai",
-        title = "AI 刮削",
-        hint = "AI 读目录树后判断",
-        detail = "先同步整个网盘建映射表，再让 AI 比较目录内容后判断。" +
-            "擅长混装目录和带推广词的文件名，但会消耗模型 token。",
-    );
-
-    companion object {
-        fun of(id: String?): ScrapeMode = entries.firstOrNull { it.id == id } ?: NATIVE
-    }
-}
-
-/** 记住用户选的方式。 */
-private fun loadScrapeMode(context: android.content.Context): ScrapeMode {
-    val prefs = context.getSharedPreferences("scrape_mode", android.content.Context.MODE_PRIVATE)
-    return ScrapeMode.of(prefs.getString("mode", null))
-}
-
-private fun saveScrapeMode(context: android.content.Context, mode: ScrapeMode) {
-    context.getSharedPreferences("scrape_mode", android.content.Context.MODE_PRIVATE)
-        .edit()
-        .putString("mode", mode.id)
-        .apply()
-}
 
 /**
  * 方式选择弹窗。

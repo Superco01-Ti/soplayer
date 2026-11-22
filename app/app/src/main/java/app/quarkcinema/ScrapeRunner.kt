@@ -1,0 +1,312 @@
+package app.quarkcinema
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+/**
+ * 刮削执行器：让刮削不依赖前台。
+ *
+ * ## 解决的问题
+ *
+ * 早先刮削跑在 `rememberCoroutineScope()` 里 —— 那个 scope 绑在
+ * Composable 的生命周期上。用户一旦离开媒体库页（哪怕只是切到
+ * 网盘页看一眼），**刮削会被直接取消**。
+ *
+ * 真机表现：点了刮削，切走再回来，进度条没了，识别停在一半。
+ *
+ * ## 现在的结构
+ *
+ * ```
+ * AppViewModel（活到进程结束）
+ *   └─ ScrapeRunner（持自己的 CoroutineScope）
+ *        └─ StateFlow<State>（UI 订阅，来去自由）
+ * ```
+ *
+ * 关键点：
+ *
+ * 1. **scope 不绑 Composable** —— 用 `SupervisorJob` + `Dispatchers.IO`，
+ *    活到进程被杀
+ * 2. **状态放 StateFlow** —— UI 重新进入页面时能立刻拿到当前进度，
+ *    而不是从零开始
+ * 3. **单例执行** —— 已经在跑就不重复启动
+ *
+ * ## 唯一会中断的情况
+ *
+ * 用户从后台杀掉 App。那是操作系统的进程终止，任何方案都拦不住 ——
+ * 但已写入的绑定会保留，下次刮削继续补。
+ */
+class ScrapeRunner(
+    private val components: ScrapeComponents,
+    private val listDir: suspend (String) -> List<DriveEntry>,
+) {
+
+    /**
+     * 刮削状态。
+     *
+     * 用一个密封类而不是一堆散字段 —— UI 只需要判断「现在是哪个阶段」，
+     * 散字段容易出现「aiRunning=true 但 scanProgress=null 且
+     * syncProgress=null」这种自相矛盾的组合。
+     */
+    sealed interface State {
+        /** 空闲。 */
+        data object Idle : State
+
+        /** 同步网盘结构。 */
+        data class Syncing(val progress: DriveSync.Progress) : State
+
+        /** 原生识别中。 */
+        data class Scanning(val progress: LibraryScanner.Progress) : State
+
+        /** AI 判断中。 */
+        data class Thinking(
+            val done: Int,
+            val total: Int,
+            val note: String,
+            /** 原生识别已产出的条目数，用于文案。 */
+            val nativeCount: Int,
+        ) : State
+
+        /** AI 出了提议，等用户确认。 */
+        data class Proposing(
+            val proposals: List<ScrapeTools.GroupProposal>,
+            val nativeCount: Int,
+        ) : State
+
+        /** 完成。 */
+        data class Done(
+            val mode: ScrapeMode,
+            val dirs: Int,
+            val works: Int,
+            val message: String,
+        ) : State
+
+        /** 出错。 */
+        data class Failed(val message: String) : State
+
+        /** 用户取消。 */
+        data object Cancelled : State
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _state = MutableStateFlow<State>(State.Idle)
+
+    /** UI 订阅这个。离开页面再回来也能拿到当前状态。 */
+    val state: StateFlow<State> = _state.asStateFlow()
+
+    private var job: Job? = null
+
+    /** 正在跑吗。 */
+    val isRunning: Boolean get() = job?.isActive == true
+
+    /**
+     * 启动一次刮削。
+     *
+     * 已经在跑就**不重复启动** —— 用户可能连点几次，
+     * 或者切走再切回来又点一次。重复跑会打乱进度、浪费额度。
+     */
+    fun start(mode: ScrapeMode) {
+        if (isRunning) return
+
+        job = scope.launch {
+            try {
+                run(mode)
+            } catch (e: CancellationException) {
+                _state.value = State.Cancelled
+            } catch (e: Exception) {
+                android.util.Log.w("Scrape", "刮削失败：${e.message}")
+                _state.value = State.Failed(e.message ?: "未知错误")
+            } finally {
+                job = null
+            }
+        }
+    }
+
+    /** 取消。 */
+    fun cancel() {
+        job?.cancel()
+    }
+
+    /** 用户确认提议后调用 —— 清掉 Proposing 状态。 */
+    fun clearProposals() {
+        val s = _state.value
+        if (s is State.Proposing) {
+            _state.value = State.Done(
+                mode = ScrapeMode.AI,
+                dirs = 0,
+                works = components.store.allSeries().size + components.store.allFiles().size,
+                message = "已应用 ${s.proposals.size} 组",
+            )
+        }
+    }
+
+    // ============================================================ 主流程
+
+    private suspend fun run(mode: ScrapeMode) {
+        _state.value = State.Syncing(DriveSync.Progress(0, 0, 0, "正在同步网盘结构…"))
+
+        /*
+         * ① 同步网盘结构。
+         *
+         * 两种模式都需要 —— 原生模式同步完后续「列目录」走本地缓存，
+         * 整体更快；AI 模式则必须有映射表才能看到整棵树。
+         *
+         * 失败不阻断：原生照跑，AI 退化。
+         */
+        try {
+            val sync = DriveSync(
+                listDir = listDir,
+                index = components.driveIndex,
+            )
+            sync.sync { p -> _state.value = State.Syncing(p) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("Scrape", "同步网盘失败：${e.message}")
+        }
+
+        // ② 按模式跑
+        when (mode) {
+            ScrapeMode.NATIVE -> runNative()
+            ScrapeMode.AI -> runAi()
+        }
+    }
+
+    private suspend fun runNative() {
+        val svc = components.serviceOrNull() ?: run {
+            _state.value = State.Failed("还没配置 TMDB 凭证")
+            return
+        }
+
+        _state.value = State.Scanning(LibraryScanner.Progress(0, 0, "正在扫描目录…", 0))
+
+        val scanner = LibraryScanner(
+            listDir = listDir,
+            scrape = svc,
+            store = components.store,
+        )
+
+        val result = scanner.scanAll { p ->
+            _state.value = State.Scanning(p)
+        }
+
+        fillMissingMeta()
+
+        val works = components.store.allSeries().size + components.store.allFiles().size
+        _state.value = State.Done(
+            mode = ScrapeMode.NATIVE,
+            dirs = result.scanned,
+            works = works,
+            message = if (result.cancelled) "已取消" else "扫描完成：${result.scanned} 个目录，识别出 $works 部",
+        )
+    }
+
+    private suspend fun runAi() {
+        val svc = components.serviceOrNull() ?: run {
+            _state.value = State.Failed("还没配置 TMDB 凭证")
+            return
+        }
+        val tmdb = components.tmdb ?: run {
+            _state.value = State.Failed("AI 刮削需要 TMDB 凭证")
+            return
+        }
+        val aiConfig = AiConfig(components.app)
+        if (!aiConfig.isReady) {
+            _state.value = State.Failed("还没配置 AI，去设置里填一下")
+            return
+        }
+
+        /*
+         * ① 原生打底。
+         *
+         * AI 不替代原生 —— 原生擅长「名字规范、带季集标记」的资源，
+         * 那些目录 AI 根本不会被问到（`collectCandidates` 只挑
+         * 混装目录和污染名）。跳过原生会漏掉一大半。
+         */
+        val scanner = LibraryScanner(
+            listDir = listDir,
+            scrape = svc,
+            store = components.store,
+        )
+        scanner.scanAll { p -> _state.value = State.Scanning(p) }
+
+        val nativeCount = components.store.allSeries().size + components.store.allFiles().size
+
+        /*
+         * ② AI 补充。
+         */
+        _state.value = State.Thinking(0, 0, "准备中…", nativeCount)
+
+        val tools = ScrapeTools(
+            driveIndex = components.driveIndex,
+            tmdb = tmdb,
+        ).withBudget(ScrapeTools.Budget())
+
+        val orch = AiScrapeOrchestrator(
+            client = AiClient(aiConfig),
+            tools = tools,
+            config = aiConfig,
+        )
+
+        val outcome = orch.run { done, total, note ->
+            _state.value = State.Thinking(done, total, note, nativeCount)
+        }
+
+        /*
+         * ③ 补元信息。
+         *
+         * 放在 AI 之后 —— AI 可能新增条目，那时再统一拉海报，
+         * 比跑两次省额度。
+         */
+        fillMissingMeta()
+
+        val works = components.store.allSeries().size + components.store.allFiles().size
+
+        if (outcome.proposals.isEmpty()) {
+            _state.value = State.Done(
+                mode = ScrapeMode.AI,
+                dirs = 0,
+                works = works,
+                message = if (outcome.failedBatches > 0) {
+                    "规则识别 $nativeCount 条；AI 有 ${outcome.failedBatches} 批出错"
+                } else {
+                    "规则识别 $nativeCount 条；AI 没找到需要额外合并的目录"
+                },
+            )
+        } else {
+            _state.value = State.Proposing(outcome.proposals, nativeCount)
+        }
+    }
+
+    /**
+     * 补齐缺的元信息（海报、简介）。
+     *
+     * 每补一条不做额外通知 —— 海报会在下次重聚合时出现，
+     * 由 UI 侧监听数据变化刷新。
+     */
+    private suspend fun fillMissingMeta() {
+        val bindings = components.store.allSeries()
+        val files = components.store.allFiles()
+        val missing = components.library.missingMeta(bindings, files)
+        if (missing.isEmpty()) return
+
+        for ((tmdbId, mediaType) in missing) {
+            try {
+                val detail = components.tmdb?.detail(tmdbId, mediaType) ?: continue
+                components.library.putMeta(MediaLibrary.metaOf(detail))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 单条失败不中断
+                android.util.Log.w("Scrape", "补元信息 $tmdbId 失败：${e.message}")
+            }
+        }
+    }
+}

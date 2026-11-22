@@ -37,7 +37,17 @@ import java.io.File
  */
 class ScrapeComponents(context: Context) {
 
-    private val app: Context = context.applicationContext
+    /**
+     * Application context。
+     *
+     * 公开给 [ScrapeRunner] 用 —— 它要自己读 `AiConfig`，
+     * 而 `AiConfig` 需要 `Context`。
+     *
+     * 是 applicationContext 不是 Activity context：刮削可能
+     * 活到 Activity 销毁之后（这正是这次改造的目的），
+     * 持有 Activity context 会泄漏。
+     */
+    val app: Context = context.applicationContext
 
     val config: ScrapeConfig by lazy { ScrapeConfig(app) }
 

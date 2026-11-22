@@ -197,6 +197,46 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     val scrape by lazy { ScrapeComponents(getApplication()) }
 
+    /**
+     * 刮削执行器。
+     *
+     * ## 为什么放在 ViewModel 而不是页面里（这次改造的核心）
+     *
+     * 早先刮削跑在 `rememberCoroutineScope()` 里 —— 那个 scope 绑
+     * Composable 生命周期。用户离开媒体库页（哪怕只是切到网盘页），
+     * **刮削会被直接取消**。
+     *
+     * 放到 ViewModel 后：只要 App 进程活着，刮削就在跑，
+     * 与页面进出无关。UI 通过 [ScrapeRunner.state] 订阅进度 ——
+     * 中途离开再回来，照样能看到当前阶段。
+     *
+     * ## 为什么 listDir 在这里传
+     *
+     * `ScrapeRunner` 需要读网盘，但网盘客户端（`QuarkApi` + cookie）
+     * 由 UI 层持有。这里先给一个「等注入」的实现，UI 进入页面时
+     * 通过 [bindScrapeRunner] 补上真正的数据源。
+     */
+    val scrapeRunner: ScrapeRunner by lazy {
+        ScrapeRunner(
+            components = scrape,
+            listDir = { fid -> scrapeListDir?.invoke(fid) ?: emptyList() },
+        )
+    }
+
+    /** 网盘列目录的实现。UI 层注入。 */
+    private var scrapeListDir: (suspend (String) -> List<DriveEntry>)? = null
+
+    /**
+     * 注入网盘数据源。
+     *
+     * UI 拿到 cookie 后调用一次。之后即使 UI 销毁，
+     * 刮削仍能用这个闭包继续跑（闭包捕获的是 QuarkApi 和 cookie
+     * 字符串，不需要 Activity）。
+     */
+    fun bindScrapeRunner(listDir: suspend (String) -> List<DriveEntry>) {
+        scrapeListDir = listDir
+    }
+
     /** 媒体库聚合。快捷方式，避免每处都写 `scrape.library`。 */
     val mediaLibrary: MediaLibrary get() = scrape.library
 

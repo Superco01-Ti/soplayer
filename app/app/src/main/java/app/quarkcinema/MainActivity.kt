@@ -411,6 +411,15 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
         siblings: List<DriveEntry>?,
         displayName: String?,
         sourceId: String = SourceRegistry.QUARK_ID,
+        /**
+         * 播放来源，决定退出播放页回到哪。
+         *
+         * null 时按 [PlayOrigin.FromDrive] 处理（网盘页点播的常规路径）。
+         * 从媒体库海报墙/作品详情进来的必须显式传
+         * [PlayOrigin.FromLibrary] —— 否则退出去会落到网盘页，
+         * 而用户上一跳根本不是那里。
+         */
+        origin: PlayOrigin? = null,
     ) {
         busyText = "正在获取播放地址…"
         transientError = null
@@ -449,7 +458,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
             }
 
             busyText = null
-            viewModel.goPlay(session, name, PlayOrigin.FromDrive(sourceId))
+            viewModel.goPlay(session, name, origin ?: PlayOrigin.FromDrive(sourceId))
         } catch (e: Exception) {
             busyText = null
             transientError = e.message ?: "播放失败"
@@ -646,6 +655,8 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                                         siblings = null,
                                         displayName = source.dirName,
                                         sourceId = source.provider,
+                                        // 从作品详情点播 → 退回来还在详情页
+                                        origin = PlayOrigin.FromLibrary(current.work),
                                     )
                                 }
                             } else {
@@ -670,6 +681,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                                         siblings = siblings,
                                         displayName = file.name,
                                         sourceId = source.provider,
+                                        origin = PlayOrigin.FromLibrary(current.work),
                                     )
                                 }
                             },
@@ -703,10 +715,14 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                      */
                     onPickEpisode = { fid, name ->
                         scope.launch {
-                            // 用 session 自带的 sourceId，和播放列表来源一致
+                            /*
+                             * 切集沿用当前播放来源 —— 否则从媒体库进来、
+                             * 切一集之后退出会莫名落到网盘页。
+                             */
                             playVideo(
                                 fid = fid, siblings = null, displayName = name,
                                 sourceId = current.session.sourceId,
+                                origin = current.origin,
                             )
                         }
                     },

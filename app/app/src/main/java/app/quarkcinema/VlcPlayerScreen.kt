@@ -34,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -525,13 +526,19 @@ fun VlcPlayerScreen(
     }
 
     LaunchedEffect(session.mediaUrl) {
-        if (session.totalBytes <= 0L) return@LaunchedEffect
         /*
-         * 直连源（WebDAV/SMB）没有 LocalMediaProxy，没法用 readRange
-         * 读文件头做 HDR 探测。VLC 自己认容器，这里跳过探测即可 ——
-         * 代价只是 HDR 标签显示不出来，不影响播放。
+         * 元信息探测：读文件头识别分辨率/HDR/杜比。
+         *
+         * 两种数据源：
+         * - 夸克（!directPlay）：LocalMediaProxy.readRange
+         * - WebDAV（directPlay + probeReader）：源自己提供的 Range 读取
+         *
+         * 两者都没有就跳过（SMB 暂不支持探测）—— 不影响播放，
+         * 只是画质标签只能显示 VLC 给的信息。
          */
-        if (session.directPlay) return@LaunchedEffect
+        val useSessionProbe = session.directPlay && session.probeReader != null
+        val probeSize = if (useSessionProbe) session.probeSize else session.totalBytes
+        if (probeSize <= 0L) return@LaunchedEffect
         val info = withContext(Dispatchers.IO) {
             /*
              * 先试 MP4，不行再试 MKV。
@@ -550,9 +557,14 @@ fun VlcPlayerScreen(
              * 两个解析器各读各的容器：MP4 走 box 链，
              * MKV 走 EBML。探测成本是一次头部读，可接受。
              */
-            val mp4 = Mp4Probe.probe(session.totalBytes) { off, len ->
-                proxy!!.readRange(off, len)
+            // 统一 Range reader：夸克走代理，WebDAV 走源自带的读取器
+            val readRange: (Long, Int) -> ByteArray = if (useSessionProbe) {
+                { off, len -> session.probeReader!!(off, len) }
+            } else {
+                { off, len -> proxy!!.readRange(off, len) }
             }
+
+            val mp4 = Mp4Probe.probe(probeSize, readRange)
 
             if (mp4.video != null) {
                 mp4
@@ -564,9 +576,7 @@ fun VlcPlayerScreen(
                  * MkvProbe 返回 null 表示「确实不是 MKV」，
                  * 这时退回 MP4 的空结果（至少音轨信息一致）。
                  */
-                val mkv = MkvProbe.probe(session.totalBytes) { off, len ->
-                    proxy!!.readRange(off, len)
-                }
+                val mkv = MkvProbe.probe(probeSize, readRange)
                 mkv ?: mp4
             }
         }
@@ -1598,13 +1608,33 @@ fun VlcPlayerScreen(
                         ) {
                             DolbyVisionMark(
                                 color = Color(0xFFE8EDF7),
-                                markHeight = (12 * PlayerConfig.controlBarScale).dp,
+                                // 与右侧两行文字的总高对齐，视觉上是一整块
+                                markHeight = (14 * PlayerConfig.controlBarScale).dp,
                             )
-                            Spacer(Modifier.width(5.dp))
+                            Spacer(Modifier.width(4.dp))
+                            /*
+                             * 两行小字。
+                             *
+                             * 竖屏控制栏宽度有限，单行 "Dolby Vision"
+                             * 会把暂停键挤出可视区。显式换行比依赖宽度
+                             * 自动折行更可控；两行总高
+                             * （2 × 8sp，行高 7sp）与旁边双 D 标（14dp）
+                             * 基本齐平，整体看是一个紧凑的标识块。
+                             */
                             Text(
-                                text = "Dolby Vision",
+                                text = "Dolby\nVision",
                                 color = Color(0xFFE8EDF7),
-                                fontSize = (12 * PlayerConfig.controlBarScale).sp,
+                                fontSize = (8 * PlayerConfig.controlBarScale).sp,
+                                lineHeight = (7 * PlayerConfig.controlBarScale).sp,
+                                maxLines = 2,
+                                /*
+                                 * 固定宽度：给两行文字留出确定的空间，
+                                 * 避免在单词内部折断（"Dolby" → "Dol by"）。
+                                 * "Vision" 在 8sp 下约 24dp，34dp 足够。
+                                 */
+                                modifier = Modifier.width(
+                                    (34 * PlayerConfig.controlBarScale).dp
+                                ),
                             )
                         }
                     } else if (v != null && v.hdr != Mp4Probe.HdrType.SDR) {
@@ -1623,8 +1653,15 @@ fun VlcPlayerScreen(
                         Text(
                             text = v.hdr.label,
                             color = Color(0xFFFFC107),
-                            fontSize = (13 * PlayerConfig.controlBarScale).sp,
+                            /*
+                             * 字号压到 9sp：HDR10 / HDR10+ / HLG 这些
+                             * 标识是**关键信息，不允许省略**（不能出现
+                             * "HDR…"）。靠小字号保证竖屏也放得下，
+                             * 而不是靠 ellipsis 截断。
+                             */
+                            fontSize = (9 * PlayerConfig.controlBarScale).sp,
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
                             modifier = Modifier
                                 .clickable {
                                     openPanel = if (openPanel == "quality") null else "quality"
@@ -1646,6 +1683,8 @@ fun VlcPlayerScreen(
                             },
                             color = Color(0xFFE8EDF7),
                             fontSize = (13 * PlayerConfig.controlBarScale).sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .clickable {
                                     openPanel = if (openPanel == "quality") null else "quality"
@@ -2968,9 +3007,22 @@ fun VlcPlayerScreen(
                  */
                 Spacer(Modifier.height(6.dp))
 
+                /*
+                 * 按钮行。
+                 *
+                 * ## 为什么不用 `Arrangement.SpaceBetween`（真机 bug）
+                 *
+                 * 竖屏时总宽本来就紧：左侧「画质标签 + 暂停」，右侧
+                 * 「倍速 + 字幕 + 全屏」。`SpaceBetween` 只负责把两块
+                 * 推到两端，**不压缩**任何子项 —— 一旦内容总宽超过屏幕，
+                 * 最右边的全屏键就被直接顶出可视区，点击落空。
+                 *
+                 * 现在改成：左侧 `weight(1f)` 吃掉剩余空间（可被压缩），
+                 * 右侧保持固有宽度。右侧因此永远贴在最右且完整在屏内，
+                 * 视觉上仍是「左状态 / 右操作」两段。
+                 */
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     /*
@@ -2979,16 +3031,21 @@ fun VlcPlayerScreen(
                      * 标题和返回已经搬到顶栏，这里不再重复 ——
                      * 底部只放「和播放本身有关」的控件。
                      */
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         /*
                          * 左侧状态区：只渲染 `slot = LEADING` 的面板按钮。
                          *
-                         * 现在是画质状态（显示当前分辨率）。
-                         * 将来要在左边加别的状态按钮，往 panels 列表
-                         * 追加一项并标 LEADING 即可，这里不用动。
+                         * 画质标签自身的宽度由各标签自己约束（Dolby 固定
+                         * 宽度换两行、HDR 用 9sp 小字），这里不再额外压缩 ——
+                         * 否则 Text 会在单词内部断行（"Dolby" 变 "Dol　by"）。
                          */
-                        panels.filter { it.slot == PanelSlot.LEADING }
-                            .forEach { it.button() }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            panels.filter { it.slot == PanelSlot.LEADING }
+                                .forEach { it.button() }
+                        }
 
                         IconButton(
                             onClick = {

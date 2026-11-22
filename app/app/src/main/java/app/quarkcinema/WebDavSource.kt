@@ -163,6 +163,28 @@ class WebDavSource(
         val url = if (encodedPath.isEmpty()) "$baseWithAuth/" else "$baseWithAuth/$encodedPath"
 
         val subs = findSubtitles(path, siblings)
+
+        /*
+         * 元信息探测能力：用 OkHttp 发 Range 请求读文件头，
+         * 让 VlcPlayerScreen 能识别分辨率/HDR/杜比。
+         * 大小和读取器在这里就算好 —— 大小来自 siblings（列目录时
+         * 已拿到 getcontentlength），没有再发一次 HEAD 补。
+         */
+        var probeSize = siblings?.firstOrNull { it.fid == path }?.size
+            ?: siblings?.firstOrNull { it.name == path.substringAfterLast('/') }?.size
+            ?: 0L
+        // 单文件直播（siblings=null）时没有 size，发一次 HEAD 补
+        if (probeSize <= 0L) {
+            probeSize = runCatching {
+                val head = Request.Builder().url(fullUrl(path))
+                    .head().header("Authorization", authHeader).build()
+                client.newCall(head).execute().use { it.header("Content-Length")?.toLongOrNull() ?: 0L }
+            }.getOrDefault(0L)
+        }
+        val probeReader: ((Long, Int) -> ByteArray)? = if (probeSize > 0L) {
+            { off, len -> readRange(encodedPath, authHeader, off, len) }
+        } else null
+
         return PlaySession(
             mediaUrl = url,
             cookie = "",
@@ -178,7 +200,32 @@ class WebDavSource(
             sourceId = id,
             // 列目录要用「当前文件所在目录」，不是文件本身（否则 404）
             playlistFid = path.substringBeforeLast('/'),
+            probeSize = probeSize,
+            probeReader = probeReader,
         )
+    }
+
+    /**
+     * 读文件的一个字节区间（同步，调用方已切到 IO 线程）。
+     *
+     * @param encodedPath 已 percent-encode 的路径
+     */
+    private fun readRange(
+        encodedPath: String,
+        auth: String,
+        offset: Long,
+        length: Int,
+    ): ByteArray {
+        val url = "$base/$encodedPath"
+        val request = Request.Builder()
+            .url(url)
+            .header("Range", "bytes=$offset-${offset + length - 1}")
+            .header("Authorization", auth)
+            .build()
+        return client.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) return ByteArray(0)
+            resp.body?.bytes() ?: ByteArray(0)
+        }
     }
 
     /**

@@ -318,6 +318,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 screen = when (val origin = current.origin) {
                     is PlayOrigin.FromShare -> Screen.Files(origin.hit)
                     is PlayOrigin.FromDrive -> Screen.Drive(origin.sourceId)
+                    /*
+                     * 从媒体库进的播放：经过作品详情就退回详情，
+                     * 否则退回海报墙 —— 都不是网盘页。
+                     */
+                    is PlayOrigin.FromLibrary ->
+                        origin.work?.let { Screen.WorkDetail(it) } ?: Screen.Library
                 }
                 persistRoute()
                 true
@@ -483,6 +489,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 is PlayOrigin.FromDrive -> if (origin.sourceId == SourceRegistry.QUARK_ID) {
                     ROUTE_DRIVE
                 } else "$ROUTE_DRIVE_PREFIX${origin.sourceId}"
+                // 媒体库同样不持久化，重启回搜索页即可
+                is PlayOrigin.FromLibrary -> ""
             }
         }
         NavSnapshot.save(getApplication(), route)

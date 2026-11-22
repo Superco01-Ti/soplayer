@@ -251,6 +251,15 @@ data class PlaySession(
      * 否则外部源会把 `webdav:1:` 前缀拼进 URL。默认 = fid（夸克）。
      */
     val playlistFid: String = fid,
+    /**
+     * 直连源的元信息探测能力：文件总长 + 任意区间读取。
+     *
+     * 夸克用 LocalMediaProxy.readRange；WebDAV/SMB 用各自的 Range 读取。
+     * VlcPlayerScreen 靠它在起播后读文件头，识别分辨率/HDR/杜比。
+     * null = 无探测能力（探测会跳过，只显示 VLC 给的信息）。
+     */
+    val probeSize: Long = 0L,
+    val probeReader: ((offset: Long, length: Int) -> ByteArray)? = null,
 ) {
     /** 画质摘要，直接显示给用户，例如 `1920×1080 · 2024kbps · 原画`。 */
     val qualityLabel: String
@@ -366,4 +375,15 @@ sealed interface PlayOrigin {
     data class FromShare(val hit: SearchHit) : PlayOrigin
     /** @param sourceId 来源资源源，返回时回到对应的网盘页。 */
     data class FromDrive(val sourceId: String = "quark") : PlayOrigin
+
+    /**
+     * 从媒体库进入播放。
+     *
+     * 返回目标按 Master 的规则：**回媒体库，不回网盘页** ——
+     * 用户是从海报墙点进来的，网盘页从来不是他的上一跳。
+     *
+     * @param work 带作品对象时回到该作品的详情页（用户是经详情进来的）；
+     *        null 时回到媒体库海报墙。
+     */
+    data class FromLibrary(val work: MediaLibrary.Work? = null) : PlayOrigin
 }

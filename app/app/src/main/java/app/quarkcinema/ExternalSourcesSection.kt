@@ -22,7 +22,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -46,7 +45,6 @@ fun ExternalSourcesSection(
     onOpenSource: (String) -> Unit,
 ) {
     val colors = LocalAppColors.current
-    val context = LocalContext.current
 
     // 版本号：增删源后 +1 触发重组（SP 不是 State）
     var version by remember { mutableStateOf(0) }
@@ -98,11 +96,7 @@ fun ExternalSourcesSection(
         Spacer(Modifier.height(8.dp))
         ExternalSourceCard(
             account = account,
-            onClick = { if (account.enabled) onOpenSource(account.id) },
-            onToggle = {
-                store.setEnabled(account.id, !account.enabled)
-                version++
-            },
+            onClick = { onOpenSource(account.id) },
             onDelete = {
                 store.remove(account.id)
                 version++
@@ -136,7 +130,6 @@ fun ExternalSourcesSection(
 private fun ExternalSourceCard(
     account: ExternalSourceStore.Account,
     onClick: () -> Unit,
-    onToggle: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val colors = LocalAppColors.current
@@ -144,7 +137,7 @@ private fun ExternalSourceCard(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.surface, RoundedCornerShape(12.dp))
-            .clickable(enabled = account.enabled, onClick = onClick)
+            .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -159,12 +152,6 @@ private fun ExternalSourceCard(
             )
         }
         Spacer(Modifier.width(6.dp))
-        Text(
-            if (account.enabled) "进入" else "已停用",
-            color = if (account.enabled) colors.accent else colors.textDim,
-            fontSize = 11.sp,
-            modifier = Modifier.clickable(onClick = onToggle).padding(4.dp),
-        )
         Text(
             "删除",
             color = colors.warning,

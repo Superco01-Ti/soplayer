@@ -137,16 +137,19 @@ class WebDavSource(
 
     override suspend fun playOf(path: String, siblings: List<DriveEntry>?): PlaySession {
         /*
-         * 用解码后的中文路径，不手动 percent-encode。
+         * 凭据内嵌进 URL（http://user:pass@host/path）—— VLC 的 http
+         * access 模块对 URL 内嵌凭据的支持比 `:http-extra-header` 可靠。
+         * 真机验证：extra-header 传 Authorization 时 VLC 直接播放出错。
          *
-         * 真机踩坑：AList 对 `%E5%A4%B8...` 编码路径会返回 401
-         * （鉴权 bug），而明文中文路径反而正常。VLC 能直接读 UTF-8 URL。
+         * 路径保持明文中文：AList 对 `%E5%A4%B8...` 编码路径会 401，
+         * 明文中文路径正常（curl 已验证 206）。
          */
-        val url = fullUrl(path)
-        /*
-         * Basic Auth 很短，直接给 VLC 的 header。
-         * directPlay=true 跳过 LocalMediaProxy。
-         */
+        val user = java.net.URLEncoder.encode(account.username, "UTF-8").replace("+", "%20")
+        val pass = java.net.URLEncoder.encode(account.password, "UTF-8").replace("+", "%20")
+        val auth = if (account.username.isEmpty()) "" else "$user:$pass@"
+        val baseWithAuth = account.baseUrl.trimEnd('/').replace("://", "://$auth", ignoreCase = true)
+        val url = if (path.isEmpty()) "$baseWithAuth/" else "$baseWithAuth/${path.trimStart('/')}"
+
         val subs = findSubtitles(path, siblings)
         return PlaySession(
             mediaUrl = url,
@@ -159,7 +162,7 @@ class WebDavSource(
             subtitles = subs,
             fileName = path.substringAfterLast('/'),
             directPlay = true,
-            directHeaders = mapOf("Authorization" to authHeader),
+            directHeaders = emptyMap(),  // 凭据已内嵌 URL，不需要 header
         )
     }
 

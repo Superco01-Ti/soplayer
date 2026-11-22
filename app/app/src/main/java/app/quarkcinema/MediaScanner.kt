@@ -141,15 +141,18 @@ object MediaScanner {
      * @return true = 该显示；false = 应藏起来
      */
     suspend fun detect(
-        api: QuarkApi,
-        cookie: String,
+        listDir: suspend (String) -> List<DriveEntry>,
         dirFid: String,
     ): Boolean {
         cache[dirFid]?.let { return it }
-        val result = scan(api, cookie, dirFid)
+        val result = scan(listDir, dirFid)
         cache[dirFid] = result
         return result
     }
+
+    /** 夸克兼容重载。 */
+    suspend fun detect(api: QuarkApi, cookie: String, dirFid: String): Boolean =
+        detect({ fid -> api.listDrive(cookie, fid) }, dirFid)
 
     /**
      * 广度优先扫描。
@@ -169,8 +172,7 @@ object MediaScanner {
      * 直接死锁。
      */
     private suspend fun scan(
-        api: QuarkApi,
-        cookie: String,
+        listDir: suspend (String) -> List<DriveEntry>,
         rootFid: String,
     ): Boolean {
         // 当前层待扫描的 fid
@@ -194,7 +196,7 @@ object MediaScanner {
             for (chunk in batch.chunked(MAX_CONCURRENCY)) {
                 val part = coroutineScope {
                     chunk.map { fid ->
-                        async(Dispatchers.IO) { listOrNull(api, cookie, fid) }
+                        async(Dispatchers.IO) { listOrNull(listDir, fid) }
                     }.awaitAll()
                 }
 
@@ -252,13 +254,12 @@ object MediaScanner {
      * 这样失败不会污染兄弟目录的结论。
      */
     private suspend fun listOrNull(
-        api: QuarkApi,
-        cookie: String,
+        listDir: suspend (String) -> List<DriveEntry>,
         fid: String,
     ): List<DriveEntry>? {
         return try {
             gate.withPermit {
-                withContext(Dispatchers.IO) { api.listDrive(cookie, fid) }
+                withContext(Dispatchers.IO) { listDir(fid) }
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             /*
@@ -291,8 +292,7 @@ object MediaScanner {
      * 「先全显示、再突然少一半」，看着像闪屏。
      */
     suspend fun detectAll(
-        api: QuarkApi,
-        cookie: String,
+        listDir: suspend (String) -> List<DriveEntry>,
         dirFids: List<String>,
         onResult: suspend (String, Boolean) -> Unit,
     ) {
@@ -301,10 +301,18 @@ object MediaScanner {
         for (chunk in dirFids.chunked(MAX_CONCURRENCY)) {
             val results = coroutineScope {
                 chunk.map { fid ->
-                    async(Dispatchers.IO) { fid to detect(api, cookie, fid) }
+                    async(Dispatchers.IO) { fid to detect(listDir, fid) }
                 }.awaitAll()
             }
             results.forEach { (fid, ok) -> onResult(fid, ok) }
         }
     }
+
+    /** 夸克兼容重载。 */
+    suspend fun detectAll(
+        api: QuarkApi,
+        cookie: String,
+        dirFids: List<String>,
+        onResult: suspend (String, Boolean) -> Unit,
+    ) = detectAll({ fid -> api.listDrive(cookie, fid) }, dirFids, onResult)
 }

@@ -344,8 +344,21 @@ fun DrivePage(
         }
 
         scanScope.launch {
-            MediaScanner.detectAll(quark, store.cookie, unscanned) { fid, isMedia ->
-                mediaMark[fid] = isMedia
+            if (isQuark) {
+                MediaScanner.detectAll({ fid -> source.listDir(fid) }, unscanned) { fid, isMedia ->
+                    mediaMark[fid] = isMedia
+                }
+            } else {
+                /*
+                 * 外部源（WebDAV/SMB）不做非媒体过滤。
+                 *
+                 * 这些是用户自己的服务，目录结构由用户掌控，
+                 * 不像夸克网盘那样有大量「文档工具/备份」垃圾目录。
+                 * 而且 WebDAV 的「夸克」这种顶层容器下面视频藏得很深，
+                 * BFS 有限预算找不到就误判成非媒体 —— 用户明明知道
+                 * 那个目录能进，却被禁用，体验很糟。
+                 */
+                unscanned.forEach { mediaMark[it] = true }
             }
             /*
              * 扫完落盘。

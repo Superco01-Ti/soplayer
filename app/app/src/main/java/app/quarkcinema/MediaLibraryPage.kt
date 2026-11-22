@@ -228,7 +228,35 @@ fun MediaLibraryPage(
             return
         }
 
-        aiMessage = null
+        /*
+         * ① 先跑原生识别打底（真机教训）。
+         *
+         * ## 为什么不能跳过这一步
+         *
+         * 早先 AI 模式**完全跳过**原生识别，只写 AI 的提议。
+         * 真机结果：原生能识别 9 部，AI 模式只出 4 部 ——
+         * 谷雨、伟大的长征、偷窥者全丢了。
+         *
+         * 原因很直白：原生擅长「名字规范、带季集标记」的资源，
+         * 那些目录 AI 根本不会被问到（`collectCandidates` 只挑
+         * 混装目录和污染名），于是两头都不管。
+         *
+         * 正确的关系是**叠加**不是**替代**：
+         *
+         * ```
+         * ① 原生识别 → 打底（覆盖大部分规范资源）
+         * ② AI 判断  → 补充（混装目录、污染名、跨目录合并）
+         * ```
+         */
+        aiMessage = "第一步：规则识别打底…"
+        runNativeScan(svc)
+
+        val nativeCount = scrape.store.allSeries().size + scrape.store.allFiles().size
+
+        /*
+         * ② 再让 AI 补充。
+         */
+        aiMessage = "第二步：AI 判断需要合并的目录…"
         aiRunning = true
 
         try {
@@ -245,7 +273,7 @@ fun MediaLibraryPage(
 
             val outcome = orch.run { done, total, note ->
                 aiProgress = done to total
-                aiMessage = note
+                aiMessage = "第二步：$note"
             }
 
             aiProposals = outcome.proposals
@@ -253,16 +281,16 @@ fun MediaLibraryPage(
 
             if (outcome.proposals.isEmpty()) {
                 aiMessage = if (outcome.failedBatches > 0) {
-                    "没得出提议（${outcome.failedBatches} 批出错，检查 API 配置）"
+                    "规则识别 $nativeCount 条；AI 有 ${outcome.failedBatches} 批出错，检查 API 配置"
                 } else {
-                    "AI 没找到需要合并的目录 —— 现有识别已经够了"
+                    "规则识别 $nativeCount 条；AI 没找到需要额外合并的目录"
                 }
             } else {
-                aiMessage = "AI 提议 ${outcome.proposals.size} 组，确认后应用"
+                aiMessage = "规则识别 $nativeCount 条；AI 另有 ${outcome.proposals.size} 组建议合并"
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             aiRunning = false
-            aiMessage = "已取消"
+            aiMessage = "已取消（规则识别的结果已保留）"
         } catch (e: Exception) {
             aiRunning = false
             aiMessage = "AI 刮削失败：${e.message}"
@@ -406,28 +434,32 @@ fun MediaLibraryPage(
             }
 
             /*
-             * 刮削按钮。
+             * 刮削按钮（扁平式）。
              *
-             * ## 从「扫描网盘」改成「刮削」
+             * ## 为什么做成有底色的扁平按钮
              *
-             * 早先只有一种方式，按钮就直接叫「扫描网盘」。
-             * 现在有原生和 AI 两种，按钮变成**入口** ——
-             * 点它先选方式，选完再跑。
+             * 早先只是两个纯文字（「刮削」），在顶栏里和标题抢视觉，
+             * 又不像可点的东西 —— 用户第一眼找不到入口。
              *
-             * 这样按钮本身不预设用哪种，避免用户以为只有一个选项。
+             * 扁平按钮（filled tonal）的好处：
+             *   · 有边界，一眼知道能点
+             *   · 用 accent 的浅色底，不像实心按钮那么重，
+             *     不会盖过「媒体库」这个标题
+             *   · 高度和图标按钮对齐，顶栏看起来整齐
              *
-             * ## 同步阶段也算「进行中」
+             * ## 运行中切换成「停止」
              *
-             * 同步是扫描的前置步骤，那时 scanProgress 还是 null，
-             * 但用户需要能中途停下 —— 所以两个状态都要算。
+             * 同步阶段也算进行中（那时 scanProgress 还是 null），
+             * 所以两个状态都要算 —— 否则同步中停不下来。
              */
             val scanning = scanProgress != null || syncProgress != null
-            Text(
-                text = if (scanning) "停止" else "刮削",
-                color = colors.accent,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
+            Row(
                 modifier = Modifier
+                    .background(
+                        if (scanning) colors.danger.copy(alpha = 0.12f)
+                        else colors.accent.copy(alpha = 0.12f),
+                        RoundedCornerShape(8.dp),
+                    )
                     .clickable {
                         if (scanning) {
                             scanJob?.cancel()
@@ -435,8 +467,24 @@ fun MediaLibraryPage(
                             showModeSheet = true
                         }
                     }
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-            )
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (scanning) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.width(11.dp).height(11.dp),
+                        color = colors.danger,
+                        strokeWidth = 1.5.dp,
+                    )
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(
+                    text = if (scanning) "停止" else "刮削",
+                    color = if (scanning) colors.danger else colors.accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
 
             /*
              * 刷新按钮已移除。
@@ -543,16 +591,103 @@ fun MediaLibraryPage(
                 colors = colors,
                 onApply = {
                     /*
-                     * 应用提议：把分组写进映射表。
+                     * 应用提议。
                      *
-                     * 注意这仍然只是改**本地映射表** —— 用户网盘
-                     * 一个字节都不动。分组是引用，不是移动。
+                     * ## 必须写两个地方（真机 bug）
+                     *
+                     * 早先只写了 `driveIndex.rebuildGroups` —— 那是
+                     * 映射表（目录树的索引），但媒体库读的是
+                     * `ScrapeStore` 里的绑定。两者完全不相通。
+                     *
+                     * 真机表现：点了「应用」，提示「已应用 N 组」，
+                     * 但海报墙**一点变化都没有**。数据写到了没人看的地方。
+                     *
+                     * 所以这里要做两件事：
+                     *
+                     * | 目标 | 作用 |
+                     * |---|---|
+                     * | `DriveIndex` | 建虚拟分组，AI 下轮能看到 |
+                     * | `ScrapeStore` | 写绑定，媒体库才能显示 |
+                     *
+                     * ## 仍然不碰用户网盘
+                     *
+                     * 两个都是本地数据。分组是引用，不是移动。
                      */
+                    val now = System.currentTimeMillis()
+
+                    // ① 映射表：建虚拟分组
                     scrape.driveIndex.rebuildGroups(
                         aiProposals.associate { it.groupName to it.memberFids },
-                        syncedAt = System.currentTimeMillis(),
+                        syncedAt = now,
                     )
-                    aiMessage = "已应用 ${aiProposals.size} 组"
+
+                    // ② 绑定表：让媒体库能显示
+                    var written = 0
+                    for (p in aiProposals) {
+                        for (fid in p.memberFids) {
+                            /*
+                             * 成员可能是目录，也可能是散装文件。
+                             *
+                             * 目录写 SeriesBinding（一部剧一个目录），
+                             * 文件写 FileBinding —— 两者在媒体库里
+                             * 都归到同一个 tmdbId 下。
+                             */
+                            val node = scrape.driveIndex.node(fid) ?: continue
+                            val name = node.name
+
+                            if (node.kind == DriveIndex.NodeKind.Dir) {
+                                scrape.store.saveSeries(
+                                    ScrapeStore.SeriesBinding(
+                                        dirFid = fid,
+                                        dirName = name,
+                                        mediaType = p.mediaType,
+                                        tmdbId = p.tmdbId,
+                                        tmdbName = p.groupName,
+                                        season = null,
+                                        /*
+                                         * AI 提议的置信度直接带过来。
+                                         *
+                                         * 未验证的（tmdbId=0）压到 0.3 以下，
+                                         * 界面上会显示「识别可能有误」。
+                                         */
+                                        confidence = if (p.isVerified) {
+                                            p.confidence
+                                        } else {
+                                            p.confidence.coerceAtMost(0.3f)
+                                        },
+                                        manual = true,
+                                        updatedAt = now,
+                                    )
+                                )
+                                written++
+                            } else if (node.kind == DriveIndex.NodeKind.File) {
+                                scrape.store.saveFile(
+                                    ScrapeStore.FileBinding(
+                                        fileFid = fid,
+                                        fileName = name,
+                                        mediaType = p.mediaType,
+                                        tmdbId = p.tmdbId,
+                                        tmdbName = p.groupName,
+                                        season = 1,
+                                        episode = 0,
+                                        confidence = if (p.isVerified) {
+                                            p.confidence
+                                        } else {
+                                            p.confidence.coerceAtMost(0.3f)
+                                        },
+                                        manual = true,
+                                        updatedAt = now,
+                                    )
+                                )
+                                written++
+                            }
+                        }
+                    }
+
+                    // ③ 重聚合 —— 海报墙立刻反映变化
+                    rebuild()
+
+                    aiMessage = "已应用 ${aiProposals.size} 组，写入 $written 个条目"
                     aiProposals = emptyList()
                 },
                 onDismiss = {
@@ -725,7 +860,7 @@ private fun EmptyLibrary() {
             Text("媒体库还是空的", color = colors.textDim, fontSize = 14.sp)
             Spacer(Modifier.height(8.dp))
             Text(
-                "去网盘里进一个剧集目录，识别成功后就会出现在这里",
+                "点右上角「刮削」，扫描网盘后就会出现在这里",
                 color = colors.textDim.copy(alpha = 0.7f),
                 fontSize = 11.sp,
             )

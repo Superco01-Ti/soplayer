@@ -620,13 +620,27 @@ private fun EpisodeCell(
     modifier: Modifier = Modifier,
     onPick: (MediaLibrary.EpisodeGroup) -> Unit,
 ) {
+    /*
+     * ## 固定高度是必须的（低级但致命的错）
+     *
+     * `Row` 默认按每个子项**自己的内容高度**排，不做等高。
+     * 于是有「N 版本」角标的格子两行文字、没角标的一行 ——
+     * 同一行里高矮参差，网格看着像没对齐的补丁。
+     *
+     * 所以这里写死一个高度，并且**角标位置始终占位**
+     * （没角标时用透明的空文本占一行），保证：
+     *   · 所有格子等高
+     *   · 集号永远在同一条基线上
+     */
     Column(
         modifier = modifier
+            .height(CELL_HEIGHT)
             .clip(RoundedCornerShape(8.dp))
             .background(colors.surface)
             .clickable { onPick(ep) }
-            .padding(vertical = 10.dp),
+            .padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
         Text(
             text = "${ep.episode}",
@@ -634,19 +648,35 @@ private fun EpisodeCell(
             fontSize = 15.sp,
             fontWeight = FontWeight.Medium,
         )
-        if (ep.hasVariants) {
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = "${ep.variants.size} 版本",
-                color = colors.accent,
-                fontSize = 8.sp,
-                modifier = Modifier
-                    .background(colors.accent.copy(alpha = 0.12f), RoundedCornerShape(3.dp))
-                    .padding(horizontal = 3.dp, vertical = 1.dp),
-            )
-        }
+        Spacer(Modifier.height(2.dp))
+        /*
+         * 角标位始终存在。
+         *
+         * 没有多版本时画一条**透明**的同尺寸文字 ——
+         * 用 `if` 完全省掉的话，那一格就少一行高度，
+         * 又回到高矮参差的老问题。
+         */
+        Text(
+            text = if (ep.hasVariants) "${ep.variants.size} 版本" else "",
+            color = if (ep.hasVariants) colors.accent else Color.Transparent,
+            fontSize = 8.sp,
+            modifier = Modifier
+                .background(
+                    if (ep.hasVariants) colors.accent.copy(alpha = 0.12f) else Color.Transparent,
+                    RoundedCornerShape(3.dp),
+                )
+                .padding(horizontal = 3.dp, vertical = 1.dp),
+        )
     }
 }
+
+/**
+ * 集格子高度。
+ *
+ * 按「集号 15sp + 间隙 + 角标 8sp 及其内边距」的实测内容高度取，
+ * 留一点余量适配不同字号缩放。
+ */
+private val CELL_HEIGHT = 54.dp
 
 /**
  * 画质选择弹窗。

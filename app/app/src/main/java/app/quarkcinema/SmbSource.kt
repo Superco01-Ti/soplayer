@@ -108,6 +108,9 @@ class SmbSource(
         directPlay = true,
         // smb:// 的凭据已内嵌在 URL 里，不需要额外 header
         directHeaders = emptyMap(),
+        sourceId = id,
+        // 列目录要用父目录，不是文件本身
+        playlistFid = path.substringBeforeLast('/'),
     )
 
     override suspend fun displayNameOf(path: String): String = path.substringAfterLast('/')

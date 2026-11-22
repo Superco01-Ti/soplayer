@@ -92,7 +92,7 @@ class MediaLibrary(
     data class Source(
         val dirFid: String,
         val dirName: String,
-        /** 网盘标识。现在只有夸克，但结构上预留多网盘。 */
+        /** 来源资源源 id（quark / webdav:1 / smb:1…）。海报墙播放靠它找回源。 */
         val provider: String,
         val episodeCount: Int,
         val confidence: Float,

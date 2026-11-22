@@ -120,6 +120,11 @@ fun VlcPlayerScreen(
     onPickEpisode: (fid: String, name: String) -> Unit = { _, _ -> },
     /** 夸克 API 实例，用于加载播放列表（列同目录）。 */
     api: QuarkApi = QuarkApi(),
+    /**
+     * 播放列表列目录闭包。外部源（WebDAV/SMB）传入对应源的 listDir，
+     * 绕开 api.siblingsOf 的夸克专属调用。null 时用夸克 api（兼容）。
+     */
+    listDir: (suspend (String) -> List<DriveEntry>)? = null,
 ) {
     val context = LocalContext.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -645,9 +650,11 @@ fun VlcPlayerScreen(
                     api = api,
                     context = context,
                     cookie = session.cookie,
-                    currentFid = session.fid,
+                    // 列目录用裸路径（外部源 fid 带 sourceId 前缀，不能当路径）
+                    currentFid = session.playlistFid,
                     currentName = displayName,
                     currentSize = session.totalBytes,
+                    listDir = listDir,
                 )
             }.getOrElse {
                 android.util.Log.w("VlcPlayer", "播放列表加载失败：${it.message}")
@@ -1206,7 +1213,8 @@ fun VlcPlayerScreen(
                      */
                     android.util.Log.e(
                         "VlcPlayer",
-                        "播放出错 url=${session.mediaUrl.take(80)} " +
+                        // 脱敏：WebDAV 的 Basic Auth 内嵌在 URL 里，不能打进日志
+                        "播放出错 url=${session.mediaUrl.replace(Regex("//[^/@]+@"), "//***@").take(200)} " +
                             "字幕=${session.subtitles.size} " +
                             "spuTrack=${mp.spuTrack}",
                     )
@@ -1401,7 +1409,8 @@ fun VlcPlayerScreen(
         mp.play()
         android.util.Log.i(
             "VlcPlayer",
-            "已起播 直连=${session.directPlay} 代理=${proxy?.localUrl ?: "无"} 上游=${session.mediaUrl.take(50)}",
+            "已起播 直连=${session.directPlay} 代理=${proxy?.localUrl ?: "无"} " +
+                "上游=${session.mediaUrl.replace(Regex("//[^/@]+@"), "//***@").take(80)}",
         )
     }
 

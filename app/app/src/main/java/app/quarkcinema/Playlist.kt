@@ -103,6 +103,11 @@ object PlaylistLoader {
         currentFid: String,
         currentName: String,
         currentSize: Long = 0L,
+        /**
+         * 可选的列目录闭包。外部源（WebDAV/SMB）传入自己的 listDir，
+         * 绕开 api.siblingsOf 的夸克专属调用。null 时用夸克 api（兼容）。
+         */
+        listDir: (suspend (String) -> List<DriveEntry>)? = null,
     ): Playlist {
         val fallback = Playlist(
             items = listOf(
@@ -125,11 +130,12 @@ object PlaylistLoader {
          * 不自己再写一遍 `/file/info` + `/file/sort`：
          * 那会是同一段逻辑的第二份实现，改一处忘一处就出 bug。
          */
-        val siblings = runCatching { api.siblingsOf(cookie, currentFid) }
-            .getOrElse {
-                android.util.Log.i(TAG, "列目录失败（${it.message}），退化为单项")
-                return fallback
-            }
+        val siblings = runCatching {
+            if (listDir != null) listDir(currentFid) else api.siblingsOf(cookie, currentFid)
+        }.getOrElse {
+            android.util.Log.i(TAG, "列目录失败（${it.message}），退化为单项")
+            return fallback
+        }
 
         /*
          * 只留视频文件。

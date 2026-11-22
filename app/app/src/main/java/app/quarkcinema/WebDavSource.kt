@@ -129,8 +129,14 @@ class WebDavSource(
          * WebDAV 服务端（AList/群晖等）返回的 href 常是 URL-encoded，
          * 如 `%E5%A4%B8%E5%85%8B` = 「夸克」。不解码的话 fid 是编码串、
          * 目录名也乱码。解码成 UTF-8。
+         *
+         * 关键坑：URLDecoder 会把「+」当空格解码（application/x-www-form-urlencoded
+         * 语义），但 WebDAV href 里的 + 是文件名里的字面加号（真机见过
+         * `Disney+.WEB-DL`）。解码前先占位保护，解完再还原。
          */
-        return java.net.URLDecoder.decode(rel.trim('/'), "UTF-8")
+        return java.net.URLDecoder.decode(
+            rel.trim('/').replace("+", "%2B"), "UTF-8"
+        )
     }
 
     private fun normalizedBase(path: String): String = path.trim('/')
@@ -169,6 +175,9 @@ class WebDavSource(
             fileName = path.substringAfterLast('/'),
             directPlay = true,
             directHeaders = emptyMap(),  // 凭据已内嵌 URL，不需要 header
+            sourceId = id,
+            // 列目录要用「当前文件所在目录」，不是文件本身（否则 404）
+            playlistFid = path.substringBeforeLast('/'),
         )
     }
 

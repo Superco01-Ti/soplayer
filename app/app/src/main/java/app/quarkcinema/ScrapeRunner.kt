@@ -196,8 +196,18 @@ class ScrapeRunner(
             }
         }
 
-        // ② 按模式跑
-        when (mode) {
+        /*
+         * ② 按模式跑。
+         *
+         * AI 合并依赖 DriveIndex 映射表，而外部源跳过了 DriveSync、
+         * 没有映射表 —— 即使 UI 已强制外部源选原生，这里再加一道机制
+         * 守卫：任何入口给外部源传 AI，都降级成原生，避免 AI 空转。
+         */
+        val effectiveMode = if (currentSource != null && mode == ScrapeMode.AI) {
+            android.util.Log.i("Scrape", "外部源不支持 AI 刮削（无映射表），降级为原生")
+            ScrapeMode.NATIVE
+        } else mode
+        when (effectiveMode) {
             ScrapeMode.NATIVE -> runNative()
             ScrapeMode.AI -> runAi()
         }

@@ -239,6 +239,18 @@ data class PlaySession(
     val directPlay: Boolean = false,
     /** 直连时 VLC 要带的 header（如 WebDAV 的 Authorization）。 */
     val directHeaders: Map<String, String> = emptyMap(),
+    /**
+     * 来源资源源 id。播放器加载选集列表/切集时靠它找回正确的源。
+     * 默认 quark 保持旧行为。
+     */
+    val sourceId: String = SourceRegistry.QUARK_ID,
+    /**
+     * 列目录/切集用的文件标识（裸路径，**不带** sourceId 前缀）。
+     *
+     * [fid] 带前缀是为进度记忆跨源隔离；但列目录和切集要用裸路径，
+     * 否则外部源会把 `webdav:1:` 前缀拼进 URL。默认 = fid（夸克）。
+     */
+    val playlistFid: String = fid,
 ) {
     /** 画质摘要，直接显示给用户，例如 `1920×1080 · 2024kbps · 原画`。 */
     val qualityLabel: String

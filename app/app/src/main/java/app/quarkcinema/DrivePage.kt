@@ -727,16 +727,16 @@ fun DrivePage(
                                     onOpenDir = { viewModel.enterDir(entry.fid, entry.name) },
                                     onPlay = { onPlay(entry, current.entries) },
                                     /*
-                                     * 长按重命名。
-                                     *
-                                     * 不用「每行加个铅笔按钮」——
-                                     * 那会让每一行多一个图标，列表立刻变吵，
-                                     * 而重命名是低频操作，不值得常驻占位。
-                                     *
-                                     * 长按是文件管理器里重命名的通用手势，
-                                     * 用户不用学。
+                                     * 只有夸克支持重命名 —— 外部源（WebDAV/SMB）
+                                     * 的 fid 是路径，走 quark.rename 必然失败，
+                                     * 还会弹误导性的「请先登录夸克」。外部源用
+                                     * 默认空实现，长按无反应。
                                      */
-                                    onRename = { renaming = entry },
+                                    onRename = if (isQuark) {
+                                        { renaming = entry }
+                                    } else {
+                                        {}
+                                    },
                                 )
                             }
                         }

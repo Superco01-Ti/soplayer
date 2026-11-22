@@ -683,6 +683,14 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     displayName = current.title,
                     onBack = { viewModel.onBackPressed() },
                     api = quark,
+                    listDir = { fid ->
+                        val src = registry.get(current.session.sourceId)
+                        if (current.session.sourceId == SourceRegistry.QUARK_ID) {
+                            quark.siblingsOf(store.cookie, fid)
+                        } else {
+                            src?.listDir(fid) ?: emptyList()
+                        }
+                    },
                     /*
                      * 切集。
                      *
@@ -695,11 +703,11 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                      */
                     onPickEpisode = { fid, name ->
                         scope.launch {
-                            val sid = when (val o = current.origin) {
-                                is PlayOrigin.FromDrive -> o.sourceId
-                                else -> SourceRegistry.QUARK_ID
-                            }
-                            playVideo(fid = fid, siblings = null, displayName = name, sourceId = sid)
+                            // 用 session 自带的 sourceId，和播放列表来源一致
+                            playVideo(
+                                fid = fid, siblings = null, displayName = name,
+                                sourceId = current.session.sourceId,
+                            )
                         }
                     },
                 )

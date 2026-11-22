@@ -117,6 +117,13 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     /*
+     * 加密 SharedPreferences —— 外部资源源（WebDAV/SMB）的账号密码
+     * 不能像 CookieStore 那样明文存。security-crypto 用 Android Keystore
+     * 生成的主密钥加密，minSdk 23+ 支持（我们是 26）。
+     */
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+
+    /*
      * Coil —— 网络图片加载。
      *
      * ## 为什么现在才加

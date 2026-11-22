@@ -1,0 +1,200 @@
+package app.quarkcinema
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Credentials
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import java.io.File
+import java.net.URI
+import java.util.concurrent.TimeUnit
+
+/**
+ * WebDAV 资源源。
+ *
+ * ## 列目录：PROPFIND
+ *
+ * WebDAV 用 `PROPFIND` 方法列目录，Depth: 1 拿一层子项，
+ * 服务端返回 XML（multistatus），每个 `<response>` 是一个条目。
+ *
+ * ## 播放：http(s) 直连
+ *
+ * WebDAV 的文件 URL 就是普通 http(s) 地址，Basic Auth 走 header。
+ * VLC 3.x 传不出长 header，但 Basic Auth 很短（`Basic base64(user:pass)`），
+ * 实测可以直接塞 `:http-header`。所以我们用 [PlaySession.directHeaders]
+ * 带给 VLC，不走 LocalMediaProxy。
+ *
+ * ## 路径
+ *
+ * 用相对 baseUrl 的 path（如 `/电影/xxx.mkv`），根是空串。
+ * 拼完整 URL 时处理 baseUrl 结尾斜杠。
+ */
+class WebDavSource(
+    private val account: ExternalSourceStore.Account,
+    private val client: OkHttpClient = defaultClient(),
+) : MediaSource {
+
+    override val id: String get() = account.id
+    override val displayName: String get() = account.displayName
+    override val kind: MediaSource.Kind get() = MediaSource.Kind.WEBDAV
+
+    private val authHeader: String by lazy {
+        Credentials.basic(account.username, account.password)
+    }
+
+    /** baseUrl 去掉结尾斜杠，方便拼路径。 */
+    private val base: String get() = account.baseUrl.trimEnd('/')
+
+    /** 相对 path → 完整 URL。 */
+    private fun fullUrl(path: String): String {
+        if (path.isEmpty()) return "$base/"
+        return "$base/${path.trimStart('/')}"
+    }
+
+    override suspend fun listDir(path: String): List<DriveEntry> = withContext(Dispatchers.IO) {
+        val url = fullUrl(path)
+        val request = Request.Builder()
+            .url(url)
+            .method("PROPFIND", null)
+            .header("Depth", "1")
+            .header("Authorization", authHeader)
+            .build()
+
+        client.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw java.io.IOException("WebDAV 列目录失败：HTTP ${resp.code}")
+            }
+            val body = resp.body?.string().orEmpty()
+            parsePropfind(body, path)
+        }
+    }
+
+    /**
+     * 解析 PROPFIND 的 multistatus XML。
+     *
+     * 抽成 internal 供单测喂固定 XML —— 不需要网络。
+     *
+     * @param basePath 当前目录的相对路径，用来算子项相对路径
+     */
+    internal fun parsePropfind(xml: String, basePath: String): List<DriveEntry> {
+        val out = ArrayList<DriveEntry>()
+        // 每个 <response>...</response> 是一个条目（DAV: 命名空间前缀不固定）
+        val responses = regexFindAll(xml, "<(?:[\\w-]+:)?response[\\s>][\\s\\S]*?</(?:[\\w-]+:)?response>")
+        for (resp in responses) {
+            val href = regexGroup(resp, "<(?:[\\w-]+:)?href>([\\s\\S]*?)</(?:[\\w-]+:)?href>")
+                ?.trim()?.let { decodeXml(it) } ?: continue
+            val isDir = regexGroup(resp, "<(?:[\\w-]+:)?resourcetype>([\\s\\S]*?)</(?:[\\w-]+:)?resourcetype>")
+                ?.contains("collection", ignoreCase = true) == true
+            val size = regexGroup(resp, "<(?:[\\w-]+:)?getcontentlength>([\\s\\S]*?)</(?:[\\w-]+:)?getcontentlength>")
+                ?.trim()?.toLongOrNull() ?: 0L
+
+            // href 可能是完整 URL 或绝对路径，取 path 部分
+            val relPath = relativeOf(href)
+            // PROPFIND Depth:1 会包含目录自身，跳过
+            if (relPath == normalizedBase(basePath)) continue
+
+            val name = relPath.substringAfterLast('/').ifBlank { relPath }
+            if (name.isEmpty()) continue
+
+            out.add(DriveEntry(
+                fid = relPath,          // WebDAV 用路径当 opaque id
+                fidToken = "",
+                name = name,
+                size = size,
+                isDir = isDir,
+            ))
+        }
+        return out
+    }
+
+    /** 从 href 算出相对 baseUrl 的路径。 */
+    internal fun relativeOf(href: String): String {
+        val pathPart = try {
+            URI(href).rawPath
+        } catch (e: Exception) {
+            href.substringBefore('?')
+        } ?: href.substringBefore('?')
+
+        // baseUrl 的 path 前缀要剥掉
+        val basePath = try {
+            URI(base).rawPath
+        } catch (e: Exception) { "" }.orEmpty().trimEnd('/')
+
+        var rel = pathPart
+        if (basePath.isNotEmpty() && rel.startsWith(basePath)) {
+            rel = rel.removePrefix(basePath)
+        }
+        return rel.trim('/')
+    }
+
+    private fun normalizedBase(path: String): String = path.trim('/')
+
+    override suspend fun playOf(path: String, siblings: List<DriveEntry>?): PlaySession {
+        val url = fullUrl(path)
+        /*
+         * Basic Auth 很短，直接给 VLC 的 header。
+         * directPlay=true 跳过 LocalMediaProxy。
+         */
+        val subs = findSubtitles(path, siblings)
+        return PlaySession(
+            mediaUrl = url,
+            cookie = "",
+            isHls = false,
+            durationMs = 0L,
+            width = 0,
+            height = 0,
+            fid = MediaSource.key(id, path),  // 加源前缀，防跨源进度碰撞
+            subtitles = subs,
+            fileName = path.substringAfterLast('/'),
+            directPlay = true,
+            directHeaders = mapOf("Authorization" to authHeader),
+        )
+    }
+
+    /**
+     * WebDAV 外挂字幕：先返回空。
+     *
+     * ## 为什么不做
+     *
+     * `SubtitleTrack` 只有一个 url，没有 header 字段。WebDAV 字幕
+     * 下载要带 Basic Auth，而播放器层是按裸 url 去拉的。要支持得给
+     * SubtitleTrack 加 headers 字段并改字幕下载链路（Media3 遗留） ——
+     * 超出本次「能浏览+播放」的范围。
+     *
+     * 升级路径：SubtitleTrack 加 `headers: Map<String,String>`，
+     * 字幕下载处（QuarkApi.findSubtitlesFor 的对偶）透传即可。
+     */
+    private suspend fun findSubtitles(
+        videoPath: String,
+        siblings: List<DriveEntry>?,
+    ): List<SubtitleTrack> = emptyList()
+
+    override suspend fun displayNameOf(path: String): String = path.substringAfterLast('/')
+
+    companion object {
+        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+
+        // ---- 轻量 XML 工具（不引第三方解析库，WebDAV 响应结构简单）----
+
+        internal fun regexFindAll(text: String, pattern: String): List<String> {
+            val r = Regex(pattern, RegexOption.IGNORE_CASE)
+            return r.findAll(text).map { it.value }.toList()
+        }
+
+        internal fun regexGroup(text: String, pattern: String): String? {
+            val r = Regex(pattern, RegexOption.IGNORE_CASE)
+            return r.find(text)?.groupValues?.getOrNull(1)
+        }
+
+        internal fun decodeXml(s: String): String = s
+            .replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&quot;", "\"").replace("&apos;", "'")
+            .replace("&amp;", "&")
+    }
+}

@@ -229,6 +229,16 @@ data class PlaySession(
      * 现在它只作为元信息保留，`Mp4Probe` 之类需要时可直接读。
      */
     val fileName: String = "",
+    /**
+     * 是否直连播放（不经 LocalMediaProxy）。
+     *
+     * 夸克需要代理代带超长 cookie（VLC 3.x 传不出），所以是 false。
+     * WebDAV / SMB 的 URL 自带鉴权或无需 header，VLC 能直接读，
+     * 设 true 跳过代理。
+     */
+    val directPlay: Boolean = false,
+    /** 直连时 VLC 要带的 header（如 WebDAV 的 Authorization）。 */
+    val directHeaders: Map<String, String> = emptyMap(),
 ) {
     /** 画质摘要，直接显示给用户，例如 `1920×1080 · 2024kbps · 原画`。 */
     val qualityLabel: String

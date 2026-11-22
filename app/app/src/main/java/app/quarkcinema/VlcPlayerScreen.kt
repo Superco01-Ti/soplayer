@@ -146,49 +146,59 @@ fun VlcPlayerScreen(
      *
      * 用 remember 绑定 session，换片时重建。
      */
-    val proxy = remember(session.mediaUrl) {
-        /*
-         * 缓存要不要开。
-         *
-         * `shouldCache` 会检查文件大小是否在预算内（太大不缓存，
-         * 免得一个 30GB 的片把整个缓存挤爆）。
-         */
-        val cacheable = PlayCache.shouldCache(context, session.totalBytes)
-        val cache = if (cacheable) {
-            runCatching { PlayCache.get(context) }.getOrNull()
-        } else {
-            android.util.Log.i(
-                "VlcPlayer",
-                "文件 ${session.totalBytes / 1024 / 1024}MB 超出缓存预算，本次不缓存",
-            )
-            null
-        }
+    /*
+     * 只有走代理的夸克才需要构造 header（Composable 函数，必须在
+     * remember 的 lambda 外面调用）。直连源用 session.directHeaders。
+     */
+    val proxyHeaders = if (session.directPlay) emptyMap() else buildVlcHeaders(session)
 
-        LocalMediaProxy(
-            upstreamUrl = session.mediaUrl,
-            headers = buildVlcHeaders(session),
+    val proxy = remember(session.mediaUrl) {
+        if (session.directPlay) {
+            null
+        } else {
             /*
-             * 传总字节数 —— 代理要靠它**先回响应头再连上游**。
+             * 缓存要不要开。
              *
-             * VLC 等响应头只等几十毫秒，而连夸克 CDN 要 500~900ms。
-             * 没有这个值，代理只能先连上游、后回头，VLC 必然超时。
+             * `shouldCache` 会检查文件大小是否在预算内（太大不缓存，
+             * 免得一个 30GB 的片把整个缓存挤爆）。
              */
-            totalBytes = session.totalBytes,
-            /*
-             * 缓存键用 fid，不用直链。
-             *
-             * 直链每次请求都换（`auth_key` 不同），拿它当 key
-             * 等于每次都是新文件、永远不命中。
-             * fid 是文件在网盘里的稳定标识。
-             */
-            cacheKey = if (cache != null) session.fid else null,
-            cache = cache,
-        )
+            val cacheable = PlayCache.shouldCache(context, session.totalBytes)
+            val cache = if (cacheable) {
+                runCatching { PlayCache.get(context) }.getOrNull()
+            } else {
+                android.util.Log.i(
+                    "VlcPlayer",
+                    "文件 ${session.totalBytes / 1024 / 1024}MB 超出缓存预算，本次不缓存",
+                )
+                null
+            }
+
+            LocalMediaProxy(
+                upstreamUrl = session.mediaUrl,
+                headers = proxyHeaders,
+                /*
+                 * 传总字节数 —— 代理要靠它**先回响应头再连上游**。
+                 *
+                 * VLC 等响应头只等几十毫秒，而连夸克 CDN 要 500~900ms。
+                 * 没有这个值，代理只能先连上游、后回头，VLC 必然超时。
+                 */
+                totalBytes = session.totalBytes,
+                /*
+                 * 缓存键用 fid，不用直链。
+                 *
+                 * 直链每次请求都换（`auth_key` 不同），拿它当 key
+                 * 等于每次都是新文件、永远不命中。
+                 * fid 是文件在网盘里的稳定标识。
+                 */
+                cacheKey = if (cache != null) session.fid else null,
+                cache = cache,
+            )
+        }
     }
 
     DisposableEffect(proxy) {
-        proxy.start()
-        onDispose { proxy.stop() }
+        proxy?.start()
+        onDispose { proxy?.stop() }
     }
 
     /*
@@ -511,6 +521,12 @@ fun VlcPlayerScreen(
 
     LaunchedEffect(session.mediaUrl) {
         if (session.totalBytes <= 0L) return@LaunchedEffect
+        /*
+         * 直连源（WebDAV/SMB）没有 LocalMediaProxy，没法用 readRange
+         * 读文件头做 HDR 探测。VLC 自己认容器，这里跳过探测即可 ——
+         * 代价只是 HDR 标签显示不出来，不影响播放。
+         */
+        if (session.directPlay) return@LaunchedEffect
         val info = withContext(Dispatchers.IO) {
             /*
              * 先试 MP4，不行再试 MKV。
@@ -530,7 +546,7 @@ fun VlcPlayerScreen(
              * MKV 走 EBML。探测成本是一次头部读，可接受。
              */
             val mp4 = Mp4Probe.probe(session.totalBytes) { off, len ->
-                proxy.readRange(off, len)
+                proxy!!.readRange(off, len)
             }
 
             if (mp4.video != null) {
@@ -544,7 +560,7 @@ fun VlcPlayerScreen(
                  * 这时退回 MP4 的空结果（至少音轨信息一致）。
                  */
                 val mkv = MkvProbe.probe(session.totalBytes) { off, len ->
-                    proxy.readRange(off, len)
+                    proxy!!.readRange(off, len)
                 }
                 mkv ?: mp4
             }
@@ -1299,11 +1315,15 @@ fun VlcPlayerScreen(
          * 早取会拿到 `http://127.0.0.1:0/media.mp4`，VLC 直接连不上。
          */
         var waited = 0
-        while (proxy.port == 0 && waited < 3000) {
+        while (proxy != null && proxy.port == 0 && waited < 3000) {
             kotlinx.coroutines.delay(50)
             waited += 50
         }
-        if (proxy.port == 0) {
+        /*
+         * 直连源（WebDAV/SMB）不需要本地代理。
+         * 只有走代理的夸克才检查端口就绪。
+         */
+        if (proxy != null && proxy.port == 0) {
             errorText = "本地代理启动失败"
             android.util.Log.e("VlcPlayer", "代理端口未就绪，放弃起播")
             return@LaunchedEffect
@@ -1313,13 +1333,12 @@ fun VlcPlayerScreen(
 
         val request = VlcPlayRequest(
             /*
-             * 走本地代理，不是直连 CDN。
-             *
-             * VLC 只需要一个能读的 http 地址，cookie 由代理补上 ——
-             * 绕开 VLC 3.x 传不出长 header 的限制。
+             * 直连源用 session.mediaUrl（http(s)/smb://）；
+             * 夸克走本地代理，cookie 由代理补上 —— 绕开 VLC 3.x
+             * 传不出长 header 的限制。
              */
-            url = proxy.localUrl,
-            headers = emptyMap(),   // 代理已经带了，这里不用重复
+            url = proxy?.localUrl ?: session.mediaUrl,
+            headers = session.directHeaders,   // 直连源自带的 header（如 WebDAV Basic Auth）
             /*
              * **不把字幕交给 VLC。**
              *
@@ -1382,7 +1401,7 @@ fun VlcPlayerScreen(
         mp.play()
         android.util.Log.i(
             "VlcPlayer",
-            "已起播 代理=${proxy.localUrl} 上游=${session.mediaUrl.take(50)}",
+            "已起播 直连=${session.directPlay} 代理=${proxy?.localUrl ?: "无"} 上游=${session.mediaUrl.take(50)}",
         )
     }
 

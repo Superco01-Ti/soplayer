@@ -43,6 +43,21 @@ class MediaLibrary(
     private val log: ((String) -> Unit)? = null,
 ) {
 
+    /**
+     * 当前仍然存在的源 id。
+     *
+     * ## 为什么在这里而不是每次传参
+     *
+     * `buildCatalog` 有四个调用点（页面首屏、刮削后重聚合、补元信息后、
+     * 统计作品数）。每个都传一遍容易漏 —— 漏了就会在某个界面上
+     * 看到已删除的源。
+     *
+     * 用可变属性 + 一次注入，所有调用点自动一致。
+     *
+     * null = 不过滤（单测、或源列表还没加载）。
+     */
+    var aliveSourceIds: Set<String>? = null
+
     // ============================================================ 数据模型
 
     /** 一部作品的元信息（来自 TMDB，缓存下来的）。 */
@@ -315,6 +330,21 @@ class MediaLibrary(
         files: List<ScrapeStore.FileBinding> = emptyList(),
         dirNameOf: (String) -> String = { fid -> bindings.firstOrNull { it.dirFid == fid }?.dirName ?: "" },
         episodeCountOf: (String) -> Int = { 0 },
+        /**
+         * 当前仍然存在的源 id 集合。
+         *
+         * ## 为什么必须过滤（真机 bug）
+         *
+         * 用户删掉一个源（比如移除配置的 WebDAV）之后，绑定表里的
+         * `webdav:1` 记录还留着 —— 那是历史刮削结果，不该被删
+         * （万一是临时断开，加回来还要用）。
+         *
+         * 但**媒体库不该继续显示它**：点进去播不了，源都没了。
+         *
+         * 默认取 [aliveSourceIds]，调用方一般不用传。
+         * 显式传 null 才关闭过滤。
+         */
+        aliveSourceIds: Set<String>? = this.aliveSourceIds,
     ): Catalog {
         ensureMetaLoaded()
 
@@ -329,6 +359,14 @@ class MediaLibrary(
              * 这种进媒体库只会显示一个「未知」—— 没意义。
              */
             if (b.tmdbId <= 0) continue
+
+            /*
+             * 源已经被删掉 → 不进媒体库。
+             *
+             * 绑定保留（可能只是临时移除），但不显示 ——
+             * 显示出来用户点了也播不了。
+             */
+            if (aliveSourceIds != null && b.sourceId !in aliveSourceIds) continue
 
             grouped.getOrPut(b.tmdbId) { ArrayList() }.add(
                 Source(
@@ -351,6 +389,8 @@ class MediaLibrary(
          */
         for (f in files) {
             if (f.tmdbId <= 0) continue
+            // 同目录级绑定：源已删除的不显示
+            if (aliveSourceIds != null && f.sourceId !in aliveSourceIds) continue
             grouped.getOrPut(f.tmdbId) { ArrayList() }.add(
                 Source(
                     dirFid = f.fileFid,

@@ -28,6 +28,34 @@ data class DriveEntry(
     val name: String,
     val size: Long,
     val isDir: Boolean,
+    /**
+     * 网盘的 `updated_at`（毫秒）。增量扫描的判据之一。
+     *
+     * ## 刷新规则（实测，见 docs/STRM与增量扫描调研.md §5.3）
+     *
+     * | 操作 | 本字段 |
+     * |---|---|
+     * | 直接子项新增 / 移入 / 改名 | **刷新** |
+     * | 删除 / 移出 | **不刷新** |
+     * | 孙辈任何变化 | 不刷新 |
+     *
+     * 所以只看它会漏删除 —— 必须和 [itemCount] 一起看。
+     *
+     * ⚠ 别拿 `operated_at` / `update_view_at` 当变更信号：
+     * 那两个是**访问时间**，播放一次就变且往上冒。
+     *
+     * 0 表示这个源不提供（WebDAV/SMB 目前没解析）。
+     */
+    val updatedAt: Long = 0,
+    /**
+     * 目录的直接子项数（网盘的 `include_items`）。
+     *
+     * 删除/移出时会 −1，而 `updated_at` 不变 —— 两个字段互补。
+     * 空目录网盘不带这个字段，按 0 处理。
+     *
+     * -1 表示这个源不提供（WebDAV/SMB）。
+     */
+    val itemCount: Int = -1,
 ) {
     val isVideo: Boolean
         get() = !isDir && VIDEO_EXT.containsMatchIn(name)
@@ -389,6 +417,14 @@ sealed interface Screen {
         val title: String,
         val origin: PlayOrigin,
     ) : Screen
+
+    /**
+     * 开发者模式。
+     *
+     * 诊断用：实时状态、应用内日志、数据文件浏览、调试开关。
+     * 从设置页底部进入，页面内另有总开关（默认关闭）。
+     */
+    data object DevMode : Screen
 }
 
 /**

@@ -92,6 +92,19 @@ class LibraryScanner(
      * @param onProgress 每处理一个目录回调一次，UI 用它更新进度
      */
     suspend fun scanAll(
+        /**
+         * 只扫这些 fid（增量模式）。
+         *
+         * ## 为什么这个参数是整个增量方案的关键
+         *
+         * 索引同步只省掉了「列目录」，但真正的耗时大头是**逐个目录搜 TMDB**。
+         * 不同步这个集合的话，196 个目录仍然每个都要问一次 TMDB ——
+         * 增量等于白做（真机：同步 25 个目录，识别还是 196 个）。
+         *
+         * 传 null = 全量扫（首次 / 强制全量 / 外部源）。
+         * 传空集 = 结构没变，一个都不用重搜。
+         */
+        onlyFids: Set<String>? = null,
         onProgress: suspend (Progress) -> Unit = {},
     ): Result = withContext(Dispatchers.IO) {
         var scanned = 0
@@ -101,7 +114,17 @@ class LibraryScanner(
 
         // ① 找出所有候选目录（根目录若有散装视频也在其中）
         val cand = collectCandidates()
-        val candidates = cand.dirs
+        val candidates = if (onlyFids == null) {
+            cand.dirs
+        } else {
+            /*
+             * 增量：只保留变动集合里的目录。
+             *
+             * 这是省掉 TMDB 请求的地方 —— 196 个目录里可能只有 25 个
+             * 真的变了，其余直接复用已有绑定，不再问一次 TMDB。
+             */
+            cand.dirs.filter { it.first in onlyFids }
+        }
         val total = candidates.size
 
         /*
@@ -307,10 +330,36 @@ class LibraryScanner(
                              * 子目录里（`剧名/4K SDR/01.mkv`），说明是正常
                              * 剧集目录，逐文件识别会把每集当独立作品。
                              */
-                            if (files.isNotEmpty()) {
+                            /*
+                             * 逐文件兜底要**限量**。
+                             *
+                             * ## 为什么（真机卡死）
+                             *
+                             * 「4K HDR 高码率 60帧」里有 148 个文件。
+                             * 目录名识别失败后走到这里，对 148 个文件
+                             * 逐个搜 TMDB —— 串行 148 次请求，实测卡死
+                             * 十几分钟没有进展。
+                             *
+                             * 而这个目录其实是**一部剧的 148 集**
+                             * （`S01E01.mkv` 这种），逐文件识别会把它们
+                             * 当成 148 部不同的作品，结果本身就是错的。
+                             *
+                             * 所以：
+                             * · 超过 [MAX_FLAT_FILES] 个文件 → 不逐文件兜底，
+                             *   只记跳过（那更像剧集目录，不是散装合集）
+                             * · 少量文件（云收藏那种 3~5 个不同片子）才兜底
+                             */
+                            if (files.isNotEmpty() && files.size <= MAX_FLAT_FILES) {
                                 val each = scrape.scrapeFlatEach(files, sourceId = sourceId)
                                 if (each > 0) hit.incrementAndGet() else skip.incrementAndGet()
                             } else {
+                                if (files.size > MAX_FLAT_FILES) {
+                                    DevLog.w(
+                                        "Scan",
+                                        "「$name」有 ${files.size} 个文件，超过逐文件兜底上限" +
+                                            "（$MAX_FLAT_FILES），跳过 —— 更像剧集目录而非散装合集",
+                                    )
+                                }
                                 skip.incrementAndGet()
                             }
                         }
@@ -480,6 +529,22 @@ class LibraryScanner(
 
         /** 最多遍历多少个目录。控住请求量。 */
         private const val MAX_DIRS = 120
+
+        /**
+         * 逐文件兜底的最大文件数。
+         *
+         * ## 为什么必须有上限（真机卡死）
+         *
+         * 「4K HDR 高码率 60帧」有 148 个文件，目录名识别失败后
+         * 逐文件搜 TMDB —— 串行 148 次请求，实测卡死十几分钟。
+         *
+         * 而那种目录其实是**一部剧的 148 集**，逐文件识别会把它们
+         * 当成 148 部不同作品，结果本身就是错的。
+         *
+         * 取 12：够覆盖「云收藏里几个不同片子」的真实场景，
+         * 又不会把剧集目录拖死。
+         */
+        private const val MAX_FLAT_FILES = 12
 
         /**
          * 扫描并发度。

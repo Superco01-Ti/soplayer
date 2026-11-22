@@ -50,6 +50,8 @@ fun SettingsPage(
     cacheBytes: Long,
     cacheCapacity: Long,
     onClearCache: () -> Unit,
+    /** 打开开发者模式。诊断用，默认关闭。 */
+    onOpenDevMode: () -> Unit = {},
 ) {
     val colors = LocalAppColors.current
     val context = LocalContext.current
@@ -169,7 +171,48 @@ fun SettingsPage(
             Spacer(Modifier.height(6.dp))
             SectionTitle("云解压")
             ArchiveCleanSection(context, colors)
+
+            // ------------------------------------------------ 高级
+            Spacer(Modifier.height(6.dp))
+            SectionTitle("高级")
+            DevModeEntry(colors, onOpenDevMode)
         }
+    }
+}
+
+/**
+ * 开发者模式入口。
+ *
+ * ## 为什么放在设置页最底部
+ *
+ * 它是诊断工具，不是日常功能。放最后 = 不打扰普通用户，
+ * 但遇到问题时又找得到（不用记什么隐藏手势）。
+ *
+ * 入口本身不做门槛 —— 真正的门槛是页面里的总开关，默认关闭。
+ * 这比「连点七下版本号」那种彩蛋式入口更实用：
+ * 用户报问题时你让他点这里就能抓到证据。
+ */
+@Composable
+private fun DevModeEntry(colors: AppColors, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.surface)
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text("开发者模式", color = colors.textMain, fontSize = 13.sp)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                "实时状态、应用内日志、数据文件浏览、调试开关",
+                color = colors.textDim,
+                fontSize = 10.sp,
+            )
+        }
+        Text("›", color = colors.textDim, fontSize = 16.sp)
     }
 }
 

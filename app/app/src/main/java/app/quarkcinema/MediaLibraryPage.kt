@@ -144,6 +144,18 @@ fun MediaLibraryPage(
         (runnerState as? ScrapeRunner.State.Proposing)?.proposals ?: emptyList()
     val metaFilling: Boolean = runnerState is ScrapeRunner.State.Scanning
 
+    /*
+     * 源列表变了就更新「哪些源还活着」。
+     *
+     * 用户删掉 WebDAV 后，绑定表里的 `webdav:1` 记录仍在（保留历史），
+     * 但媒体库不该再显示它 —— 点进去源都没了，播不了。
+     *
+     * 放在这里一次注入，所有 buildCatalog 调用点自动一致。
+     */
+    LaunchedEffect(refreshTick, sources) {
+        scrape.library.aliveSourceIds = sources.map { it.id }.toSet()
+    }
+
     /**
      * 重聚合一次。
      *
@@ -263,7 +275,24 @@ fun MediaLibraryPage(
          * 夸克仍走 cookie 注入（登录态会刷新，必须取最新的）。
          * 外部源由 runner 的 currentSource 提供 listDir，不依赖这里。
          */
-        viewModel.bindScrapeRunner { fid -> quark.listDrive(cookie, fid) }
+        viewModel.bindScrapeRunner(
+            listDir = { fid -> quark.listDrive(cookie, fid) },
+            /*
+             * 指纹批量取 —— 增量同步的核心能力。
+             *
+             * 只有夸克有 `/file/info/path_list`。传的是闭包不是结果，
+             * 所以每次刮削都会用**当时最新**的 cookie（登录态会刷新）。
+             */
+            pathList = { paths -> quark.pathList(cookie, paths) },
+        )
+
+        /*
+         * 让调试接口也能触发刮削，且走完全相同的源列表。
+         *
+         * 不共用这段的话，接口触发和用户点「开始」会跑不同的路径 ——
+         * 那调试验的就不是用户会遇到的东西。
+         */
+        viewModel.bindScrapeSources { registry.all() }
 
         runner.start(runMode, targets)
     }

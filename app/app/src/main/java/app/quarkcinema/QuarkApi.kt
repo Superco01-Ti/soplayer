@@ -1,6 +1,7 @@
 package app.quarkcinema
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -161,11 +162,79 @@ class QuarkApi(
                     size = item.optLong("size"),
                     // `/file/sort` 里目录的 file_type 是 0，文件是 1
                     isDir = item.optBoolean("dir") || item.optInt("file_type") == 0,
+                    updatedAt = item.optLong("updated_at"),
+                    itemCount = item.optInt("include_items", 0),
                 )
             )
         }
 
         sortEntries(entries)
+    }
+
+    /**
+     * 批量取目录指纹（增量扫描的 L0 层）。
+     *
+     * ## 为什么需要它
+     *
+     * 判断「一个目录变了没有」如果靠 `listDrive`，就是一次完整列目录 ——
+     * 和真正去列没区别。这个接口一次能问 50 个目录的
+     * `(updated_at, include_items)`，是唯一**与库大小无关**的判据层。
+     *
+     * 实测（见 docs/STRM与增量扫描调研.md §5.7）：
+     * - 路径必须**带前导斜杠**：`/来自：分享`，裸名字回 0 条
+     * - 一次最多 50 个，51 个报 `Bad Parameter: [fids size limit]`
+     * - **只认目录**，文件路径拿不到（文件还得列父目录）
+     * - 不存在的路径直接不回（不会报错）
+     *
+     * @param paths 相对网盘根的路径，如 `/来自：分享/伟大的长征`
+     * @return path → 指纹。没回来的路径不在结果里
+     */
+    suspend fun pathList(
+        cookie: String,
+        paths: List<String>,
+    ): Map<String, DriveEntry> = withContext(Dispatchers.IO) {
+        if (paths.isEmpty()) return@withContext emptyMap()
+
+        val out = HashMap<String, DriveEntry>(paths.size)
+        // 接口上限 50，硬切
+        for (chunk in paths.chunked(PATH_LIST_LIMIT)) {
+            val payload = try {
+                driveJson(
+                    cookie = cookie,
+                    path = "/file/info/path_list",
+                    method = "POST",
+                    body = JSONObject()
+                        .put("file_path", org.json.JSONArray(chunk))
+                        .put("namespace", "0"),
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                /*
+                 * 单批失败不能让整轮增量崩 —— 调用方拿到「没回来」的路径，
+                 * 会退化成「这个目录需要列」。
+                 */
+                continue
+            }
+
+            val arr = payload.optJSONArray("data") ?: continue
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val fid = o.optString("fid")
+                val path = o.optString("file_path")
+                if (fid.isEmpty() || path.isEmpty()) continue
+                out[path] = DriveEntry(
+                    fid = fid,
+                    fidToken = "",
+                    name = o.optString("file_name"),
+                    size = o.optLong("size"),
+                    isDir = o.optBoolean("dir") || o.optInt("file_type") == 0,
+                    updatedAt = o.optLong("updated_at"),
+                    itemCount = o.optInt("include_items", 0),
+                )
+            }
+        }
+        out
     }
 
     /**
@@ -1367,6 +1436,14 @@ class QuarkApi(
          * 最该关心的问题了 —— 用户该先整理网盘。
          */
         private const val MAX_LIST_PAGES = 20
+
+        /**
+         * `/file/info/path_list` 单次最多问多少个路径。
+         *
+         * 实测 51 个报 `Bad Parameter: [fids size limit]`，
+         * 所以 50 是硬上限（见 docs/STRM与增量扫描调研.md §5.7）。
+         */
+        private const val PATH_LIST_LIMIT = 50
 
         /** 文件名里常见的分隔符，用于字幕匹配。 */
         private const val NAME_SEPARATORS = "._- "

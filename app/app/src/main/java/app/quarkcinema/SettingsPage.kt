@@ -45,6 +45,7 @@ import androidx.compose.ui.platform.LocalContext
  */
 @Composable
 fun SettingsPage(
+    viewModel: AppViewModel,
     cacheBytes: Long,
     cacheCapacity: Long,
     onClearCache: () -> Unit,
@@ -158,6 +159,10 @@ fun SettingsPage(
             Spacer(Modifier.height(10.dp))
 
             AiConfigSection(context, colors)
+
+            Spacer(Modifier.height(10.dp))
+
+            FilmlyConfigSection(viewModel, colors)
         }
     }
 }

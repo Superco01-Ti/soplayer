@@ -548,6 +548,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                 )
 
                 is Screen.Settings -> SettingsPage(
+                    viewModel = viewModel,
                     cacheBytes = cacheBytes,
                     cacheCapacity = PlayCache.capacityBytes(context),
                     onClearCache = {

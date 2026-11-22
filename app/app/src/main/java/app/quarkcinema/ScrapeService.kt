@@ -105,6 +105,24 @@ class ScrapeService(
     data class FileInput(
         val fid: String,
         val name: String,
+        /**
+         * 这个文件所在目录的名字（相对源的根）。
+         *
+         * ## 为什么要带（画质识别）
+         *
+         * 画质标签常只写在**目录**上，文件名里没有：
+         *
+         * ```
+         * 伟大的长征/4K SDR/02.mkv      ← 画质在「4K SDR」这一层
+         * 余红旧事/4K 高码率 HDR/01.zip
+         * ```
+         *
+         * 只拿文件名去解析会全变成「未知画质」，用户在
+         * 「3 个版本」弹窗里根本没法区分该选哪个。
+         *
+         * 空串表示未提供（解析时退回只看文件名）。
+         */
+        val dirHint: String = "",
     )
 
     /** 一个待识别的目录。 */
@@ -126,6 +144,8 @@ class ScrapeService(
         val fileName: String,
         val season: Int,
         val episode: Int,
+        /** 文件所在目录名（画质标签常写在这里）。 */
+        val dirHint: String = "",
     )
 
     /** 刮削结果。 */
@@ -224,6 +244,8 @@ class ScrapeService(
         val byDir = matchDirectoryName(input)
         if (byDir != null) {
             val (cand, conf) = byDir
+            // 先算集分配，再随绑定一起落盘（详情页按集展示要用）
+            val eps = assignEpisodes(input.files, 1)
             store.saveSeries(
                 ScrapeStore.SeriesBinding(
                     dirFid = input.fid,
@@ -240,6 +262,15 @@ class ScrapeService(
                     manual = false,
                     updatedAt = System.currentTimeMillis(),
                     sourceId = input.sourceId,
+                    episodes = eps.map {
+                        ScrapeStore.SeriesBinding.EpisodeAssignment(
+                            fileFid = it.fileFid,
+                            fileName = it.fileName,
+                            season = it.season,
+                            episode = it.episode,
+                            dirHint = it.dirHint,
+                        )
+                    },
                 )
             )
             return Outcome.Matched(
@@ -247,7 +278,7 @@ class ScrapeService(
                 tmdbName = cand.localizedName.ifEmpty { cand.originalName },
                 mediaType = cand.mediaType,
                 season = null,
-                episodes = assignEpisodes(input.files, 1),
+                episodes = eps,
                 confidence = conf,
                 fromCache = false,
             )
@@ -263,6 +294,7 @@ class ScrapeService(
              * 这样下次进来直接命中缓存，不用再逐集搜一遍。
              * 相当于「第 2 级补出了第 1 级缺的信息」。
              */
+            val eps = assignEpisodes(input.files, 1)
             store.saveSeries(
                 ScrapeStore.SeriesBinding(
                     dirFid = input.fid,
@@ -275,6 +307,15 @@ class ScrapeService(
                     manual = false,
                     updatedAt = System.currentTimeMillis(),
                     sourceId = input.sourceId,
+                    episodes = eps.map {
+                        ScrapeStore.SeriesBinding.EpisodeAssignment(
+                            fileFid = it.fileFid,
+                            fileName = it.fileName,
+                            season = it.season,
+                            episode = it.episode,
+                            dirHint = it.dirHint,
+                        )
+                    },
                 )
             )
             return Outcome.Matched(
@@ -282,7 +323,7 @@ class ScrapeService(
                 tmdbName = cand.localizedName.ifEmpty { cand.originalName },
                 mediaType = cand.mediaType,
                 season = null,
-                episodes = assignEpisodes(input.files, 1),
+                episodes = eps,
                 confidence = conf,
                 fromCache = false,
             )
@@ -716,10 +757,25 @@ class ScrapeService(
         /*
          * 第二遍：纯数字的按序列判断。
          *
-         * 只有当它们构成连续序列时才当集号 —— 这是防
-         * `1920/1080` 被误判的关键。
+         * ## 必须按目录分组判（真机回归）
+         *
+         * 一部剧常按画质分目录，每个目录里各有自己的一套集号：
+         *
+         * ```
+         * 4K SDR/  02.mkv 03.mkv 05(4).mkv 26(3).mkv 42.mkv
+         * 4K HDR/  02.mkv 03.mkv 05(4).mkv 26(3).mkv 42.mkv
+         * ```
+         *
+         * 混在一起判：数字翻倍、跨度极大 → 判成「不是集号」，
+         * 整部剧一集都解析不出来（真机上就是详情页空列表）。
+         *
+         * 分组判则每个目录各自成立 —— 同一集在两个目录各有一份，
+         * 正好聚合成「多个版本」，这才是详情页要的结构。
          */
-        val bareIsEpisodes = looksLikeEpisodeSequence(bare.map { it.second })
+        val bareByDir = bare.groupBy { it.first.dirHint }
+        val bareIsEpisodesByDir = bareByDir.mapValues { (_, list) ->
+            looksLikeEpisodeSequence(list.map { it.second })
+        }
 
         val out = ArrayList<EpisodeAssignment>(files.size)
         for (f in files) {
@@ -732,11 +788,15 @@ class ScrapeService(
              */
             val d = direct[f.fid]
             if (d != null) {
-                out.add(EpisodeAssignment(f.fid, f.name, d.first, d.second))
-            } else if (bareIsEpisodes) {
+                out.add(EpisodeAssignment(f.fid, f.name, d.first, d.second, f.dirHint))
+            } else if (bareIsEpisodesByDir[f.dirHint] == true) {
                 val idx = bare.indexOfFirst { it.first.fid == f.fid }
                 if (idx >= 0) {
-                    out.add(EpisodeAssignment(f.fid, f.name, defaultSeason, bare[idx].second))
+                    out.add(
+                        EpisodeAssignment(
+                            f.fid, f.name, defaultSeason, bare[idx].second, f.dirHint,
+                        )
+                    )
                 }
             }
         }
@@ -770,17 +830,26 @@ class ScrapeService(
 
         val sorted = numbers.distinct().sorted()
 
-        // 全部在合理集号范围内
+        // 全部落在合理集号范围内（`1920x1080` 这类早被 parseFile 挡住，
+        // 这里只兜住 `1500` 那种离谱值）
         if (sorted.any { it < 1 || it > 200 }) return false
 
-        // 相邻差值
-        val gaps = sorted.zipWithNext { a, b -> b - a }
-        if (gaps.any { it > 3 }) return false
-        if (gaps.any { it <= 0 }) return false
-
-        // 允许少量跳号：正常步长（1）占多数即可
-        val normal = gaps.count { it == 1 }
-        return normal * 2 >= gaps.size
+        /*
+         * 至少要有**一对待相邻的**集号。
+         *
+         * ## 为什么不再要求「整体连续」（真机回归）
+         *
+         * 真实分集常严重跳号：`02 03 05 09 26 39 42`（缺集、多画质目录
+         * 各留一份）。要求整体连续会把整部剧判死，详情页一集都不显示。
+         *
+         * 但也不能全放开 —— `[1, 50, 100]` 更像「三个不同编号的散装片」
+         * 而不是一部剧的分集。所以留一条最低门槛：至少有一对差 ≤ 2。
+         *
+         * 上面 `02/03` 这种相邻对几乎总是存在（发布组按顺序压的），
+         * 而 `[1,50,100]` 一对都没有。
+         */
+        val hasAdjacentPair = sorted.zipWithNext { a, b -> b - a }.any { it <= 2 }
+        return hasAdjacentPair
     }
 
     /**

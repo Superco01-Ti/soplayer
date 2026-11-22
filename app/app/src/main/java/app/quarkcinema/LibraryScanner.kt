@@ -158,6 +158,58 @@ class LibraryScanner(
                      */
                     val existing = store.loadSeries(fid)
                     if (existing != null && existing.dirName == name) {
+                        /*
+                         * 绑定已存在 → 跳过识别。
+                         *
+                         * ## 但要补集分配（升级兼容）
+                         *
+                         * 老版本的绑定没有 `episodes` 字段（详情页按集
+                         * 展示依赖它）。这里不重新搜 TMDB，只把目录列
+                         * 一遍、本地算分配，成本远低于重刮。
+                         *
+                         * 条件是 `episodes 为空` —— 已有分配的不重复写。
+                         */
+                        if (existing.episodes.isEmpty() && existing.tmdbId > 0) {
+                            runCatching {
+                                val fs = listDir(fid)
+                                    // 压缩包也算「内容」：里面的集要靠云解压播
+                                    .filter { it.isMedia || it.isArchive }
+                                    .map {
+                                        ScrapeService.FileInput(
+                                            fid = it.fid,
+                                            name = it.name,
+                                            dirHint = name,
+                                        )
+                                    }
+                                val deep = if (fs.isEmpty()) {
+                                    MediaTreeWalker.collect(fid) { f -> listDir(f) }
+                                } else fs
+                                android.util.Log.i(
+                                    "Scrape", "补集分配 [$name] 直取=${fs.size} 深取=${deep.size}"
+                                )
+                                if (deep.isNotEmpty()) {
+                                    val eps = scrape.assignEpisodes(deep, 1)
+                                    android.util.Log.i("Scrape", "补集分配 [$name] 解析出 ${eps.size} 集")
+                                    if (eps.isNotEmpty()) {
+                                        store.saveSeries(
+                                            existing.copy(
+                                                episodes = eps.map {
+                                                    ScrapeStore.SeriesBinding.EpisodeAssignment(
+                                                        fileFid = it.fileFid,
+                                                        fileName = it.fileName,
+                                                        season = it.season,
+                                                        episode = it.episode,
+                                                        dirHint = it.dirHint,
+                                                    )
+                                                },
+                                            )
+                                        )
+                                    }
+                                }
+                            }.onFailure {
+                                android.util.Log.w("Scrape", "补集分配 [$name] 失败：${it.message}")
+                            }
+                        }
                         done.incrementAndGet()
                         if (existing.tmdbId > 0) hit.incrementAndGet()
                         return@withPermit
@@ -165,8 +217,15 @@ class LibraryScanner(
 
                     val files = try {
                         listDir(fid)
-                            .filter { it.isMedia }
-                            .map { ScrapeService.FileInput(fid = it.fid, name = it.name) }
+                            // 压缩包列入候选：里面的集由云解压转成可播文件
+                            .filter { it.isMedia || it.isArchive }
+                            .map {
+                                ScrapeService.FileInput(
+                                    fid = it.fid,
+                                    name = it.name,
+                                    dirHint = name,
+                                )
+                            }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {

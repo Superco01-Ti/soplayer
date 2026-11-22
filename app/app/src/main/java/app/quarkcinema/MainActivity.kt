@@ -191,6 +191,11 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
     val kuakeku = remember { KuakekuClient() }
     val quark = remember { QuarkApi() }
     val registry = remember { SourceRegistry(context, quark) { store.cookie } }
+    /*
+     * 夸克昵称给源标签用（`夸克 · 零一`）。
+     * registry 不持有 CookieStore，由这里注入取值方式。
+     */
+    remember(store) { registry.nicknameOf = { store.nickname } }
     val scope = rememberCoroutineScope()
 
     var busyText by remember { mutableStateOf<String?>(null) }
@@ -207,6 +212,42 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
 
     LaunchedEffect(Unit) {
         cacheBytes = withContext(Dispatchers.IO) { PlayCache.usedBytes(context) }
+    }
+
+    /*
+     * 启动时的云解压清理（可选功能）。
+     *
+     * ## 三个前提，缺一不跑
+     *
+     * ① 用户**明确勾选**了开关（默认关闭）
+     * ② 已登录夸克（清理要走网盘接口）
+     * ③ 账本里确实有自己解压出来的记录
+     *
+     * ## 为什么放在启动
+     *
+     * 解压产物只在「看那部片」期间有用。下次打开 App 时它们
+     * 既占容量又没意义 —— 这是最自然的清理时机，也符合
+     * 「播完后清理」的语义（播完 → 退出 → 下次启动清掉）。
+     *
+     * 静默执行、不打断用户；失败也不提示（下次启动再试）。
+     */
+    LaunchedEffect(Unit) {
+        val cfg = ArchiveConfig(context)
+        if (!cfg.autoCleanOnStart) return@LaunchedEffect
+        if (!store.hasCookie) return@LaunchedEffect
+
+        val ledger = ArchiveLedger(context)
+        if (ledger.count() == 0) return@LaunchedEffect
+
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val svc = ArchiveService(context, quark, ledger)
+                val n = svc.cleanAll(store.cookie)
+                if (n > 0) Log.i("Archive", "启动清理：删掉 $n 个云解压产物")
+            }.onFailure {
+                Log.w("Archive", "启动清理失败（下次再试）：${it.message}")
+            }
+        }
     }
 
     val cacheInfo = if (cacheBytes > 0) {
@@ -638,6 +679,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     WorkDetailPage(
                         work = current.work,
                         onBack = { viewModel.onBackPressed() },
+                        sourceLabelOf = { sid -> registry.labelOf(sid) },
                         onPlaySource = { source ->
                             /*
                              * 两种资源两种走法。
@@ -661,6 +703,70 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                                 }
                             } else {
                                 picking = source
+                            }
+                        },
+                        onPlayVariant = { variant ->
+                            /*
+                             * 两种变体两种走法。
+                             *
+                             * 普通视频 → 直接播（拿到播放地址即可）
+                             * 压缩包   → 先云解压成真实文件，再播解压出来的那个
+                             *
+                             * 解压要几十秒，期间用 busyText 告诉用户
+                             * 在干什么；失败就把原因显示出来，不能静默。
+                             */
+                            scope.launch {
+                                if (!variant.isArchive) {
+                                    playVideo(
+                                        fid = variant.fileFid,
+                                        siblings = null,
+                                        displayName = variant.fileName,
+                                        sourceId = variant.provider,
+                                        origin = PlayOrigin.FromLibrary(current.work),
+                                    )
+                                    return@launch
+                                }
+
+                                busyText = "正在云解压 ${variant.fileName}…"
+                                try {
+                                    val svc = ArchiveService(
+                                        context,
+                                        quark,
+                                        ArchiveLedger(context),
+                                    )
+                                    val vids = withContext(Dispatchers.IO) {
+                                        svc.extractAndFindVideo(
+                                            cookie = store.cookie,
+                                            archiveFid = variant.fileFid,
+                                            archiveName = variant.fileName,
+                                            onProgress = { msg -> busyText = msg },
+                                        )
+                                    }
+                                    val video = vids.firstOrNull()
+                                    if (video == null) {
+                                        transientError =
+                                            "解压成功但里面没找到视频：${variant.fileName}"
+                                        return@launch
+                                    }
+                                    playVideo(
+                                        fid = video.fid,
+                                        siblings = vids,
+                                        displayName = video.name,
+                                        sourceId = variant.provider,
+                                        origin = PlayOrigin.FromLibrary(current.work),
+                                    )
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    /*
+                                     * 解压失败是常态分支而不是异常：
+                                     * 需要 SVIP、超额、并发限流都会走到这里。
+                                     * 所以给完整原因，别只说「失败」。
+                                     */
+                                    transientError = "云解压失败：${e.message}"
+                                } finally {
+                                    busyText = null
+                                }
                             }
                         },
                     )

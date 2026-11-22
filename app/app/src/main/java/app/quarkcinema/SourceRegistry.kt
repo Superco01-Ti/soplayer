@@ -54,6 +54,47 @@ class SourceRegistry(
     }
 
     private fun quarkSource(): MediaSource = QuarkSource(quark, cookieOf)
+
+    /**
+     * 源的展示标签，给详情页的横向源列表用。
+     *
+     * 用户要能一眼分清「哪个平台哪个账号的网盘」或「哪个 WebDAV/SMB 服务」：
+     *
+     * ```
+     * 夸克 · 零一              ← 平台 + 登录账号昵称
+     * WebDAV · 群晖 NAS        ← 类型 + 用户起的名字
+     * SMB · 家里路由共享
+     * ```
+     *
+     * 取不到账号信息时回落到 sourceId，不返回空串（空标签会让用户
+     * 完全不知道那是什么源）。
+     */
+    fun labelOf(sourceId: String): String {
+        if (sourceId == QUARK_ID) {
+            val nick = quarkNickname()
+            return if (nick.isNotBlank()) "夸克 · $nick" else "夸克网盘"
+        }
+        val account = external.find(sourceId)
+            ?: return sourceId
+        val kind = when (account.kind) {
+            MediaSource.Kind.WEBDAV -> "WebDAV"
+            MediaSource.Kind.SMB -> "SMB"
+            MediaSource.Kind.QUARK -> "夸克"
+        }
+        val name = account.displayName.ifBlank { account.baseUrl }
+        return "$kind · $name"
+    }
+
+    /**
+     * 夸克登录账号昵称。
+     *
+     * 由 UI 层在启动时注入（registry 不持有 CookieStore）。
+     * 没注入或未登录时返回空串，标签回落到「夸克网盘」。
+     */
+    private fun quarkNickname(): String = nicknameOf?.invoke().orEmpty()
+
+    /** 昵称提供者。UI 注入，见 `MainActivity`。 */
+    var nicknameOf: (() -> String)? = null
 }
 
 /**

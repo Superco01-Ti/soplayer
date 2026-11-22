@@ -98,6 +98,14 @@ class MediaLibrary(
         val confidence: Float,
         /** true = 这是单个文件，不是整个目录。 */
         val isFile: Boolean = false,
+        /**
+         * 这个目录下每个文件归到第几季第几集。
+         *
+         * 来自 `ScrapeStore.SeriesBinding.episodes`（刮削时算好并落盘）。
+         * 详情页靠它把资源排成「季 → 集」。空表 = 旧绑定或单文件资源，
+         * UI 回退到「按目录整体播放」。
+         */
+        val episodes: List<ScrapeStore.SeriesBinding.EpisodeAssignment> = emptyList(),
     )
 
     /** 一部作品 + 它下面所有资源。 */
@@ -112,7 +120,109 @@ class MediaLibrary(
 
         /** 资源份数。>1 说明有多版本可选。 */
         val sourceCount: Int get() = sources.size
+
+        /**
+         * 按「源 → 季 → 集」整理成详情页要的结构。
+         *
+         * ## 为什么在模型层算而不是 UI 里现拉
+         *
+         * 集的分配在**刮削时**就算好并随绑定落盘（
+         * `SeriesBinding.episodes`）。UI 直接读，零网络请求 ——
+         * 详情页点开立刻就有一集一集的列表。
+         *
+         * ## 聚合规则
+         *
+         * 同一部剧可能有多个目录（不同画质/不同网盘），它们的
+         * 同一集会在 [EpisodeGroup.variants] 里合并成多个可选版本。
+         * 用户点某一集时再挑画质，而不是把 N 倍的行都铺出来。
+         */
+        fun seasonGroups(): List<SourceSeasons> = sources.map { src ->
+            // season → episode → variants
+            val bySeason = LinkedHashMap<Int, LinkedHashMap<Int, MutableList<EpisodeVariant>>>()
+            for (e in src.episodes) {
+                val eps = bySeason.getOrPut(e.season) { LinkedHashMap() }
+                eps.getOrPut(e.episode) { ArrayList() }.add(
+                    EpisodeVariant(
+                        fileFid = e.fileFid,
+                        fileName = e.fileName,
+                        provider = src.provider,
+                        quality = QualityTags.of(
+                            e.fileName,
+                            // 画质常只写在目录上（`4K SDR/02.mkv`），
+                            // 目录名优先用它自己那层，没有再退回源的根名
+                            e.dirHint.ifBlank { src.dirName },
+                        ),
+                        // 压缩包要标记出来：播放前先云解压
+                        isArchive = e.fileName.substringAfterLast('.', "")
+                            .lowercase() in ARCHIVE_SUFFIX,
+                    )
+                )
+            }
+            SourceSeasons(
+                source = src,
+                seasons = bySeason.map { (season, eps) ->
+                    SeasonEpisodes(
+                        season = season,
+                        episodes = eps.map { (num, variants) ->
+                            EpisodeGroup(
+                                season = season,
+                                episode = num,
+                                variants = variants.sortedByDescending { it.quality.rank },
+                            )
+                        }.sortedBy { it.episode },
+                    )
+                }.sortedBy { it.season },
+            )
+        }
     }
+
+    /**
+     * 某一集的可选版本。
+     *
+     * 同一集在网盘里可能有多个画质（`4K EDR60fps` / `HDR 高码率`），
+     * 聚合到一组让用户挑。
+     */
+    data class EpisodeVariant(
+        val fileFid: String,
+        val fileName: String,
+        val provider: String,
+        val quality: QualityTags,
+        /**
+         * true = 这是压缩包，播放前要先云解压。
+         *
+         * ## 为什么要在模型里标出来
+         *
+         * 压缩包不能直接播（VLC 不认 zip/rar 里的视频流），
+         * 必须走 `ArchiveService.extractAndFindVideo` 解压成真实文件。
+         * UI 和播放链路都靠这个字段分流 —— 不能靠后缀临时判断，
+         * 那样每处调用都要重复一遍逻辑，漏一处就变成「点了没反应」。
+         */
+        val isArchive: Boolean = false,
+    )
+
+    /** 一集的聚合：多个画质版本。 */
+    data class EpisodeGroup(
+        val season: Int,
+        val episode: Int,
+        val variants: List<EpisodeVariant>,
+    ) {
+        /** 有多个可播版本（UI 上标「N 个版本」）。 */
+        val hasVariants: Boolean get() = variants.size > 1
+        /** 默认播最好的那个。 */
+        val best: EpisodeVariant get() = variants.first()
+    }
+
+    /** 一季的集列表。 */
+    data class SeasonEpisodes(
+        val season: Int,
+        val episodes: List<EpisodeGroup>,
+    )
+
+    /** 某个源下的全部季。 */
+    data class SourceSeasons(
+        val source: Source,
+        val seasons: List<SeasonEpisodes>,
+    )
 
     /** 全库内容。 */
     data class Catalog(
@@ -198,6 +308,7 @@ class MediaLibrary(
                     provider = b.sourceId,
                     episodeCount = episodeCountOf(b.dirFid),
                     confidence = b.confidence,
+                    episodes = b.episodes,
                 )
             )
         }
@@ -412,6 +523,15 @@ class MediaLibrary(
 
     companion object {
         private const val IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
+
+        /**
+         * 压缩包后缀。
+         *
+         * 和 `DriveEntry.ARCHIVE_EXT` 保持一致 —— 前者是「条目是不是压缩包」，
+         * 这里是「变体要不要走云解压」，两处判据必须同源，
+         * 否则会出现「列表认成压缩包、播放当成视频」的错位。
+         */
+        private val ARCHIVE_SUFFIX = setOf("zip", "rar", "7z", "zipx")
 
         /** 元信息缓存时长。TMDB 条款要求不超过 6 个月。 */
         private const val META_TTL_MS = 180L * 24 * 60 * 60 * 1000

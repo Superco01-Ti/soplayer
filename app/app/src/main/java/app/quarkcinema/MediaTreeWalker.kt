@@ -78,6 +78,14 @@ object MediaTreeWalker {
         var depth = 0
         var budget = MAX_DIRS
 
+        /*
+         * fid → 目录名。
+         *
+         * `listDir(fid)` 只返回**子项**，不含目录自己的名字。
+         * 而画质标签常写在目录上，所以要边下钻边记名字。
+         */
+        val nameOf = HashMap<String, String>()
+
         while (level.isNotEmpty() && depth <= MAX_DEPTH && budget > 0 && out.size < MAX_FILES) {
             val batch = level.take(budget)
             budget -= batch.size
@@ -100,12 +108,31 @@ object MediaTreeWalker {
                     }.awaitAll()
                 }
 
-                for (children in listings) {
+                for ((i, children) in listings.withIndex()) {
+                    /*
+                     * 这一层目录的名字。
+                     *
+                     * 画质标签常只写在目录上（`4K SDR/02.mkv`），
+                     * 带下去给解析器用 —— 否则详情页的多版本弹窗
+                     * 全是「未知画质」，用户分不清该选哪个。
+                     */
+                    val dirName = children.firstOrNull()?.let { _ ->
+                        // 目录自身名字不在子项里，用上一层记录的名字
+                        nameOf[chunk.getOrNull(i)] ?: ""
+                    }.orEmpty()
+
                     for (e in children) {
                         if (e.isDir) {
+                            nameOf[e.fid] = e.name
                             nextLevel.add(e.fid)
-                        } else if (e.isMedia && out.size < MAX_FILES) {
-                            out.add(ScrapeService.FileInput(fid = e.fid, name = e.name))
+                        } else if ((e.isMedia || e.isArchive) && out.size < MAX_FILES) {
+                            out.add(
+                                ScrapeService.FileInput(
+                                    fid = e.fid,
+                                    name = e.name,
+                                    dirHint = dirName,
+                                )
+                            )
                         }
                     }
                 }

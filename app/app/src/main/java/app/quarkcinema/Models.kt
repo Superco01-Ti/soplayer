@@ -51,6 +51,26 @@ data class DriveEntry(
     val isMedia: Boolean
         get() = isVideo || isAudio
 
+    /**
+     * 是不是压缩包（zip/rar/7z）。
+     *
+     * ## 为什么要单独认它（真机需求）
+     *
+     * 网盘里的剧集常**按集压成压缩包**上传：
+     * `余红旧事（2026）/HDR(1)/4K 高码率 HDR/01.zip ... 13.zip`。
+     *
+     * 这些包里就是缺的那些集。不认它们 → 详情页少十几集，
+     * 用户以为资源不全。认了之后可以由云解压转成可播文件。
+     *
+     * ## 但不能算进 [isMedia]
+     *
+     * 压缩包**不能直接播**，塞进「可播放媒体」会让
+     * 「这个目录有没有内容」「这条能不能点播」的判断全错。
+     * 所以它是个独立的谓词，调用方按场景各取所需。
+     */
+    val isArchive: Boolean
+        get() = !isDir && ARCHIVE_EXT.containsMatchIn(name)
+
     /** 是不是外挂字幕文件。 */
     val isSubtitle: Boolean
         get() = !isDir && subtitleMime() != null
@@ -102,6 +122,15 @@ data class DriveEntry(
                 """\.(mp3|flac|wav|ape|wv|m4a|m4b|aac|ogg|oga|opus|wma|aiff|dsf|dff)$""",
                 RegexOption.IGNORE_CASE,
             )
+
+        /**
+         * 压缩包扩展名。
+         *
+         * 只收夸克云解压支持的格式（zip/rar/7z）以及常见分卷。
+         * 不含 tar/gz —— 影视资源基本不用它们，列出来只会增加误判。
+         */
+        private val ARCHIVE_EXT =
+            Regex("""\.(zip|rar|7z|zipx)$""", RegexOption.IGNORE_CASE)
     }
 }
 

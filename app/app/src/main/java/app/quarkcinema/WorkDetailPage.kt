@@ -14,7 +14,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -57,12 +59,42 @@ import coil.compose.AsyncImage
 fun WorkDetailPage(
     work: MediaLibrary.Work,
     onBack: () -> Unit,
+    /**
+     * 源的展示标签（`夸克 · 零一` / `WebDAV · 群晖`）。
+     * 由上层注入，页面不持有注册表。
+     */
+    sourceLabelOf: (String) -> String = { it },
+    /** 电影：播选中源；剧集：播某一集的某个画质版本。 */
     onPlaySource: (MediaLibrary.Source) -> Unit,
+    onPlayVariant: (MediaLibrary.EpisodeVariant) -> Unit = {},
 ) {
     val colors = LocalAppColors.current
 
     /** 简介是否展开。默认折叠三行，点「展开」看全文。 */
     var overviewExpanded by remember { mutableStateOf(false) }
+
+    /*
+     * 「源 → 季 → 集」结构。
+     *
+     * 纯内存计算（集分配在刮削时就落盘了），所以这里不需要
+     * LaunchedEffect、不需要 loading 态 —— 进页面即有。
+     */
+    val groupList = remember(work) { work.seasonGroups() }
+
+    /** 当前选中的源（默认第一个）。 */
+    var selectedIdx by remember(work.tmdbId) { mutableStateOf(0) }
+    val selected = groupList.getOrNull(selectedIdx)
+
+    /** 当前选中的季（默认该源的第一个季）。 */
+    var selectedSeason by remember(work.tmdbId, selectedIdx) { mutableStateOf<Int?>(null) }
+    val currentSeason = selected?.seasons?.let { ss ->
+        ss.firstOrNull { it.season == selectedSeason } ?: ss.firstOrNull()
+    }
+
+    /** 正在挑画质的那一集（null = 未弹窗）。 */
+    var pickingEpisode by remember(work.tmdbId) {
+        mutableStateOf<MediaLibrary.EpisodeGroup?>(null)
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -170,31 +202,118 @@ fun WorkDetailPage(
             }
         }
 
-        // ---------------------------------------------- 资源列表
+        /*
+         * ---------------------------------------------- 源选择 + 播放
+         *
+         * 布局（学爆米花）：
+         *
+         * ```
+         * [横向可滑的源条]  夸克·零一 | WebDAV·群晖 | SMB·路由
+         * [        大播放按钮        ]
+         * ```
+         *
+         * 源条在播放按钮**之上**：先选「从哪播」，再点播放。
+         * 默认选中第一个，用户不选也能直接播。
+         */
         item {
-            Spacer(Modifier.height(20.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "影片版本",
-                    color = colors.textMain,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    "${work.sourceCount} 个资源",
-                    color = colors.textDim,
-                    fontSize = 11.sp,
-                )
-            }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(18.dp))
+            SourceStrip(
+                items = groupList.map { sourceLabelOf(it.source.provider) },
+                selectedIndex = selectedIdx,
+                onSelect = { selectedIdx = it },
+            )
         }
 
-        items(work.sources, key = { it.dirFid }) { source ->
-            SourceRow(source, onPlay = { onPlaySource(source) })
+        item {
+            Spacer(Modifier.height(12.dp))
+            PlayButton(
+                label = playButtonLabel(selected, work),
+                onClick = {
+                    val src = selected?.source ?: return@PlayButton
+                    when {
+                        // 电影 / 单文件资源 → 直接播这个源
+                        work.isMovie || src.isFile -> onPlaySource(src)
+                        // 剧集 → 播当前选中季的第 1 集（或最好版本）
+                        else -> {
+                            val first = currentSeason?.episodes?.firstOrNull()
+                            if (first != null) onPlayVariant(first.best) else onPlaySource(src)
+                        }
+                    }
+                },
+            )
+        }
+
+        /*
+         * ---------------------------------------------- 季 / 集
+         *
+         * 只在剧集且该源确实有集分配时显示。
+         *
+         * 「网盘里没有第几季的资源就不要显示其他季数」——
+         * 所以季标签完全来自数据（`currentSeason`），
+         * 不拿 TMDB 的 seasonCount 硬凑。
+         */
+        if (work.isTv && currentSeason != null) {
+            item {
+                Spacer(Modifier.height(18.dp))
+                SeasonTabs(
+                    seasons = selected!!.seasons.map { it.season },
+                    selected = currentSeason.season,
+                    onSelect = { selectedSeason = it },
+                )
+            }
+
+            item {
+                Spacer(Modifier.height(12.dp))
+                EpisodeGrid(
+                    episodes = currentSeason.episodes,
+                    onPick = { group ->
+                        /*
+                         * 单版本直接播，多版本弹画质选择。
+                         *
+                         * 「该集栏提示有重叠资源」—— 用 `hasVariants`
+                         * 在格子上打角标。
+                         */
+                        if (group.hasVariants) {
+                            pickingEpisode = group
+                        } else {
+                            onPlayVariant(group.best)
+                        }
+                    },
+                )
+            }
+        }
+
+        /*
+         * ---------------------------------------------- 回退：目录级列表
+         *
+         * 旧绑定没有 episodes（刮削升级前存的），拿不到集结构。
+         * 这时退回原来的「一个目录一行」，不让用户无路可走。
+         */
+        if (work.isTv && currentSeason == null) {
+            item {
+                Spacer(Modifier.height(18.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "影片版本",
+                        color = colors.textMain,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "${work.sourceCount} 个资源",
+                        color = colors.textDim,
+                        fontSize = 11.sp,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            items(work.sources, key = { it.dirFid }) { source ->
+                SourceRow(source, onPlay = { onPlaySource(source) })
+            }
         }
 
         // ---------------------------------------------- 简介
@@ -240,6 +359,18 @@ fun WorkDetailPage(
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
         }
+    }
+
+    // 画质选择弹窗（多版本时）
+    pickingEpisode?.let { group ->
+        VariantPickerDialog(
+            group = group,
+            onPick = { variant ->
+                pickingEpisode = null
+                onPlayVariant(variant)
+            },
+            onDismiss = { pickingEpisode = null },
+        )
     }
 }
 
@@ -326,4 +457,262 @@ private fun SourceRow(
             }
         }
     }
+}
+
+// ============================================================ 源条 / 播放 / 季集
+
+/**
+ * 横向可滑的源列表。
+ *
+ * 每个标签是「平台 · 名称」，选中态用主色描边。
+ * 只有一个源时也照常显示 —— 用户需要知道内容来自哪里。
+ */
+@Composable
+private fun SourceStrip(
+    items: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+) {
+    if (items.isEmpty()) return
+    val colors = LocalAppColors.current
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        itemsIndexed(items) { idx, label ->
+            val on = idx == selectedIndex
+            Text(
+                text = label,
+                color = if (on) colors.accent else colors.textDim,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (on) colors.accent.copy(alpha = 0.12f) else colors.surface)
+                    .clickable { onSelect(idx) }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+        }
+    }
+}
+
+/** 大播放按钮。 */
+@Composable
+private fun PlayButton(label: String, onClick: () -> Unit) {
+    val colors = LocalAppColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.accent)
+            .clickable(onClick = onClick)
+            .padding(vertical = 13.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            Icons.Default.PlayArrow,
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.width(20.dp).height(20.dp),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(label, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** 播放按钮文案：电影显示片长，剧集显示「播放第 1 集」。 */
+private fun playButtonLabel(
+    selected: MediaLibrary.SourceSeasons?,
+    work: MediaLibrary.Work,
+): String {
+    if (selected == null) return "播放"
+    if (work.isMovie) return "播放"
+    val first = selected.seasons.firstOrNull()?.episodes?.firstOrNull()
+    return if (first != null) "播放 第 ${first.episode} 集" else "播放"
+}
+
+/**
+ * 季标签。
+ *
+ * 只显示**网盘里真实存在**的季 —— 数据来自该源的集分配，
+ * 不拿 TMDB 的 seasonCount 硬凑（用户会点进一个空季）。
+ */
+@Composable
+private fun SeasonTabs(
+    seasons: List<Int>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+) {
+    val colors = LocalAppColors.current
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        seasons.forEach { s ->
+            val on = s == selected
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = "第 $s 季",
+                    color = if (on) colors.textMain else colors.textDim,
+                    fontSize = 14.sp,
+                    fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
+                    modifier = Modifier.clickable { onSelect(s) },
+                )
+                Spacer(Modifier.height(4.dp))
+                // 选中下划线
+                Box(
+                    modifier = Modifier
+                        .width(if (on) 28.dp else 0.dp)
+                        .height(2.dp)
+                        .background(colors.accent, RoundedCornerShape(1.dp)),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 集网格。
+ *
+ * 每格显示集号；多画质版本打「N 版本」角标。
+ * 点单版本直接播，点多版本弹画质选择。
+ */
+@Composable
+private fun EpisodeGrid(
+    episodes: List<MediaLibrary.EpisodeGroup>,
+    onPick: (MediaLibrary.EpisodeGroup) -> Unit,
+) {
+    if (episodes.isEmpty()) return
+    val colors = LocalAppColors.current
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        // 每行 4 个
+        episodes.chunked(4).forEach { row ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                row.forEach { ep ->
+                    EpisodeCell(
+                        ep = ep,
+                        colors = colors,
+                        modifier = Modifier.weight(1f),
+                        onPick = onPick,
+                    )
+                }
+                // 补齐空位，保持网格对齐
+                repeat(4 - row.size) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun EpisodeCell(
+    ep: MediaLibrary.EpisodeGroup,
+    colors: AppColors,
+    modifier: Modifier = Modifier,
+    onPick: (MediaLibrary.EpisodeGroup) -> Unit,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(colors.surface)
+            .clickable { onPick(ep) }
+            .padding(vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            text = "${ep.episode}",
+            color = colors.textMain,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        if (ep.hasVariants) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "${ep.variants.size} 版本",
+                color = colors.accent,
+                fontSize = 8.sp,
+                modifier = Modifier
+                    .background(colors.accent.copy(alpha = 0.12f), RoundedCornerShape(3.dp))
+                    .padding(horizontal = 3.dp, vertical = 1.dp),
+            )
+        }
+    }
+}
+
+/**
+ * 画质选择弹窗。
+ *
+ * 同一集有多个画质资源时弹出，让用户按画质/帧率挑。
+ * 排序：好的在前（`QualityTags.rank` 降序）。
+ */
+@Composable
+private fun VariantPickerDialog(
+    group: MediaLibrary.EpisodeGroup,
+    onPick: (MediaLibrary.EpisodeVariant) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalAppColors.current
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                "第 ${group.episode} 集 · ${group.variants.size} 个版本",
+                color = colors.textMain,
+                fontSize = 15.sp,
+            )
+        },
+        text = {
+            Column {
+                group.variants.forEach { v ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(colors.surfaceHigh)
+                            .clickable { onPick(v) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = v.quality.summary,
+                                color = colors.textMain,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = v.fileName,
+                                color = colors.textDim,
+                                fontSize = 9.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Icon(
+                            Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.width(18.dp).height(18.dp),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            androidx.compose.material3.TextButton(onClick = onDismiss) {
+                Text("取消", color = colors.textDim)
+            }
+        },
+    )
 }

@@ -618,6 +618,188 @@ class QuarkApi(
         true
     }
 
+    // ============================================================ 云解压
+
+    /**
+     * 提交云解压任务。
+     *
+     * ## 接口来源
+     *
+     * 夸克网页端私有接口，行为可参照社区实现
+     * （quark-auto-save 的 `auto_unarchive.py`）。没有官方文档，
+     * 字段随时可能变 —— 调用方应把它当成可失效的能力，
+     * 失败要有清晰降级，不能当成崩溃。
+     *
+     * ## 解压产物落在哪
+     *
+     * `to_pdir_fid` 指定的目录下，**自动建一个与压缩包同名的子目录**。
+     * 这是真实网盘文件，占用户容量 —— 所以调用方必须落账本、
+     * 并在合适时机精确删除（见 ArchiveLedger）。
+     *
+     * @param pwd 加密包的密码，空串表示不提供
+     * @return task_id，用于 [pollUnarchive]
+     */
+    suspend fun unarchive(
+        cookie: String,
+        fid: String,
+        toPdirFid: String = "0",
+        pwd: String = "",
+    ): String = withContext(Dispatchers.IO) {
+        val payload = driveJson(
+            cookie = cookie,
+            path = "/archive/unarchive",
+            method = "POST",
+            body = JSONObject()
+                .put("fid", fid)
+                .put("to_pdir_fid", toPdirFid)
+                /*
+                 * conflict_mode=3：同名时自动重命名。
+                 *
+                 * 不能覆盖（那会毁掉用户已有文件），也不能失败
+                 * （用户会以为功能坏了）。重命名最安全。
+                 */
+                .put("conflict_mode", 3)
+                .put("suffix_type", 0)
+                .put("pwd", pwd)
+                .put("select_mode", 0),
+        )
+
+        val code = payload.optInt("code", -1)
+        if (code != 0) {
+            val msg = payload.optString("message").ifEmpty { "云解压失败" }
+            throw IOException("$msg（code=$code）")
+        }
+        payload.optJSONObject("data")?.optString("task_id").orEmpty()
+            .ifEmpty { throw IOException("云解压没返回 task_id") }
+    }
+
+    /**
+     * 查询解压任务。
+     *
+     * @return 任务状态 + 解压产物目录（完成时）
+     */
+    suspend fun pollUnarchive(cookie: String, taskId: String): UnarchiveTask =
+        withContext(Dispatchers.IO) {
+            val payload = driveJson(
+                cookie = cookie,
+                path = "/task",
+                query = mapOf(
+                    "task_id" to taskId,
+                    "retry_index" to "0",
+                ),
+            )
+
+            val code = payload.optInt("code", -1)
+            if (code != 0) {
+                return@withContext UnarchiveTask(
+                    status = UnarchiveTask.Status.FAILED,
+                    message = payload.optString("message").ifEmpty { "查询任务失败" },
+                )
+            }
+
+            val data = payload.optJSONObject("data")
+            val rawStatus = data?.optInt("status", -1) ?: -1
+            val status = when (rawStatus) {
+                0, 1 -> UnarchiveTask.Status.RUNNING
+                2 -> UnarchiveTask.Status.DONE
+                3 -> UnarchiveTask.Status.FAILED
+                else -> UnarchiveTask.Status.RUNNING
+            }
+
+            /*
+             * 完成时直接给出解压产物的 fid。
+             *
+             * 有这个就不必再去根目录搜同名目录 —— 省一次请求，
+             * 也避免「同名目录有多个」时认错（那会导致清理时
+             * 删掉用户自己的同名目录，是绝对要避免的事故）。
+             */
+            val produced = ArrayList<DriveEntry>()
+            data?.optJSONObject("unarchive_result")?.optJSONArray("list")?.let { list ->
+                for (i in 0 until list.length()) {
+                    val o = list.optJSONObject(i) ?: continue
+                    val pfid = o.optString("fid")
+                    if (pfid.isEmpty()) continue
+                    produced.add(
+                        DriveEntry(
+                            fid = pfid,
+                            fidToken = "",
+                            name = o.optString("file_name"),
+                            size = 0L,
+                            isDir = true,
+                        )
+                    )
+                }
+            }
+
+            UnarchiveTask(
+                status = status,
+                produced = produced,
+                message = data?.optString("task_title").orEmpty(),
+            )
+        }
+
+    /**
+     * 创建一个目录（存在则返回它的 fid）。
+     *
+     * 云解压的 `to_pdir_fid` 需要一个真实目录 fid，
+     * 所以第一次用之前要先确保专用目录存在。
+     */
+    suspend fun ensureDir(cookie: String, parentFid: String, name: String): String =
+        withContext(Dispatchers.IO) {
+            // 先看父目录下有没有同名的
+            listAll(cookie, parentFid).firstOrNull { it.isDir && it.name == name }
+                ?.let { return@withContext it.fid }
+
+            val payload = driveJson(
+                cookie = cookie,
+                path = "/file",
+                method = "POST",
+                body = JSONObject()
+                    .put("pdir_fid", parentFid)
+                    .put("file_name", name)
+                    .put("dir_path", "")
+                    .put("dir_init_lock", false),
+            )
+            val code = payload.optInt("code", -1)
+            if (code != 0) {
+                val msg = payload.optString("message").ifEmpty { "创建目录失败" }
+                throw IOException("$msg（code=$code）")
+            }
+            payload.optJSONObject("data")?.optString("fid").orEmpty()
+                .ifEmpty { throw IOException("创建目录没返回 fid") }
+        }
+
+    /**
+     * 删除文件/目录（**只用于删自己解压出来的产物**）。
+     *
+     * ## 安全约束（写死在调用侧）
+     *
+     * 这里只提供「按 fid 删」的原子操作。调用方**必须**保证
+     * fid 来自解压任务返回的 `unarchive_result`，并且记在账本里。
+     * 绝不允许传入用户自己的 fid，也绝不允许按目录名批量删。
+     *
+     * @return 成功删除的数量
+     */
+    suspend fun deleteFids(cookie: String, fids: List<String>): Int =
+        withContext(Dispatchers.IO) {
+            if (fids.isEmpty()) return@withContext 0
+            val payload = driveJson(
+                cookie = cookie,
+                path = "/file/delete",
+                method = "POST",
+                body = JSONObject()
+                    .put("action_type", 2)
+                    .put("filelist", org.json.JSONArray(fids))
+                    .put("exclude_fids", org.json.JSONArray()),
+            )
+            val code = payload.optInt("code", -1)
+            if (code != 0) {
+                val msg = payload.optString("message").ifEmpty { "删除失败" }
+                throw IOException("$msg（code=$code）")
+            }
+            fids.size
+        }
+
     /**
      * 列出某个目录的全部条目，自动翻页。
      *

@@ -76,7 +76,30 @@ class ScrapeStore(
          * 找回正确的源 —— 否则外部源的绑定会错误地走夸克链路。
          */
         val sourceId: String = SourceRegistry.QUARK_ID,
-    )
+        /**
+         * 目录下每个文件归到第几季第几集。
+         *
+         * ## 为什么要持久化（详情页按集展示的前提）
+         *
+         * 早先这份分配只活在**当次刮削结果**（`Outcome.Matched.episodes`）
+         * 里，绑定表只存「这个目录属于哪部剧」。后果是详情页拿不到
+         * 集号 —— 想按「季 → 集」展示只能重新列目录猜一遍。
+         *
+         * 现在随绑定一起落盘：详情页直接读，不用发网络请求。
+         * 空表表示旧绑定（尚未补分配），UI 回退到目录级展示。
+         */
+        val episodes: List<EpisodeAssignment> = emptyList(),
+    ) {
+        /** 集分配的轻量快照，落 JSON 用。 */
+        data class EpisodeAssignment(
+            val fileFid: String,
+            val fileName: String,
+            val season: Int,
+            val episode: Int,
+            /** 文件所在目录名（画质标签常写在这里，详情页要用）。 */
+            val dirHint: String = "",
+        )
+    }
 
     /** 单集级绑定。目录级识别失败时逐集识别出来的结果。 */
     data class FileBinding(
@@ -190,6 +213,20 @@ class ScrapeStore(
                         manual = o.optBoolean("manual", false),
                         updatedAt = o.optLong("updatedAt", 0L),
                         sourceId = o.optString("sourceId", SourceRegistry.QUARK_ID),
+                        episodes = o.optJSONArray("episodes")?.let { ea ->
+                            (0 until ea.length()).mapNotNull { j ->
+                                val e = ea.optJSONObject(j) ?: return@mapNotNull null
+                                val efid = e.optString("fileFid")
+                                if (efid.isEmpty()) return@mapNotNull null
+                                SeriesBinding.EpisodeAssignment(
+                                    fileFid = efid,
+                                    fileName = e.optString("fileName"),
+                                    season = e.optInt("season", 1),
+                                    episode = e.optInt("episode", 0),
+                                    dirHint = e.optString("dirHint"),
+                                )
+                            }
+                        } ?: emptyList(),
                     )
                 }
             }
@@ -232,6 +269,17 @@ class ScrapeStore(
 
             val seriesArr = JSONArray()
             for (b in series.values) {
+                val epArr = JSONArray()
+                for (e in b.episodes) {
+                    epArr.put(
+                        JSONObject()
+                            .put("fileFid", e.fileFid)
+                            .put("fileName", e.fileName)
+                            .put("season", e.season)
+                            .put("episode", e.episode)
+                            .put("dirHint", e.dirHint),
+                    )
+                }
                 seriesArr.put(
                     JSONObject()
                         .put("dirFid", b.dirFid)
@@ -243,7 +291,8 @@ class ScrapeStore(
                         .put("confidence", b.confidence.toDouble())
                         .put("manual", b.manual)
                         .put("updatedAt", b.updatedAt)
-                        .put("sourceId", b.sourceId),
+                        .put("sourceId", b.sourceId)
+                        .put("episodes", epArr),
                 )
             }
 

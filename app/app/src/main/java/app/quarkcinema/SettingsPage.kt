@@ -29,6 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -163,7 +164,77 @@ fun SettingsPage(
             Spacer(Modifier.height(10.dp))
 
             FilmlyConfigSection(viewModel, colors)
+
+            // ------------------------------------------------ 云解压
+            Spacer(Modifier.height(6.dp))
+            SectionTitle("云解压")
+            ArchiveCleanSection(context, colors)
         }
+    }
+}
+
+/**
+ * 云解压清理设置。
+ *
+ * ## 只有一项开关，但文案必须说清三件事
+ *
+ * ① 压缩包播放会**占用网盘容量**（解压产物是真实文件）
+ * ② 关闭时产物会一直留着，需要用户自己去
+ *    `/SoPlay云解压` 里删
+ * ③ 开启后只在**下次启动**时清理，且只删本 App 解压出来的
+ *    （有账本，不碰用户自己的文件）
+ *
+ * 默认关闭 —— 删网盘文件是不可逆操作，必须用户主动授权。
+ */
+@Composable
+internal fun ArchiveCleanSection(context: android.content.Context, colors: AppColors) {
+    val cfg = remember { ArchiveConfig(context) }
+    var on by remember { mutableStateOf(cfg.autoCleanOnStart) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.surface)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "启动时自动清理解压文件",
+                    color = colors.textMain,
+                    fontSize = 14.sp,
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    "关闭时不会删除任何网盘文件",
+                    color = colors.textDim,
+                    fontSize = 10.sp,
+                )
+            }
+            androidx.compose.material3.Switch(
+                checked = on,
+                onCheckedChange = {
+                    on = it
+                    cfg.autoCleanOnStart = it
+                },
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = buildString {
+                appendLine("• 播放压缩包里的视频时，App 会在网盘根目录的")
+                appendLine("  「${ArchiveConfig.DIR_NAME}」下解压出真实文件，")
+                appendLine("  这会占用你的网盘容量（需要 SVIP）。")
+                appendLine("• 开启本项后，下次启动 App 会自动删除这些解压文件；")
+                appendLine("  只删 App 自己解压出来的，不碰你原有的文件。")
+                append("• 关闭时它们会一直留着，你可以进该目录手动清理。")
+            },
+            color = colors.textDim,
+            fontSize = 10.sp,
+            lineHeight = 15.sp,
+        )
     }
 }
 

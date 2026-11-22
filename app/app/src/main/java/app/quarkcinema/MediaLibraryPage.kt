@@ -70,6 +70,7 @@ fun MediaLibraryPage(
     viewModel: AppViewModel,
     quark: QuarkApi,
     cookie: String,
+    registry: SourceRegistry,
     onBack: () -> Unit,
     onOpenWork: (MediaLibrary.Work) -> Unit,
 ) {
@@ -115,6 +116,15 @@ fun MediaLibraryPage(
      */
     var mode by remember { mutableStateOf(ScrapeMode.load(appContext)) }
     var showModeSheet by remember { mutableStateOf(false) }
+
+    /*
+     * 刮削目标源。开放式开发：刮削器不写死夸克，
+     * 用户可以从账号页配置的所有源里挑一个来全库扫描。
+     */
+    val sources = remember(refreshTick) { registry.all() }
+    var selectedSourceId by remember { mutableStateOf(SourceRegistry.QUARK_ID) }
+    var showSourceSheet by remember { mutableStateOf(false) }
+    val selectedSource = sources.firstOrNull { it.id == selectedSourceId }
 
     /**
      * 从 ScrapeRunner 的状态推导出 UI 需要的几个布尔/数值。
@@ -208,17 +218,25 @@ fun MediaLibraryPage(
      * `ScrapeRunner` 自己持 scope，活到进程结束；本页只订阅状态。
      */
     fun startScan() {
-        ScrapeMode.save(appContext, mode)
+        /*
+         * 外部源强制原生扫描：AI 阶段依赖 DriveIndex 映射表，
+         * 而外部源没有本地映射表（DriveSync 跳过），AI 会空转。
+         * 夸克保留用户选择。
+         */
+        val runMode = if (selectedSourceId == SourceRegistry.QUARK_ID) {
+            mode
+        } else {
+            ScrapeMode.NATIVE
+        }
+        ScrapeMode.save(appContext, runMode)
 
         /*
-         * 把网盘数据源注入给 runner。
-         *
-         * 每次启动都注入一次 —— `cookie` 是 Composable 参数，
-         * 可能因为重新登录而变化。注入是幂等的，多写一次没成本。
+         * 夸克仍走 cookie 注入（登录态会刷新，必须取最新的）。
+         * 外部源由 runner 的 currentSource 提供 listDir，不依赖这里。
          */
         viewModel.bindScrapeRunner { fid -> quark.listDrive(cookie, fid) }
 
-        runner.start(mode)
+        runner.start(runMode, selectedSource)
     }
 
     Column(
@@ -248,14 +266,12 @@ fun MediaLibraryPage(
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
             )
-            if (metaFilling) {
-                CircularProgressIndicator(
-                    modifier = Modifier.width(16.dp).height(16.dp),
-                    color = colors.accent,
-                    strokeWidth = 2.dp,
-                )
-                Spacer(Modifier.width(12.dp))
-            }
+            /*
+             * 这里原先有一个额外的蓝色小圈（metaFilling），但它和右侧
+             * 刮削按钮的红色转圈都由 `Scanning` 状态触发 —— 两个圈同时转，
+             * 用户还以为出了两套任务。红圈在按钮位置、能点取消，
+             * 信息量更全，蓝圈纯属重复噪音，已移除。
+             */
 
             /*
              * 刮削按钮：扫描图标。
@@ -339,6 +355,9 @@ fun MediaLibraryPage(
             ScrapeModeSheet(
                 current = mode,
                 colors = colors,
+                sources = sources,
+                currentSourceId = selectedSourceId,
+                onPickSource = { selectedSourceId = it },
                 /*
                  * 只记选择，不启动。
                  *
@@ -872,6 +891,9 @@ private fun PosterCard(work: MediaLibrary.Work, onOpen: (MediaLibrary.Work) -> U
 private fun ScrapeModeSheet(
     current: ScrapeMode,
     colors: AppColors,
+    sources: List<MediaSource>,
+    currentSourceId: String,
+    onPickSource: (String) -> Unit,
     onPick: (ScrapeMode) -> Unit,
     onStart: () -> Unit,
     onDismiss: () -> Unit,
@@ -944,6 +966,44 @@ private fun ScrapeModeSheet(
                         fontSize = 10.sp,
                         lineHeight = 15.sp,
                     )
+                }
+            }
+
+            // ------------------------------------------------ 源选择
+            Spacer(Modifier.height(10.dp))
+            Text("扫哪个源", color = colors.textMain, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "外部源用规则识别；AI 合并依赖网盘映射表，只对夸克有效",
+                color = colors.textDim, fontSize = 10.sp,
+            )
+            Spacer(Modifier.height(8.dp))
+            sources.forEach { src ->
+                val on = src.id == currentSourceId
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                        .background(
+                            if (on) colors.accent.copy(alpha = 0.10f) else colors.surfaceHigh,
+                            RoundedCornerShape(12.dp),
+                        )
+                        .clickable { onPickSource(src.id) }
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val kindLabel = when (src.kind) {
+                        MediaSource.Kind.QUARK -> "夸克"
+                        MediaSource.Kind.WEBDAV -> "WebDAV"
+                        MediaSource.Kind.SMB -> "SMB"
+                    }
+                    Text(
+                        text = "$kindLabel · ${src.displayName}",
+                        color = if (on) colors.accent else colors.textMain,
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (on) Text("当前", color = colors.accent, fontSize = 9.sp)
                 }
             }
 

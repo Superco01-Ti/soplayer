@@ -609,6 +609,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     viewModel = viewModel,
                     quark = quark,
                     cookie = store.cookie,
+                    registry = registry,
                     onBack = { viewModel.onBackPressed() },
                     onOpenWork = { viewModel.goWorkDetail(it) },
                 )
@@ -644,6 +645,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                                         fid = source.dirFid,
                                         siblings = null,
                                         displayName = source.dirName,
+                                        sourceId = source.provider,
                                     )
                                 }
                             } else {
@@ -653,12 +655,23 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     )
 
                     picking?.let { source ->
+                        val pickSource = registry.get(source.provider)
                         EpisodePickerSheet(
                             source = source,
-                            loadEntries = { fid -> quark.listDrive(store.cookie, fid) },
+                            loadEntries = { fid ->
+                                pickSource?.listDir(fid)
+                                    ?: quark.listDrive(store.cookie, fid)
+                            },
                             onPick = { file, siblings ->
                                 picking = null
-                                scope.launch { playChosen(file, siblings) }
+                                scope.launch {
+                                    playVideo(
+                                        fid = file.fid,
+                                        siblings = siblings,
+                                        displayName = file.name,
+                                        sourceId = source.provider,
+                                    )
+                                }
                             },
                             onDismiss = { picking = null },
                         )
@@ -682,7 +695,11 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                      */
                     onPickEpisode = { fid, name ->
                         scope.launch {
-                            playVideo(fid = fid, siblings = null, displayName = name)
+                            val sid = when (val o = current.origin) {
+                                is PlayOrigin.FromDrive -> o.sourceId
+                                else -> SourceRegistry.QUARK_ID
+                            }
+                            playVideo(fid = fid, siblings = null, displayName = name, sourceId = sid)
                         }
                     },
                 )

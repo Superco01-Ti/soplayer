@@ -46,6 +46,14 @@ class ScrapeRunner(
     private val components: ScrapeComponents,
     private val listDir: suspend (String) -> List<DriveEntry>,
 ) {
+    /**
+     * 本次刮削的资源源。null = 用构造时绑定的默认 listDir（夸克兼容）。
+     *
+     * 开放式开发：刮削器不写死某个网盘，任意 MediaSource 都能接入 ——
+     * start() 传入 source 即可，原生扫描走 source.listDir，
+     * 外部源跳过 DriveSync（那是 AI/映射表特有）。
+     */
+    private var currentSource: MediaSource? = null
 
     /**
      * 刮削状态。
@@ -112,8 +120,9 @@ class ScrapeRunner(
      * 已经在跑就**不重复启动** —— 用户可能连点几次，
      * 或者切走再切回来又点一次。重复跑会打乱进度、浪费额度。
      */
-    fun start(mode: ScrapeMode) {
+    fun start(mode: ScrapeMode, source: MediaSource? = null) {
         if (isRunning) return
+        currentSource = source
 
         job = scope.launch {
             try {
@@ -149,27 +158,42 @@ class ScrapeRunner(
 
     // ============================================================ 主流程
 
-    private suspend fun run(mode: ScrapeMode) {
-        _state.value = State.Syncing(DriveSync.Progress(0, 0, 0, "正在同步网盘结构…"))
+    /** 本次刮削实际用的列目录闭包。 */
+    private val effectiveListDir: suspend (String) -> List<DriveEntry>
+        get() = currentSource?.let { s -> { fid -> s.listDir(fid) } } ?: listDir
 
+    private val effectiveSourceId: String
+        get() = currentSource?.id ?: SourceRegistry.QUARK_ID
+
+    private val effectiveRootFid: String
+        get() = if (currentSource == null) "0" else MediaSource.ROOT
+
+    private val effectiveRootName: String
+        get() = currentSource?.displayName ?: "我的网盘"
+
+    private suspend fun run(mode: ScrapeMode) {
         /*
-         * ① 同步网盘结构。
+         * ① 同步网盘结构（仅夸克）。
          *
-         * 两种模式都需要 —— 原生模式同步完后续「列目录」走本地缓存，
-         * 整体更快；AI 模式则必须有映射表才能看到整棵树。
+         * DriveSync 把整棵树写进 DriveIndex —— 那是 AI 刮削的映射表，
+         * 也是夸克专属优化。外部源（WebDAV/SMB）没有本地映射表，
+         * LibraryScanner 本身就是实时列目录，不需要同步这一步。
          *
          * 失败不阻断：原生照跑，AI 退化。
          */
-        try {
-            val sync = DriveSync(
-                listDir = listDir,
-                index = components.driveIndex,
-            )
-            sync.sync { p -> _state.value = State.Syncing(p) }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            android.util.Log.w("Scrape", "同步网盘失败：${e.message}")
+        if (currentSource == null) {
+            _state.value = State.Syncing(DriveSync.Progress(0, 0, 0, "正在同步网盘结构…"))
+            try {
+                val sync = DriveSync(
+                    listDir = effectiveListDir,
+                    index = components.driveIndex,
+                )
+                sync.sync { p -> _state.value = State.Syncing(p) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("Scrape", "同步网盘失败：${e.message}")
+            }
         }
 
         // ② 按模式跑
@@ -188,9 +212,12 @@ class ScrapeRunner(
         _state.value = State.Scanning(LibraryScanner.Progress(0, 0, "正在扫描目录…", 0))
 
         val scanner = LibraryScanner(
-            listDir = listDir,
+            listDir = effectiveListDir,
             scrape = svc,
             store = components.store,
+            sourceId = effectiveSourceId,
+            rootFid = effectiveRootFid,
+            rootName = effectiveRootName,
         )
 
         val result = scanner.scanAll { p ->
@@ -231,9 +258,12 @@ class ScrapeRunner(
          * 混装目录和污染名）。跳过原生会漏掉一大半。
          */
         val scanner = LibraryScanner(
-            listDir = listDir,
+            listDir = effectiveListDir,
             scrape = svc,
             store = components.store,
+            sourceId = effectiveSourceId,
+            rootFid = effectiveRootFid,
+            rootName = effectiveRootName,
         )
         scanner.scanAll { p -> _state.value = State.Scanning(p) }
 

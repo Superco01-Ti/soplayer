@@ -70,6 +70,12 @@ class ScrapeStore(
         val confidence: Float,
         val manual: Boolean,
         val updatedAt: Long,
+        /**
+         * 来源资源源 id（quark / webdav:1 / smb:1…）。
+         * 默认 quark 保持旧绑定兼容。媒体库海报墙点播放时要靠它
+         * 找回正确的源 —— 否则外部源的绑定会错误地走夸克链路。
+         */
+        val sourceId: String = SourceRegistry.QUARK_ID,
     )
 
     /** 单集级绑定。目录级识别失败时逐集识别出来的结果。 */
@@ -84,6 +90,8 @@ class ScrapeStore(
         val confidence: Float,
         val manual: Boolean,
         val updatedAt: Long,
+        /** 来源资源源 id。默认 quark 保持旧绑定兼容。 */
+        val sourceId: String = SourceRegistry.QUARK_ID,
     )
 
     // ============================================================ 读写
@@ -181,6 +189,7 @@ class ScrapeStore(
                         confidence = o.optDouble("confidence", 0.0).toFloat(),
                         manual = o.optBoolean("manual", false),
                         updatedAt = o.optLong("updatedAt", 0L),
+                        sourceId = o.optString("sourceId", SourceRegistry.QUARK_ID),
                     )
                 }
             }
@@ -201,6 +210,7 @@ class ScrapeStore(
                         confidence = o.optDouble("confidence", 0.0).toFloat(),
                         manual = o.optBoolean("manual", false),
                         updatedAt = o.optLong("updatedAt", 0L),
+                        sourceId = o.optString("sourceId", SourceRegistry.QUARK_ID),
                     )
                 }
             }
@@ -232,7 +242,8 @@ class ScrapeStore(
                         .put("season", b.season ?: JSONObject.NULL)
                         .put("confidence", b.confidence.toDouble())
                         .put("manual", b.manual)
-                        .put("updatedAt", b.updatedAt),
+                        .put("updatedAt", b.updatedAt)
+                        .put("sourceId", b.sourceId),
                 )
             }
 
@@ -249,7 +260,8 @@ class ScrapeStore(
                         .put("episode", b.episode)
                         .put("confidence", b.confidence.toDouble())
                         .put("manual", b.manual)
-                        .put("updatedAt", b.updatedAt),
+                        .put("updatedAt", b.updatedAt)
+                        .put("sourceId", b.sourceId),
                 )
             }
 

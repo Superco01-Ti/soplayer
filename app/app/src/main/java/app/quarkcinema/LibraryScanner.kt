@@ -58,6 +58,12 @@ class LibraryScanner(
     private val listDir: suspend (String) -> List<DriveEntry>,
     private val scrape: ScrapeService,
     private val store: ScrapeStore,
+    /** 来源资源源 id，写绑定时落进去，供海报墙播放时找回源。 */
+    private val sourceId: String = SourceRegistry.QUARK_ID,
+    /** 根目录哨兵：夸克是 "0"，外部源是空串（MediaSource.ROOT）。 */
+    private val rootFid: String = "0",
+    /** 根目录显示名。 */
+    private val rootName: String = "我的网盘",
 ) {
 
     /** 扫描进度。 */
@@ -195,7 +201,10 @@ class LibraryScanner(
 
                     val outcome = try {
                         scrape.scrapeDirectory(
-                            ScrapeService.DirInput(fid = fid, name = name, files = deepFiles),
+                            ScrapeService.DirInput(
+                                fid = fid, name = name, files = deepFiles,
+                                sourceId = sourceId,
+                            ),
                         )
                     } catch (e: CancellationException) {
                         throw e
@@ -219,7 +228,7 @@ class LibraryScanner(
                              * 剧集目录，逐文件识别会把每集当独立作品。
                              */
                             if (files.isNotEmpty()) {
-                                val each = scrape.scrapeFlatEach(files)
+                                val each = scrape.scrapeFlatEach(files, sourceId = sourceId)
                                 if (each > 0) hit.incrementAndGet() else skip.incrementAndGet()
                             } else {
                                 skip.incrementAndGet()
@@ -277,7 +286,7 @@ class LibraryScanner(
      */
     private suspend fun collectCandidates(): Candidates {
         val out = ArrayList<Pair<String, String>>()
-        var level = listOf("0")
+        var level = listOf(rootFid)
         var depth = 0
         var budget = MAX_DIRS
 
@@ -291,7 +300,7 @@ class LibraryScanner(
          * 名字在把它加入 `next` 时记下。
          */
         val nameOf = HashMap<String, String>()
-        nameOf["0"] = "我的网盘"
+        nameOf[rootFid] = rootName
 
         while (level.isNotEmpty() && depth <= MAX_DEPTH && budget > 0) {
             val batch = level.take(budget)
@@ -336,7 +345,7 @@ class LibraryScanner(
                      * 其他目录要求名字像影视，否则会引入大量
                      * 「某文件夹里放着几个视频」的噪音候选。
                      */
-                    if (fid == "0" || looksLikeMedia(name)) {
+                    if (fid == rootFid || looksLikeMedia(name)) {
                         out.add(fid to name)
                     }
                 }

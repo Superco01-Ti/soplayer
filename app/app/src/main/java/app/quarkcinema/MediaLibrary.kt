@@ -195,7 +195,7 @@ class MediaLibrary(
                 Source(
                     dirFid = b.dirFid,
                     dirName = dirNameOf(b.dirFid).ifBlank { b.dirName },
-                    provider = PROVIDER_QUARK,
+                    provider = b.sourceId,
                     episodeCount = episodeCountOf(b.dirFid),
                     confidence = b.confidence,
                 )
@@ -215,7 +215,7 @@ class MediaLibrary(
                 Source(
                     dirFid = f.fileFid,
                     dirName = f.fileName,
-                    provider = PROVIDER_QUARK,
+                    provider = f.sourceId,
                     episodeCount = 1,
                     confidence = f.confidence,
                     isFile = true,

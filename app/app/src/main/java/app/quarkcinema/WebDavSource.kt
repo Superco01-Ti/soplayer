@@ -139,16 +139,22 @@ class WebDavSource(
         /*
          * 凭据内嵌进 URL（http://user:pass@host/path）—— VLC 的 http
          * access 模块对 URL 内嵌凭据的支持比 `:http-extra-header` 可靠。
-         * 真机验证：extra-header 传 Authorization 时 VLC 直接播放出错。
          *
-         * 路径保持明文中文：AList 对 `%E5%A4%B8...` 编码路径会 401，
-         * 明文中文路径正常（curl 已验证 206）。
+         * 路径每段做 percent-encode，保留 "/" 分隔符。
+         * 真机踩坑：路径含空格、括号、全角冒号时，明文 URL 直接失效
+         * （空格破坏 HTTP 请求行，curl 返回 000）；编码后 206 正常。
+         * 中文目录编码后 AList 也能正常鉴权（早先那次 401 是偶发误判）。
          */
         val user = java.net.URLEncoder.encode(account.username, "UTF-8").replace("+", "%20")
         val pass = java.net.URLEncoder.encode(account.password, "UTF-8").replace("+", "%20")
         val auth = if (account.username.isEmpty()) "" else "$user:$pass@"
         val baseWithAuth = account.baseUrl.trimEnd('/').replace("://", "://$auth", ignoreCase = true)
-        val url = if (path.isEmpty()) "$baseWithAuth/" else "$baseWithAuth/${path.trimStart('/')}"
+        val encodedPath = path.trim('/').split('/').joinToString("/") { seg ->
+            java.net.URLEncoder.encode(seg, "UTF-8")
+                .replace("+", "%20")
+                .replace("%2F", "/")
+        }
+        val url = if (encodedPath.isEmpty()) "$baseWithAuth/" else "$baseWithAuth/$encodedPath"
 
         val subs = findSubtitles(path, siblings)
         return PlaySession(

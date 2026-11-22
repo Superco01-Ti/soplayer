@@ -113,6 +113,8 @@ class ScrapeService(
         val name: String,
         /** 目录下的媒体文件（已过滤掉非音视频）。 */
         val files: List<FileInput>,
+        /** 来源资源源 id，写绑定时落进去，供海报墙播放时找回源。 */
+        val sourceId: String = SourceRegistry.QUARK_ID,
     )
 
     /** 置信度。 */
@@ -237,6 +239,7 @@ class ScrapeService(
                     },
                     manual = false,
                     updatedAt = System.currentTimeMillis(),
+                    sourceId = input.sourceId,
                 )
             )
             return Outcome.Matched(
@@ -271,6 +274,7 @@ class ScrapeService(
                     confidence = 0.5f,
                     manual = false,
                     updatedAt = System.currentTimeMillis(),
+                    sourceId = input.sourceId,
                 )
             )
             return Outcome.Matched(
@@ -444,6 +448,7 @@ class ScrapeService(
     suspend fun scrapeFlatEach(
         files: List<FileInput>,
         onProgress: suspend (done: Int, total: Int, name: String) -> Unit = { _, _, _ -> },
+        sourceId: String = SourceRegistry.QUARK_ID,
     ): Int {
         if (files.isEmpty()) return 0
 
@@ -556,6 +561,7 @@ class ScrapeService(
                     confidence = 0.6f,
                     manual = false,
                     updatedAt = System.currentTimeMillis(),
+                    sourceId = sourceId,
                 )
             )
             ok++

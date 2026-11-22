@@ -468,6 +468,7 @@ fun DrivePage(
                     fid = currentFid,
                     name = crumb.second,
                     files = files,
+                    sourceId = source.id,
                 )
             )
         } catch (e: kotlinx.coroutines.CancellationException) {

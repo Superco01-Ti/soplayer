@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -257,56 +258,48 @@ fun MediaLibraryPage(
             }
 
             /*
-             * 刮削按钮（扁平式）。
+             * 刮削按钮：扫描图标。
              *
-             * ## 为什么做成有底色的扁平按钮
+             * ## 为什么从文字按钮改成图标
              *
-             * 早先只是两个纯文字（「刮削」），在顶栏里和标题抢视觉，
-             * 又不像可点的东西 —— 用户第一眼找不到入口。
+             * 带底色的「刮削」文字块放在顶栏里很突兀 ——
+             * 左边是返回箭头（纯图标），右边突然来个色块文字，
+             * 像两个不同 App 的控件拼在一起。
              *
-             * 扁平按钮（filled tonal）的好处：
-             *   · 有边界，一眼知道能点
-             *   · 用 accent 的浅色底，不像实心按钮那么重，
-             *     不会盖过「媒体库」这个标题
-             *   · 高度和图标按钮对齐，顶栏看起来整齐
+             * 改成扫描图标（DocumentScanner）：
+             *   · 和返回箭头同一种控件，顶栏视觉统一
+             *   · 取景框的图形语义就是「扫描」，一眼能懂
+             *   · 说明文字挪到按钮下方，不占顶栏空间
              *
-             * ## 运行中切换成「停止」
+             * ## 运行中切换成转圈
              *
              * 同步阶段也算进行中（那时 scanProgress 还是 null），
              * 所以两个状态都要算 —— 否则同步中停不下来。
+             * 点转圈同样能取消。
              */
             val scanning = scanProgress != null || syncProgress != null
-            Row(
-                modifier = Modifier
-                    .background(
-                        if (scanning) colors.danger.copy(alpha = 0.12f)
-                        else colors.accent.copy(alpha = 0.12f),
-                        RoundedCornerShape(8.dp),
-                    )
-                    .clickable {
-                        if (scanning) {
-                            runner.cancel()
-                        } else {
-                            showModeSheet = true
-                        }
+            IconButton(
+                onClick = {
+                    if (scanning) {
+                        runner.cancel()
+                    } else {
+                        showModeSheet = true
                     }
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                },
             ) {
                 if (scanning) {
                     CircularProgressIndicator(
-                        modifier = Modifier.width(11.dp).height(11.dp),
+                        modifier = Modifier.width(20.dp).height(20.dp),
                         color = colors.danger,
-                        strokeWidth = 1.5.dp,
+                        strokeWidth = 2.dp,
                     )
-                    Spacer(Modifier.width(6.dp))
+                } else {
+                    Icon(
+                        Icons.Default.DocumentScanner,
+                        contentDescription = "刮削",
+                        tint = colors.accent,
+                    )
                 }
-                Text(
-                    text = if (scanning) "停止" else "刮削",
-                    color = if (scanning) colors.danger else colors.accent,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
             }
 
             /*
@@ -323,29 +316,23 @@ fun MediaLibraryPage(
 
         // ------------------------------------------------ 方式说明
         /*
-         * 按钮下方的小字：当前选的是哪种方式 + 一句话说明。
+         * 扫描图标下方的小字。
          *
-         * 不塞进按钮里 —— 说明文字太长会把顶栏撑变形，
-         * 而且用户需要的是「知道自己在用什么」，不是「每次点都读一遍」。
+         * ## 为什么改成「选择你刮削的方式」
+         *
+         * 图标已经表达「刮削/扫描」这个动作了，小字再说一遍
+         * 「原生刮削 按文件名识别」是重复 —— 用户还没点，
+         * 不需要知道当前是哪种。
+         *
+         * 小字现在的职责是**引导点击**：告诉他点上面那个图标
+         * 可以选择方式。点开抽屉后自然能看到两种方式的说明。
          */
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = mode.title,
-                color = colors.accent,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = mode.hint,
-                color = colors.textDim,
-                fontSize = 10.sp,
-                modifier = Modifier.weight(1f),
-            )
-        }
+        Text(
+            text = "选择你刮削的方式",
+            color = colors.textDim,
+            fontSize = 10.sp,
+            modifier = Modifier.padding(horizontal = 16.dp),
+        )
 
         // ------------------------------------------------ 方式选择
         if (showModeSheet) {

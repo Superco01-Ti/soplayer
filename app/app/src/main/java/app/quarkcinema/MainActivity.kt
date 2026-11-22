@@ -190,6 +190,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
     val store = remember { CookieStore(context) }
     val kuakeku = remember { KuakekuClient() }
     val quark = remember { QuarkApi() }
+    val registry = remember { SourceRegistry(context, quark) { store.cookie } }
     val scope = rememberCoroutineScope()
 
     var busyText by remember { mutableStateOf<String?>(null) }
@@ -409,43 +410,46 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
         fid: String,
         siblings: List<DriveEntry>?,
         displayName: String?,
+        sourceId: String = SourceRegistry.QUARK_ID,
     ) {
         busyText = "正在获取播放地址…"
         transientError = null
         try {
-            val session = quark.createPlaySession(store.cookie, fid)
+            val source = registry.get(sourceId)
+                ?: throw IllegalStateException("资源源不可用：$sourceId")
 
             /*
-             * 找同目录字幕。
-             *
-             * 取字幕要额外发几次请求（查父目录 + 每个文件一次下载地址），
-             * 失败不该阻断播放 —— 这里兜一层空列表。
-             *
-             * cookie 用 session.cookie 而不是 store.cookie：
-             * 前者是合并过 set-cookie 的版本，含 `__puus`，
-             * OSS 下载地址的 cookie 校验需要它。
+             * 夸克要单独找字幕：session.cookie 含合并过的 __puus，
+             * OSS 下载地址校验需要它，而且这一步和 source.playOf 分开
+             * 才能复用深链补齐逻辑。外部源（WebDAV/SMB）没有外挂字幕，
+             * source.playOf 已返回可播的 session。
              */
-            busyText = "正在加载字幕…"
-
-            // 深链路径没有文件名和目录清单，先补齐
-            val name = displayName ?: quark.fileNameOf(store.cookie, fid)
-            val peers = siblings ?: quark.siblingsOf(store.cookie, fid)
-
-            val subs = try {
-                quark.findSubtitlesFor(
-                    cookie = session.cookie,
-                    videoName = name,
-                    siblings = peers,
-                    cacheDir = context.cacheDir,
-                )
-            } catch (e: Exception) {
-                Log.w("MainActivity", "找字幕失败（不影响播放）：${e.message}")
-                emptyList()
+            val session: PlaySession
+            val name: String
+            if (sourceId == SourceRegistry.QUARK_ID) {
+                val cookie = store.cookie
+                val base = quark.createPlaySession(cookie, fid)
+                busyText = "正在加载字幕…"
+                val n = displayName ?: quark.fileNameOf(cookie, fid)
+                val peers = siblings ?: quark.siblingsOf(cookie, fid)
+                val subs = try {
+                    quark.findSubtitlesFor(
+                        cookie = base.cookie, videoName = n,
+                        siblings = peers, cacheDir = context.cacheDir,
+                    )
+                } catch (e: Exception) {
+                    Log.w("MainActivity", "找字幕失败（不影响播放）：${e.message}")
+                    emptyList()
+                }
+                session = base.copy(subtitles = subs, fileName = n)
+                name = n
+            } else {
+                session = source.playOf(fid, siblings)
+                name = displayName ?: source.displayNameOf(fid)
             }
 
-            val ready = session.copy(subtitles = subs)
             busyText = null
-            viewModel.goPlay(ready, name, PlayOrigin.FromDrive)
+            viewModel.goPlay(session, name, PlayOrigin.FromDrive(sourceId))
         } catch (e: Exception) {
             busyText = null
             transientError = e.message ?: "播放失败"
@@ -545,6 +549,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     onUnsupported = { provider ->
                         transientError = "${provider.label}还没接入，暂时只能用夸克"
                     },
+                    onOpenSource = { sid -> viewModel.goDrive(sid) },
                 )
 
                 is Screen.Settings -> SettingsPage(
@@ -582,6 +587,8 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
 
                 is Screen.Drive -> DrivePage(
                     quark = quark,
+                    source = registry.get(current.sourceId)
+                        ?: QuarkSource(quark) { store.cookie },
                     store = store,
                     viewModel = viewModel,
                     /* 上一级是账号总览，不是搜索页 —— 用户是从账号卡点进来的 */
@@ -592,6 +599,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                                 fid = entry.fid,
                                 siblings = siblings,
                                 displayName = entry.name,
+                                sourceId = current.sourceId,
                             )
                         }
                     },

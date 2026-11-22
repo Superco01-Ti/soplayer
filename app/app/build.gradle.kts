@@ -124,6 +124,17 @@ dependencies {
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
     /*
+     * smbj —— SMB 列目录。播放不靠它（smb:// URL 直接交给 LibVLC 的
+     * smb2 access 模块），只在浏览目录时用 smbj 的 DiskShare.list()。
+     *
+     * 排除 slf4j-android：Android 自带 android.util.Log，不需要
+     * slf4j 的 android 绑定（会冲突）。
+     */
+    implementation("com.hierynomus:smbj:0.13.0") {
+        exclude(group = "org.slf4j", module = "slf4j-simple")
+    }
+
+    /*
      * Coil —— 网络图片加载。
      *
      * ## 为什么现在才加

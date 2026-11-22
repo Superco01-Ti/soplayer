@@ -1,6 +1,10 @@
 package app.quarkcinema
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -112,8 +116,12 @@ fun AccountsPage(
     /** 打开媒体库（刮削聚合）。没识别过内容时进去是空页。 */
     onOpenLibrary: () -> Unit = {},
     onUnsupported: (DriveProvider) -> Unit,
+    /** 打开某个自建资源源（WebDAV/SMB）的目录页。 */
+    onOpenSource: (String) -> Unit = {},
 ) {
     val colors = LocalAppColors.current
+    val appContext = LocalContext.current
+    val externalStore = remember { ExternalSourceStore(appContext) }
 
     // 读一次登录态。sessionVersion 变化时重读 —— 这是唯一的失效信号
     val quarkState: AccountState = androidx.compose.runtime.remember(sessionVersion) {
@@ -198,7 +206,10 @@ fun AccountsPage(
         }
 
         Column(
-            modifier = Modifier.padding(horizontal = 16.dp),
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             DriveProvider.entries.forEach { provider ->
@@ -219,6 +230,12 @@ fun AccountsPage(
                     onLogout = onLogout,
                 )
             }
+
+            // 自建资源服务（WebDAV / SMB）
+            ExternalSourcesSection(
+                store = externalStore,
+                onOpenSource = onOpenSource,
+            )
         }
     }
 }

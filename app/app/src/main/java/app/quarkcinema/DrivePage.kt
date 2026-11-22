@@ -116,6 +116,7 @@ private data class PlaySnapshot(
 @Composable
 fun DrivePage(
     quark: QuarkApi,
+    source: MediaSource,
     store: CookieStore,
     viewModel: AppViewModel,
     onBack: () -> Unit,
@@ -190,7 +191,10 @@ fun DrivePage(
         }
     }
 
-    val currentFid = crumbs.lastOrNull()?.first ?: "0"
+    /** 夸克根是 "0"，外部源根是空串（MediaSource.ROOT）。 */
+    val isQuark = source.kind == MediaSource.Kind.QUARK
+    val rootPath = if (isQuark) "0" else MediaSource.ROOT
+    val currentFid = crumbs.lastOrNull()?.first ?: rootPath
 
     /*
      * 刮削。
@@ -243,7 +247,8 @@ fun DrivePage(
     val scanScope = rememberCoroutineScope()
 
     LaunchedEffect(currentFid, reloadTick) {
-        if (!store.hasCookie) {
+        // 只有夸克需要登录态；外部源用自己的账号凭据
+        if (isQuark && !store.hasCookie) {
             state = DriveState.Failed("请先登录夸克网盘")
             return@LaunchedEffect
         }
@@ -251,9 +256,11 @@ fun DrivePage(
          * 只有用户主动点刷新才清缓存。
          * 单纯切目录时缓存仍然有效，能省掉重复请求。
          */
+        // 缓存 key 加源前缀，防夸克/WebDAV/SMB 的 path 碰撞
+        val cacheKey = MediaSource.key(source.id, currentFid)
         if (reloadTick > 0) {
             MediaScanner.invalidate()
-            DriveCache.invalidate(uiContext, currentFid)
+            DriveCache.invalidate(uiContext, cacheKey)
         }
 
         /*
@@ -265,7 +272,7 @@ fun DrivePage(
          * 缓存里的 mediaMark 一并恢复，所以列表一出来该藏的目录
          * 已经是藏好的，不会先冒出来再收回去 —— 那是最难看的一种抖动。
          */
-        val cached = DriveCache.load(uiContext, currentFid)
+        val cached = DriveCache.load(uiContext, cacheKey)
         if (cached != null) {
             mediaMark.clear()
             mediaMark.putAll(cached.mediaMarks)
@@ -281,7 +288,7 @@ fun DrivePage(
          * 缓存只是先给用户看点东西，**不是最终答案**。
          */
         val fresh = try {
-            withContext(Dispatchers.IO) { quark.listDrive(store.cookie, currentFid) }
+            withContext(Dispatchers.IO) { source.listDir(currentFid) }
         } catch (e: Exception) {
             /*
              * 拉取失败：有缓存就继续用缓存，**不要**把界面打成失败。
@@ -320,7 +327,7 @@ fun DrivePage(
         val ready = state as? DriveState.Ready ?: return@LaunchedEffect
         val dirFids = ready.entries.filter { it.isDir }.map { it.fid }
         if (dirFids.isEmpty()) {
-            DriveCache.save(uiContext, currentFid, ready.entries, mediaMark.toMap())
+            DriveCache.save(uiContext, cacheKey, ready.entries, mediaMark.toMap())
             return@LaunchedEffect
         }
 
@@ -332,7 +339,7 @@ fun DrivePage(
          */
         val unscanned = dirFids.filter { mediaMark[it] == null }
         if (unscanned.isEmpty()) {
-            DriveCache.save(uiContext, currentFid, ready.entries, mediaMark.toMap())
+            DriveCache.save(uiContext, cacheKey, ready.entries, mediaMark.toMap())
             return@LaunchedEffect
         }
 
@@ -347,7 +354,7 @@ fun DrivePage(
              * 不用重启后的第一轮再扫一遍。
              */
             val snapshot = (state as? DriveState.Ready)?.entries ?: return@launch
-            DriveCache.save(uiContext, currentFid, snapshot, mediaMark.toMap())
+            DriveCache.save(uiContext, cacheKey, snapshot, mediaMark.toMap())
         }
     }
 
@@ -384,7 +391,7 @@ fun DrivePage(
 
         val svc = scrapeService ?: return@LaunchedEffect
         val crumb = crumbs.lastOrNull() ?: return@LaunchedEffect
-        if (currentFid == "0") return@LaunchedEffect
+        if (currentFid == rootPath) return@LaunchedEffect
 
         val ready = state as? DriveState.Ready ?: return@LaunchedEffect
 
@@ -415,7 +422,7 @@ fun DrivePage(
             currentFiles
         } else if (ready.entries.any { it.isDir }) {
             MediaTreeWalker.collect(currentFid) { fid ->
-                quark.listDrive(store.cookie, fid)
+                source.listDir(fid)
             }
         } else {
             emptyList()

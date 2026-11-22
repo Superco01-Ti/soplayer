@@ -308,7 +308,14 @@ sealed interface Screen {
     // ---------------------------------------------------- 子页
 
     data class Files(val hit: SearchHit) : Screen
-    data object Drive : Screen
+
+    /**
+     * 网盘目录浏览。
+     *
+     * @param sourceId 资源源 id（[SourceRegistry.QUARK_ID] 或外部源 id）。
+     *   带 id 才能区分夸克/WebDAV/SMB，返回时回到正确的源。
+     */
+    data class Drive(val sourceId: String = "quark") : Screen
 
     /**
      * 媒体库：刮削结果的聚合海报墙。
@@ -345,5 +352,6 @@ val Screen.isTabRoot: Boolean
 /** 播放页的来源，用于决定返回目标。 */
 sealed interface PlayOrigin {
     data class FromShare(val hit: SearchHit) : PlayOrigin
-    data object FromDrive : PlayOrigin
+    /** @param sourceId 来源资源源，返回时回到对应的网盘页。 */
+    data class FromDrive(val sourceId: String = "quark") : PlayOrigin
 }

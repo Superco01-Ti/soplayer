@@ -133,9 +133,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         persistRoute()
     }
 
-    fun goDrive() {
-        clearCrumbs()
-        screen = Screen.Drive
+    /**
+     * 进入某个资源源的网盘页。
+     *
+     * 切源时清目录栈 —— 夸克的 fid 和 WebDAV/SMB 的路径不是一套
+     * 寻址，混在栈里会让面包屑和对上级目录都错乱。
+     */
+    fun goDrive(sourceId: String = SourceRegistry.QUARK_ID) {
+        val changed = (screen as? Screen.Drive)?.sourceId != sourceId
+        if (changed) clearCrumbs()
+        screen = Screen.Drive(sourceId)
         persistRoute()
     }
 
@@ -310,7 +317,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             is Screen.Play -> {
                 screen = when (val origin = current.origin) {
                     is PlayOrigin.FromShare -> Screen.Files(origin.hit)
-                    is PlayOrigin.FromDrive -> Screen.Drive
+                    is PlayOrigin.FromDrive -> Screen.Drive(origin.sourceId)
                 }
                 persistRoute()
                 true
@@ -437,9 +444,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         when (route) {
             ROUTE_ACCOUNTS -> screen = Screen.Accounts
             ROUTE_SETTINGS -> screen = Screen.Settings
-            ROUTE_DRIVE -> screen = Screen.Drive
-            else -> if (route != null) {
-                snapshot.hits.firstOrNull { it.shareUrl == route }?.let {
+            ROUTE_DRIVE -> screen = Screen.Drive(SourceRegistry.QUARK_ID)
+            else -> when {
+                route?.startsWith(ROUTE_DRIVE_PREFIX) == true -> {
+                    // 外部源网盘页：drive:<sourceId>
+                    val sid = route.removePrefix(ROUTE_DRIVE_PREFIX)
+                    if (sid.isNotBlank()) screen = Screen.Drive(sid)
+                }
+                route != null -> snapshot.hits.firstOrNull { it.shareUrl == route }?.let {
                     screen = Screen.Files(it)
                 }
             }
@@ -453,7 +465,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             is Screen.Accounts -> ROUTE_ACCOUNTS
             is Screen.Settings -> ROUTE_SETTINGS
             is Screen.Files -> current.hit.shareUrl
-            is Screen.Drive -> ROUTE_DRIVE
+            is Screen.Drive -> if (current.sourceId == SourceRegistry.QUARK_ID) {
+                ROUTE_DRIVE
+            } else "$ROUTE_DRIVE_PREFIX${current.sourceId}"
             /*
              * 媒体库和作品详情**不持久化** —— 落盘成空串等于
              * 「下次启动回搜索页」，那是合理的降级。
@@ -466,7 +480,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             is Screen.WorkDetail -> ""
             is Screen.Play -> when (val origin = current.origin) {
                 is PlayOrigin.FromShare -> origin.hit.shareUrl
-                is PlayOrigin.FromDrive -> ROUTE_DRIVE
+                is PlayOrigin.FromDrive -> if (origin.sourceId == SourceRegistry.QUARK_ID) {
+                    ROUTE_DRIVE
+                } else "$ROUTE_DRIVE_PREFIX${origin.sourceId}"
             }
         }
         NavSnapshot.save(getApplication(), route)
@@ -559,8 +575,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         /** 网盘页是否展开非媒体资源。 */
         const val KEY_SHOW_NON_MEDIA = "drive_show_non_media"
 
-        /** 路由哨兵：表示上次停在「我的网盘」。 */
+        /** 路由哨兵：表示上次停在「我的网盘」（夸克）。 */
         const val ROUTE_DRIVE = "__drive__"
+
+        /** 外部源网盘页路由前缀：`drive:<sourceId>`。 */
+        const val ROUTE_DRIVE_PREFIX = "drive:"
 
         /** 路由哨兵：上次停在「我的网盘」账号总览（底部 Tab）。 */
         const val ROUTE_ACCOUNTS = "__accounts__"

@@ -130,49 +130,78 @@ class MediaLibrary(
          * `SeriesBinding.episodes`）。UI 直接读，零网络请求 ——
          * 详情页点开立刻就有一集一集的列表。
          *
-         * ## 聚合规则
+         * ## 按 provider 分组，不是按目录（真机 bug）
          *
-         * 同一部剧可能有多个目录（不同画质/不同网盘），它们的
-         * 同一集会在 [EpisodeGroup.variants] 里合并成多个可选版本。
-         * 用户点某一集时再挑画质，而不是把 N 倍的行都铺出来。
+         * 早先这里是 `sources.map {}`，一个资源目录一个 tab。但同一部剧
+         * 在同一个源里常有多份目录 —— `HDR & DV`、`幻 VisionQuest…`、
+         * `VisionQuest…SmartWeb` 全在夸克里 —— 结果源条上出现
+         * 四个「夸克 · 零一」，用户根本分不清它们有什么区别。
+         *
+         * 正确的产品语义：**源条列的是「从哪个服务播」**，
+         * 一个源只出现一次。同一源下多个目录的集合并到一套季集里，
+         * 同集多份自然落进 [EpisodeGroup.variants] 变成「N 版本」。
          */
-        fun seasonGroups(): List<SourceSeasons> = sources.map { src ->
-            // season → episode → variants
-            val bySeason = LinkedHashMap<Int, LinkedHashMap<Int, MutableList<EpisodeVariant>>>()
-            for (e in src.episodes) {
-                val eps = bySeason.getOrPut(e.season) { LinkedHashMap() }
-                eps.getOrPut(e.episode) { ArrayList() }.add(
-                    EpisodeVariant(
-                        fileFid = e.fileFid,
-                        fileName = e.fileName,
-                        provider = src.provider,
-                        quality = QualityTags.of(
-                            e.fileName,
-                            // 画质常只写在目录上（`4K SDR/02.mkv`），
-                            // 目录名优先用它自己那层，没有再退回源的根名
-                            e.dirHint.ifBlank { src.dirName },
-                        ),
-                        // 压缩包要标记出来：播放前先云解压
-                        isArchive = e.fileName.substringAfterLast('.', "")
-                            .lowercase() in ARCHIVE_SUFFIX,
-                    )
+        fun seasonGroups(): List<SourceSeasons> {
+            // provider → 该源下所有目录（保持首次出现顺序）
+            val byProvider = LinkedHashMap<String, MutableList<Source>>()
+            for (s in sources) {
+                byProvider.getOrPut(s.provider) { ArrayList() }.add(s)
+            }
+
+            return byProvider.map { (provider, dirs) ->
+                // season → episode → variants（跨目录合并）
+                val bySeason = LinkedHashMap<Int, LinkedHashMap<Int, MutableList<EpisodeVariant>>>()
+                for (src in dirs) {
+                    for (e in src.episodes) {
+                        val eps = bySeason.getOrPut(e.season) { LinkedHashMap() }
+                        eps.getOrPut(e.episode) { ArrayList() }.add(
+                            EpisodeVariant(
+                                fileFid = e.fileFid,
+                                fileName = e.fileName,
+                                provider = provider,
+                                quality = QualityTags.of(
+                                    e.fileName,
+                                    // 画质常只写在目录上（`4K SDR/02.mkv`），
+                                    // 目录名优先用它自己那层，没有再退回源的根名
+                                    e.dirHint.ifBlank { src.dirName },
+                                ),
+                                // 压缩包要标记出来：播放前先云解压
+                                isArchive = e.fileName.substringAfterLast('.', "")
+                                    .lowercase() in ARCHIVE_SUFFIX,
+                            )
+                        )
+                    }
+                }
+
+                /*
+                 * 代表这个源的 Source。
+                 *
+                 * 用第一个目录的 dirFid —— 电影/整目录播放时需要一个
+                 * 可播的 fid。剧集走的是集条目自己的 fid，不受影响。
+                 */
+                val head = dirs.first()
+                SourceSeasons(
+                    source = head.copy(
+                        // 集数改成该源全部目录合并后的真实集数
+                        episodeCount = bySeason.values.sumOf { it.size },
+                    ),
+                    seasons = bySeason.map { (season, eps) ->
+                        SeasonEpisodes(
+                            season = season,
+                            episodes = eps.map { (num, variants) ->
+                                EpisodeGroup(
+                                    season = season,
+                                    episode = num,
+                                    variants = variants
+                                        // 同一份文件可能被两个目录重复收录，去重
+                                        .distinctBy { it.fileFid }
+                                        .sortedByDescending { it.quality.rank },
+                                )
+                            }.sortedBy { it.episode },
+                        )
+                    }.sortedBy { it.season },
                 )
             }
-            SourceSeasons(
-                source = src,
-                seasons = bySeason.map { (season, eps) ->
-                    SeasonEpisodes(
-                        season = season,
-                        episodes = eps.map { (num, variants) ->
-                            EpisodeGroup(
-                                season = season,
-                                episode = num,
-                                variants = variants.sortedByDescending { it.quality.rank },
-                            )
-                        }.sortedBy { it.episode },
-                    )
-                }.sortedBy { it.season },
-            )
         }
     }
 

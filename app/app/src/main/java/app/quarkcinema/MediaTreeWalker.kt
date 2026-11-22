@@ -50,14 +50,30 @@ import kotlinx.coroutines.withContext
  */
 object MediaTreeWalker {
 
-    /** 最多遍历多少个目录。 */
+    /**
+     * 最多遍历多少个目录。
+     *
+     * ## 为什么不限制文件数（真机教训）
+     *
+     * 早先还有一个 `MAX_FILES = 60` 的预算，本意是「知道有哪些集就够」。
+     * 但真实结构是「每集在多个画质目录各有一份」：
+     *
+     * ```
+     * 伟大的长征/4K SDR             190 个文件
+     *           /4K HDR 高码率      148 个文件
+     * ```
+     *
+     * 按 60 截断 → 只收完第一个目录 → 后面的画质目录整个丢失。
+     * 更隐蔽的是两个源（夸克按更新时间、WebDAV 按名字）listDir 顺序
+     * 不同，于是各截到不同目录，表现为「同一部剧两个源集数不一样」。
+     *
+     * 集列表是详情页的主内容，所以文件层不设上限；
+     * 预算只留在目录层，防异常深的目录树把请求量撑爆。
+     */
     private const val MAX_DIRS = 30
 
     /** 最多往下几层。 */
     private const val MAX_DEPTH = 4
-
-    /** 最多收集多少个文件 —— 只用于识别集数，不需要全量。 */
-    private const val MAX_FILES = 60
 
     private const val MAX_CONCURRENCY = 4
 
@@ -86,7 +102,7 @@ object MediaTreeWalker {
          */
         val nameOf = HashMap<String, String>()
 
-        while (level.isNotEmpty() && depth <= MAX_DEPTH && budget > 0 && out.size < MAX_FILES) {
+        while (level.isNotEmpty() && depth <= MAX_DEPTH && budget > 0) {
             val batch = level.take(budget)
             budget -= batch.size
 
@@ -125,7 +141,29 @@ object MediaTreeWalker {
                         if (e.isDir) {
                             nameOf[e.fid] = e.name
                             nextLevel.add(e.fid)
-                        } else if ((e.isMedia || e.isArchive) && out.size < MAX_FILES) {
+                        } else if (e.isMedia || e.isArchive) {
+                            /*
+                             * ## 不再按文件数截断（真机 bug）
+                             *
+                             * 这里原来有 `&& out.size < MAX_FILES`(60)。
+                             * 后果是**只收完第一个画质目录就满了**，
+                             * 后面的目录一个文件都收不到：
+                             *
+                             * ```
+                             * 伟大的长征/
+                             *   4K SDR            190 个文件
+                             *   4K HDR 高码率      148 个文件
+                             * ```
+                             *
+                             * 两个源（夸克 / WebDAV）的 listDir 返回顺序不同，
+                             * 于是各自截到了**不同的目录** —— 同一部剧
+                             * 夸克出 21 集、WebDAV 出 39 集，看着像两个数据源
+                             * 不一致，实际是同一个截断 bug 的两种表现。
+                             *
+                             * 集列表是详情页的主内容，**必须收全**。
+                             * 预算只保留在目录层（[MAX_DIRS]），
+                             * 防止异常深的目录树把请求量撑爆。
+                             */
                             out.add(
                                 ScrapeService.FileInput(
                                     fid = e.fid,

@@ -125,13 +125,29 @@ class ScrapeRunner(
      * 已经在跑就**不重复启动** —— 用户可能连点几次，
      * 或者切走再切回来又点一次。重复跑会打乱进度、浪费额度。
      */
-    fun start(mode: ScrapeMode, source: MediaSource? = null) {
+    fun start(mode: ScrapeMode, sources: List<MediaSource?> = listOf(null)) {
         if (isRunning) return
-        currentSource = source
+
+        /*
+         * 目标源列表。
+         *
+         * ## 为什么是一次全刮而不是二选一（Master 定调）
+         *
+         * 早先 UI 上有个「扫哪个源」选择器，用户一次只能选一个。
+         * 后果很实际：夸克和 WebDAV 指向同一个网盘，但因为
+         * 分两次扫、各自的增量快照不同，同一部剧能扫出不同集数
+         * （真机：伟大的长征 夸克 21 集 / WebDAV 56 集）。
+         *
+         * 现在一次跑全部源：用户点一次「刮削」就是「把我所有源
+         * 都对齐」。代价是耗时变长，但结果是单一事实。
+         *
+         * `null` 在列表里代表夸克（沿用老的「无源 = 夸克」语义）。
+         */
+        val targets = sources.ifEmpty { listOf(null) }
 
         job = scope.launch {
             try {
-                run(mode)
+                run(mode, targets)
             } catch (e: CancellationException) {
                 _state.value = State.Cancelled
             } catch (e: Exception) {
@@ -176,17 +192,71 @@ class ScrapeRunner(
     private val effectiveRootName: String
         get() = currentSource?.displayName ?: "我的网盘"
 
-    private suspend fun run(mode: ScrapeMode) {
+    private suspend fun run(mode: ScrapeMode, targets: List<MediaSource?>) {
         /*
-         * ① 同步网盘结构（仅夸克）。
-         *
-         * DriveSync 把整棵树写进 DriveIndex —— 那是 AI 刮削的映射表，
-         * 也是夸克专属优化。外部源（WebDAV/SMB）没有本地映射表，
-         * LibraryScanner 本身就是实时列目录，不需要同步这一步。
-         *
-         * 失败不阻断：原生照跑，AI 退化。
+         * AI 合并依赖 DriveIndex 映射表，而外部源跳过了 DriveSync、
+         * 没有映射表。所以 AI 只在「纯夸克」这一趟跑，其余源仍走原生。
          */
-        if (currentSource == null) {
+        val quarkOnly = targets.size == 1 && targets.first() == null
+
+        var totalDirs = 0
+        var cancelled = false
+
+        for ((idx, src) in targets.withIndex()) {
+            currentSource = src
+            val label = src?.displayName ?: "我的网盘"
+
+            /*
+             * 多源时把「第几个源」拼进进度文案 —— 否则用户看到
+             * 「正在扫描目录…」不知道还要等几个源。
+             */
+            val prefix = if (targets.size > 1) "[${idx + 1}/${targets.size}] $label · " else ""
+
+            val r = runOne(mode, prefix, allowAi = quarkOnly)
+            totalDirs += r.dirs
+            if (r.cancelled) {
+                cancelled = true
+                break
+            }
+        }
+
+        currentSource = null
+
+        val works = countWorks()
+        _state.value = State.Done(
+            mode = mode,
+            dirs = totalDirs,
+            works = works,
+            message = when {
+                cancelled -> "已取消"
+                targets.size > 1 ->
+                    "扫描完成：${targets.size} 个源、$totalDirs 个目录，识别出 $works 部"
+                else -> "扫描完成：$totalDirs 个目录，识别出 $works 部"
+            },
+        )
+    }
+
+    /** 单次扫描的结果统计。 */
+    private data class OneResult(val dirs: Int, val cancelled: Boolean)
+
+    /**
+     * 扫**一个**源。
+     *
+     * @param prefix 进度文案前缀（多源时标「第几个」）
+     * @param allowAi false 时 AI 模式降级为原生
+     */
+    private suspend fun runOne(
+        mode: ScrapeMode,
+        prefix: String,
+        allowAi: Boolean,
+    ): OneResult {
+        /*
+         * 同步网盘结构（仅夸克、仅 AI）。
+         *
+         * DriveSync 把整棵树写进 DriveIndex —— 那是 AI 刮削的映射表。
+         * 外部源没有本地映射表，LibraryScanner 本身就是实时列目录。
+         */
+        if (currentSource == null && allowAi && mode == ScrapeMode.AI) {
             _state.value = State.Syncing(DriveSync.Progress(0, 0, 0, "正在同步网盘结构…"))
             try {
                 val sync = DriveSync(
@@ -201,30 +271,29 @@ class ScrapeRunner(
             }
         }
 
-        /*
-         * ② 按模式跑。
-         *
-         * AI 合并依赖 DriveIndex 映射表，而外部源跳过了 DriveSync、
-         * 没有映射表 —— 即使 UI 已强制外部源选原生，这里再加一道机制
-         * 守卫：任何入口给外部源传 AI，都降级成原生，避免 AI 空转。
-         */
-        val effectiveMode = if (currentSource != null && mode == ScrapeMode.AI) {
-            android.util.Log.i("Scrape", "外部源不支持 AI 刮削（无映射表），降级为原生")
-            ScrapeMode.NATIVE
-        } else mode
-        when (effectiveMode) {
-            ScrapeMode.NATIVE -> runNative()
-            ScrapeMode.AI -> runAi()
+        val effectiveMode = when {
+            !allowAi && mode == ScrapeMode.AI -> {
+                android.util.Log.i("Scrape", "外部源不支持 AI 刮削（无映射表），降级为原生")
+                ScrapeMode.NATIVE
+            }
+            else -> mode
+        }
+
+        return when (effectiveMode) {
+            ScrapeMode.NATIVE -> runNative(prefix)
+            ScrapeMode.AI -> runAi(prefix)
         }
     }
 
-    private suspend fun runNative() {
+    private suspend fun runNative(prefix: String = ""): OneResult {
         val svc = components.serviceOrNull() ?: run {
             _state.value = State.Failed("还没配置 TMDB 凭证")
-            return
+            return OneResult(0, false)
         }
 
-        _state.value = State.Scanning(LibraryScanner.Progress(0, 0, "正在扫描目录…", 0))
+        _state.value = State.Scanning(
+            LibraryScanner.Progress(0, 0, prefix + "正在扫描目录…", 0)
+        )
 
         val scanner = LibraryScanner(
             listDir = effectiveListDir,
@@ -236,49 +305,44 @@ class ScrapeRunner(
         )
 
         val result = scanner.scanAll { p ->
-            _state.value = State.Scanning(p)
+            _state.value = State.Scanning(
+                p.copy(currentName = prefix + p.currentName)
+            )
         }
 
         /*
          * 补元信息阶段也要给状态。
          *
-         * 目录扫完（126/126）之后还要拉一批 TMDB 详情，这段如果
-         * 不报状态，界面就停在满进度条上不动 —— 用户以为卡死。
-         * 复用 Scanning 并把总数/已完成设成元信息的量，文案说清楚。
+         * 目录扫完之后还要拉一批 TMDB 详情，这段如果不报状态，
+         * 界面就停在满进度条上不动 —— 用户以为卡死。
          */
         fillMissingMeta { done, total ->
             _state.value = State.Scanning(
                 LibraryScanner.Progress(
                     scanned = done,
                     total = total,
-                    currentName = "正在补海报与简介…",
+                    currentName = prefix + "正在补海报与简介…",
                     matched = 0,
                 )
             )
         }
 
-        val works = countWorks()
-        _state.value = State.Done(
-            mode = ScrapeMode.NATIVE,
-            dirs = result.scanned,
-            works = works,
-            message = if (result.cancelled) "已取消" else "扫描完成：${result.scanned} 个目录，识别出 $works 部",
-        )
+        return OneResult(result.scanned, result.cancelled)
     }
 
-    private suspend fun runAi() {
+    private suspend fun runAi(prefix: String = ""): OneResult {
         val svc = components.serviceOrNull() ?: run {
             _state.value = State.Failed("还没配置 TMDB 凭证")
-            return
+            return OneResult(0, false)
         }
         val tmdb = components.tmdb ?: run {
             _state.value = State.Failed("AI 刮削需要 TMDB 凭证")
-            return
+            return OneResult(0, false)
         }
         val aiConfig = AiConfig(components.app)
         if (!aiConfig.isReady) {
             _state.value = State.Failed("还没配置 AI，去设置里填一下")
-            return
+            return OneResult(0, false)
         }
 
         /*
@@ -296,7 +360,9 @@ class ScrapeRunner(
             rootFid = effectiveRootFid,
             rootName = effectiveRootName,
         )
-        scanner.scanAll { p -> _state.value = State.Scanning(p) }
+        scanner.scanAll { p ->
+            _state.value = State.Scanning(p.copy(currentName = prefix + p.currentName))
+        }
 
         val nativeCount = countWorks()
 
@@ -328,7 +394,7 @@ class ScrapeRunner(
          */
         fillMissingMeta { done, total ->
             _state.value = State.Scanning(
-                LibraryScanner.Progress(done, total, "正在补海报与简介…", 0)
+                LibraryScanner.Progress(done, total, prefix + "正在补海报与简介…", 0)
             )
         }
 
@@ -348,6 +414,7 @@ class ScrapeRunner(
         } else {
             _state.value = State.Proposing(outcome.proposals, nativeCount)
         }
+        return OneResult(0, false)
     }
 
     /**

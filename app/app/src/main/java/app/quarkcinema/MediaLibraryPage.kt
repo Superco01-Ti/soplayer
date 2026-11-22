@@ -118,13 +118,13 @@ fun MediaLibraryPage(
     var showModeSheet by remember { mutableStateOf(false) }
 
     /*
-     * 刮削目标源。开放式开发：刮削器不写死夸克，
-     * 用户可以从账号页配置的所有源里挑一个来全库扫描。
+     * 参与刮削的全部源。
+     *
+     * 开放式开发：刮削器不写死夸克。而且**一次全扫**而不是让用户挑
+     * 一个 —— 同一部剧在夸克和 WebDAV 下其实是同一批文件，
+     * 分源扫会拿到不同步的增量快照，集数对不上（真机踩过）。
      */
     val sources = remember(refreshTick) { registry.all() }
-    var selectedSourceId by remember { mutableStateOf(SourceRegistry.QUARK_ID) }
-    var showSourceSheet by remember { mutableStateOf(false) }
-    val selectedSource = sources.firstOrNull { it.id == selectedSourceId }
 
     /**
      * 从 ScrapeRunner 的状态推导出 UI 需要的几个布尔/数值。
@@ -239,15 +239,24 @@ fun MediaLibraryPage(
      */
     fun startScan() {
         /*
-         * 外部源强制原生扫描：AI 阶段依赖 DriveIndex 映射表，
-         * 而外部源没有本地映射表（DriveSync 跳过），AI 会空转。
-         * 夸克保留用户选择。
+         * 一次刮全部源（Master 定调）。
+         *
+         * ## 为什么不再让用户选「扫哪个源」
+         *
+         * 夸克和 WebDAV 常指向同一个网盘，分两次扫会让同一部剧
+         * 拿到两份不同的增量快照 —— 真机上表现为「同一部剧
+         * 夸克 21 集、WebDAV 56 集」，看着像两个数据源打架。
+         *
+         * 一次全刮 = 所有源对齐到同一时刻的真实结构，结果是单一事实。
+         *
+         * ## 模式
+         *
+         * AI 阶段依赖 DriveIndex（夸克专属映射表），所以只要列表里
+         * 有外部源就整体走原生 —— 混着跑没有意义，AI 对它们空转。
          */
-        val runMode = if (selectedSourceId == SourceRegistry.QUARK_ID) {
-            mode
-        } else {
-            ScrapeMode.NATIVE
-        }
+        val targets: List<MediaSource?> = registry.all().map { it as MediaSource? }
+        val hasExternal = targets.any { it?.id != SourceRegistry.QUARK_ID }
+        val runMode = if (hasExternal) ScrapeMode.NATIVE else mode
         ScrapeMode.save(appContext, runMode)
 
         /*
@@ -256,7 +265,7 @@ fun MediaLibraryPage(
          */
         viewModel.bindScrapeRunner { fid -> quark.listDrive(cookie, fid) }
 
-        runner.start(runMode, selectedSource)
+        runner.start(runMode, targets)
     }
 
     Column(
@@ -376,8 +385,6 @@ fun MediaLibraryPage(
                 current = mode,
                 colors = colors,
                 sources = sources,
-                currentSourceId = selectedSourceId,
-                onPickSource = { selectedSourceId = it },
                 /*
                  * 只记选择，不启动。
                  *
@@ -912,8 +919,6 @@ private fun ScrapeModeSheet(
     current: ScrapeMode,
     colors: AppColors,
     sources: List<MediaSource>,
-    currentSourceId: String,
-    onPickSource: (String) -> Unit,
     onPick: (ScrapeMode) -> Unit,
     onStart: () -> Unit,
     onDismiss: () -> Unit,
@@ -989,41 +994,55 @@ private fun ScrapeModeSheet(
                 }
             }
 
-            // ------------------------------------------------ 源选择
+            // ------------------------------------------------ 扫描范围
             Spacer(Modifier.height(10.dp))
-            Text("扫哪个源", color = colors.textMain, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(4.dp))
             Text(
-                "外部源用规则识别；AI 合并依赖网盘映射表，只对夸克有效",
-                color = colors.textDim, fontSize = 10.sp,
+                "扫描范围",
+                color = colors.textMain,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(4.dp))
+            /*
+             * 不再给「扫哪个源」的选择器。
+             *
+             * 用户的心智是「把我所有东西都扫一遍」，不是「先挑一个源」。
+             * 而分源扫的副作用很实际：同一部剧在不同源下的增量快照
+             * 不同步，集数会对不上。一次全刮才是单一事实。
+             *
+             * 这里只**说明**会扫哪些源，不给选择。
+             */
+            Text(
+                text = if (sources.isEmpty()) {
+                    "没有可扫描的源"
+                } else {
+                    "全部 ${sources.size} 个源（一次扫完，结果对齐）"
+                },
+                color = colors.textDim,
+                fontSize = 10.sp,
             )
             Spacer(Modifier.height(8.dp))
             sources.forEach { src ->
-                val on = src.id == currentSourceId
+                val kindLabel = when (src.kind) {
+                    MediaSource.Kind.QUARK -> "夸克"
+                    MediaSource.Kind.WEBDAV -> "WebDAV"
+                    MediaSource.Kind.SMB -> "SMB"
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 8.dp)
-                        .background(
-                            if (on) colors.accent.copy(alpha = 0.10f) else colors.surfaceHigh,
-                            RoundedCornerShape(12.dp),
-                        )
-                        .clickable { onPickSource(src.id) }
-                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                        .padding(bottom = 6.dp)
+                        .background(colors.surfaceHigh, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val kindLabel = when (src.kind) {
-                        MediaSource.Kind.QUARK -> "夸克"
-                        MediaSource.Kind.WEBDAV -> "WebDAV"
-                        MediaSource.Kind.SMB -> "SMB"
-                    }
                     Text(
                         text = "$kindLabel · ${src.displayName}",
-                        color = if (on) colors.accent else colors.textMain,
-                        fontSize = 13.sp,
+                        color = colors.textMain,
+                        fontSize = 12.sp,
                         modifier = Modifier.weight(1f),
                     )
-                    if (on) Text("当前", color = colors.accent, fontSize = 9.sp)
+                    Text("参与扫描", color = colors.accent, fontSize = 9.sp)
                 }
             }
 

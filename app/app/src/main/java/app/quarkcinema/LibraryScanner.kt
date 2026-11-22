@@ -181,11 +181,16 @@ class LibraryScanner(
                                             dirHint = name,
                                         )
                                     }
-                                val deep = if (fs.isEmpty()) {
-                                    MediaTreeWalker.collect(fid) { f -> listDir(f) }
-                                } else fs
+                                /*
+                                 * 本层文件 + 所有子目录文件，合并去重。
+                                 *
+                                 * 不能「本层有文件就不往下」—— 混装目录
+                                 * 会把子目录里几十集全丢掉（见下方主路径的说明）。
+                                 */
+                                val deep = (fs + MediaTreeWalker.collect(fid) { f -> listDir(f) })
+                                    .distinctBy { it.fid }
                                 android.util.Log.i(
-                                    "Scrape", "补集分配 [$name] 直取=${fs.size} 深取=${deep.size}"
+                                    "Scrape", "补集分配 [$name] 本层=${fs.size} 合计=${deep.size}"
                                 )
                                 if (deep.isNotEmpty()) {
                                     val eps = scrape.assignEpisodes(deep, 1)
@@ -235,24 +240,40 @@ class LibraryScanner(
                     }
 
                     /*
-                     * 目录里没直接文件时往下找一层。
+                     * 往下收子目录里的文件，并**与本层文件合并**。
                      *
-                     * 真实结构：`剧名/4K SDR/01.mkv`。这一层全是子目录，
-                     * 直接判「没有文件」会漏掉整部剧。
+                     * ## 为什么不能「本层有文件就不往下」（真机 bug）
+                     *
+                     * 早先写的是 `if (files.isEmpty()) walker(...) else files`。
+                     * 真实结构常是混装：
+                     *
+                     * ```
+                     * 伟大的长征/
+                     *   4K SDR/            190 个文件   ← 子目录
+                     *   4K HDR 高码率/      148 个文件   ← 子目录
+                     *   （本层无文件）
+                     * ```
+                     *
+                     * 这种能走 walker。但只要本层**有任何一个散装文件**，
+                     * 就再也不往下看 —— 子目录里几十集全丢。
+                     *
+                     * 现在无条件合并：本层文件 + 所有子目录里的文件。
                      */
-                    val deepFiles = if (files.isEmpty()) {
-                        try {
-                            MediaTreeWalker.collect(fid) { f -> listDir(f) }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            emptyList()
-                        }
-                    } else {
+                    val deepFiles = try {
+                        files + MediaTreeWalker.collect(fid) { f -> listDir(f) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
                         files
                     }
 
-                    if (deepFiles.isEmpty()) {
+                    /*
+                     * 去重：walker 从 rootFid 开始也会列到本层，
+                     * 本层文件可能被收两遍。
+                     */
+                    val deduped = deepFiles.distinctBy { it.fid }
+
+                    if (deduped.isEmpty()) {
                         skip.incrementAndGet()
                         done.incrementAndGet()
                         return@withPermit
@@ -261,7 +282,7 @@ class LibraryScanner(
                     val outcome = try {
                         scrape.scrapeDirectory(
                             ScrapeService.DirInput(
-                                fid = fid, name = name, files = deepFiles,
+                                fid = fid, name = name, files = deduped,
                                 sourceId = sourceId,
                             ),
                         )

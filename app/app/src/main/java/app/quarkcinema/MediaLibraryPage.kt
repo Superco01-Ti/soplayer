@@ -161,6 +161,26 @@ fun MediaLibraryPage(
     }
 
     /*
+     * 刮削完成后重聚合。
+     *
+     * ## 为什么必须单独挂一个 effect（真机 bug）
+     *
+     * 下面那个 `LaunchedEffect(refreshTick)` 只在**进页面/手动刷新**时跑，
+     * 它读到的 `bindings` 是那一刻的快照。而刮削是在它之后才把新绑定
+     * 写进 `ScrapeStore` 的 —— 于是「刚刮出来的片」不会出现在海报墙上，
+     * 用户以为识别失败了（真机案例：`余红旧事（2026）` 绑定和元信息
+     * 都写好了，墙上却没有）。
+     *
+     * 用 `runnerState` 做 key：每识别出一部，`scanAll` 会回调进度，
+     * state 变化 → 这里重聚合 → 海报实时冒出来。
+     */
+    LaunchedEffect(runnerState) {
+        if (runnerState is ScrapeRunner.State.Scanning || catalog != null) {
+            rebuild()
+        }
+    }
+
+    /*
      * 加载聚合结果。
      *
      * 分两步：

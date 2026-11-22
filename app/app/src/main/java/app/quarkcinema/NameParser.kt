@@ -517,8 +517,8 @@ object NameParser {
          * 而且这种情况远少于「网站文件名」的规模。
          */
         val m = Regex(
-            """(?:^|[\s._(\[]|(?<=[\u4e00-\u9fff]))((?:19|20)\d{2})""" +
-                """(?=$|[\s._)\].]|(?=[\u4e00-\u9fff]))"""
+            """(?:^|[\s._(\[（]|(?<=[\u4e00-\u9fff]))((?:19|20)\d{2})""" +
+                """(?=$|[\s._)\]）]|(?=[\u4e00-\u9fff]))"""
         ).find(s) ?: return s to null
 
         val group = m.groups[1] ?: return s to null

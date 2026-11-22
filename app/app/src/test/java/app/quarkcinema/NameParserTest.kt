@@ -34,6 +34,30 @@ class NameParserTest {
         assertNull("目录名没有集号", r.episode)
     }
 
+    /*
+     * 全角括号包年份（真机漏识别）。
+     *
+     * `余红旧事（2026）` 在网盘里真实存在，却一直刮不出来：
+     * 年份正则的**后边界**只认 ASCII 的 `)` `]`，全角 `）`(U+FF09)
+     * 不在集合里 → 年份提不出来 → 候选名带着「（2026）」整串去搜
+     * TMDB，搜不到，整部剧消失。
+     */
+    @Test
+    fun `全角括号年份 必须剥掉并让片名干净`() {
+        val r = NameParser.parseDir("余红旧事（2026）")
+        assertEquals("余红旧事", r.primary)
+        assertEquals(2026, r.year)
+    }
+
+    @Test
+    fun `全角括号年份 单集文件同样剥干净`() {
+        val r = NameParser.parseFile(
+            "余红旧事（2026）/S01E01.2026.2160p.EDR.60fps.WEB-DL.H265.10bit.DDP5.1-xinghanWEB.mp4",
+        )
+        assertEquals(2026, r.year)
+        assertTrue("片名不应含全角括号年份残留：${r.primary}", r.primary?.contains("（") != true)
+    }
+
     @Test
     fun `样本1 英文剧单集 - 季集标记后的单集标题必须丢弃`() {
         val r = NameParser.parseFile(

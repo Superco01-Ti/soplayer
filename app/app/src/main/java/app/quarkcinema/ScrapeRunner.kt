@@ -5,10 +5,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 /**
  * 刮削执行器：让刮削不依赖前台。
@@ -234,7 +239,23 @@ class ScrapeRunner(
             _state.value = State.Scanning(p)
         }
 
-        fillMissingMeta()
+        /*
+         * 补元信息阶段也要给状态。
+         *
+         * 目录扫完（126/126）之后还要拉一批 TMDB 详情，这段如果
+         * 不报状态，界面就停在满进度条上不动 —— 用户以为卡死。
+         * 复用 Scanning 并把总数/已完成设成元信息的量，文案说清楚。
+         */
+        fillMissingMeta { done, total ->
+            _state.value = State.Scanning(
+                LibraryScanner.Progress(
+                    scanned = done,
+                    total = total,
+                    currentName = "正在补海报与简介…",
+                    matched = 0,
+                )
+            )
+        }
 
         val works = countWorks()
         _state.value = State.Done(
@@ -305,7 +326,11 @@ class ScrapeRunner(
          * 放在 AI 之后 —— AI 可能新增条目，那时再统一拉海报，
          * 比跑两次省额度。
          */
-        fillMissingMeta()
+        fillMissingMeta { done, total ->
+            _state.value = State.Scanning(
+                LibraryScanner.Progress(done, total, "正在补海报与简介…", 0)
+            )
+        }
 
         val works = countWorks()
 
@@ -365,25 +390,61 @@ class ScrapeRunner(
     /**
      * 补齐缺的元信息（海报、简介）。
      *
-     * 每补一条不做额外通知 —— 海报会在下次重聚合时出现，
-     * 由 UI 侧监听数据变化刷新。
+     * ## 为什么必须并发（真机「卡在最后」的根因）
+     *
+     * 早先是 `for` 串行逐条拉 TMDB 详情。21 部作品 = 21 次串行往返，
+     * 每次几百毫秒到数秒 —— 而这段跑在 `State.Done` **之前**，
+     * 于是用户看到进度条停在 126/126 不动，像是卡死了。
+     *
+     * 现在用 [META_CONCURRENCY] 路并发（与扫描同量级，避免 TMDB 限流），
+     * 21 部从「20~40 秒」压到「5~10 秒」。
+     *
+     * 仍然逐条 `putMeta`，失败单条不影响其他。
+     *
+     * @param onProgress 每补完一条回调（done, total），供上层显示真实阶段
      */
-    private suspend fun fillMissingMeta() {
+    private suspend fun fillMissingMeta(
+        onProgress: suspend (done: Int, total: Int) -> Unit = { _, _ -> },
+    ) {
         val bindings = components.store.allSeries()
         val files = components.store.allFiles()
         val missing = components.library.missingMeta(bindings, files)
         if (missing.isEmpty()) return
 
-        for ((tmdbId, mediaType) in missing) {
-            try {
-                val detail = components.tmdb?.detail(tmdbId, mediaType) ?: continue
-                components.library.putMeta(MediaLibrary.metaOf(detail))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // 单条失败不中断
-                android.util.Log.w("Scrape", "补元信息 $tmdbId 失败：${e.message}")
-            }
+        val tmdb = components.tmdb ?: return
+        val done = java.util.concurrent.atomic.AtomicInteger(0)
+        val total = missing.size
+        val gate = Semaphore(META_CONCURRENCY)
+
+        coroutineScope {
+            missing.map { (tmdbId, mediaType) ->
+                async(Dispatchers.IO) {
+                    gate.withPermit {
+                        try {
+                            val detail = tmdb.detail(tmdbId, mediaType)
+                            if (detail != null) {
+                                components.library.putMeta(MediaLibrary.metaOf(detail))
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // 单条失败不中断
+                            android.util.Log.w("Scrape", "补元信息 $tmdbId 失败：${e.message}")
+                        }
+                        onProgress(done.incrementAndGet(), total)
+                    }
+                }
+            }.awaitAll()
         }
+    }
+
+    private companion object {
+        /**
+         * 补元信息的并发度。
+         *
+         * 和扫描同为 4 路：TMDB 免费额度对突发请求不友好，
+         * 开太大容易被限流；4 路已能把串行的 20~40 秒压到 10 秒内。
+         */
+        const val META_CONCURRENCY = 4
     }
 }

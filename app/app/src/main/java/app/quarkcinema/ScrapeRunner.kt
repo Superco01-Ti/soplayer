@@ -141,7 +141,7 @@ class ScrapeRunner(
             _state.value = State.Done(
                 mode = ScrapeMode.AI,
                 dirs = 0,
-                works = components.store.allSeries().size + components.store.allFiles().size,
+                works = countWorks(),
                 message = "已应用 ${s.proposals.size} 组",
             )
         }
@@ -199,7 +199,7 @@ class ScrapeRunner(
 
         fillMissingMeta()
 
-        val works = components.store.allSeries().size + components.store.allFiles().size
+        val works = countWorks()
         _state.value = State.Done(
             mode = ScrapeMode.NATIVE,
             dirs = result.scanned,
@@ -237,7 +237,7 @@ class ScrapeRunner(
         )
         scanner.scanAll { p -> _state.value = State.Scanning(p) }
 
-        val nativeCount = components.store.allSeries().size + components.store.allFiles().size
+        val nativeCount = countWorks()
 
         /*
          * ② AI 补充。
@@ -267,7 +267,7 @@ class ScrapeRunner(
          */
         fillMissingMeta()
 
-        val works = components.store.allSeries().size + components.store.allFiles().size
+        val works = countWorks()
 
         if (outcome.proposals.isEmpty()) {
             _state.value = State.Done(
@@ -283,6 +283,43 @@ class ScrapeRunner(
         } else {
             _state.value = State.Proposing(outcome.proposals, nativeCount)
         }
+    }
+
+    /**
+     * 统计识别出多少**部作品**。
+     *
+     * ## 为什么不能直接数绑定条数（真机 bug）
+     *
+     * 早先写的是：
+     * ```
+     * allSeries().size + allFiles().size
+     * ```
+     * 那是**绑定条目数**，不是作品数。真机出现过：
+     *
+     * | | 条目数 | 实际作品数 |
+     * |---|---|---|
+     * | 目录绑定 | 7 | 5 |
+     * | 文件绑定 | 19 | 8 |
+     * | **合计** | **26** | **13** |
+     *
+     * 多算的原因是同一部剧的多个版本/多集各算一条：
+     * 流氓读书会 3 集、奥特银河格斗 7 集、偷窥者 2 个版本 ——
+     * 每条都算一部，数字直接虚高两倍。
+     *
+     * 用户看到的「识别出 26 部」和自己的感知不符（明明只有十几部剧），
+     * 会以为识别错乱了。
+     *
+     * ## 正确口径
+     *
+     * 走 `buildCatalog` —— 它按 `tmdbId` 聚合，同一部剧的多个
+     * 来源合并成一个作品。这才是用户眼里的「部数」。
+     */
+    private fun countWorks(): Int {
+        val catalog = components.library.buildCatalog(
+            bindings = components.store.allSeries(),
+            files = components.store.allFiles(),
+        )
+        return catalog.total
     }
 
     /**

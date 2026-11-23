@@ -117,6 +117,17 @@ class ScrapeComponents(context: Context) {
     }
 
     /**
+     * 缩略图本地缓存。
+     *
+     * 落在 App 私有目录（不进相册），按 fid 存 WebP。
+     * 为什么不存 CDN 地址：那个地址带 auth_key，约 3 小时过期，
+     * 存下来三小时后就是一片裂图。见 [ThumbStore] 类注释。
+     */
+    val thumbs: ThumbStore by lazy {
+        ThumbStore.underFiles(app.filesDir)
+    }
+
+    /**
      * 造一个刮削服务；没凭证或没客户端时返回 null。
      *
      * 每次调用都新建 Service 是刻意的 —— 它本身无状态

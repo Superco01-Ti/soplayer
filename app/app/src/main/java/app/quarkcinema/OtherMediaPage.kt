@@ -35,6 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import java.io.File
 
 /**
  * 「其他」视频分页。
@@ -62,6 +63,15 @@ fun OtherMediaPage(
     components: ScrapeComponents,
     /** 列目录。传 null 表示没有列目录能力（只显示顶层）。 */
     listDir: (suspend (String) -> List<DriveEntry>)?,
+    /**
+     * 取一张缩略图（网络）。返回 WebP 字节。
+     *
+     * 传 null = 没有取图能力，全部用占位图。
+     *
+     * 这份实现**只负责网络**：拿字节、存本地由这里管，
+     * 命中缓存根本不调它。
+     */
+    fetchThumb: (suspend (fid: String) -> ByteArray?)? = null,
     onBack: () -> Unit,
     /** 播一个具体视频。 */
     onPlay: (fid: String, name: String, sourceId: String) -> Unit,
@@ -87,6 +97,14 @@ fun OtherMediaPage(
     var correcting by remember { mutableStateOf<OtherMediaStore.Item?>(null) }
     /** 纠错成功后的刷新计数。 */
     var refreshTick by remember { mutableStateOf(0) }
+
+    /*
+     * 缩略图加载状态。
+     *
+     * key = fid，value = 本地文件。只存"已经下载好"的 ——
+     * 没下载的不在这里，UI 直接显示占位。
+     */
+    var thumbState by remember { mutableStateOf<Map<String, File>>(emptyMap()) }
 
     val currentDir = dirStack.lastOrNull()
     val topItems = remember(dirStack, refreshTick) { components.otherMedia.all() }
@@ -127,6 +145,93 @@ fun OtherMediaPage(
             entries = emptyList()
         } finally {
             loading = false
+        }
+
+        /*
+         * 目录内的视频也要缩略图（真机反馈：点进去后全是占位字母）。
+         *
+         * 这些不是「其他」条目，是网盘里的具体文件，所以不在
+         * topItems 里 —— 之前那次预取完全没覆盖它们。
+         *
+         * 和顶层共用同一个 ThumbStore（key 都是 fid），
+         * 所以从目录里看过的图，回到顶层同样命中缓存。
+         */
+        val fetch = fetchThumb ?: return@LaunchedEffect
+        val thumbs = components.thumbs
+
+        // 先显示已有缓存
+        val init = HashMap<String, File>()
+        for (e in entries) {
+            if (thumbs.has(e.fid)) init[e.fid] = thumbs.fileOf(e.fid)
+        }
+        if (init.isNotEmpty()) thumbState = thumbState + init
+
+        for (e in entries) {
+            if (thumbs.has(e.fid)) continue
+            try {
+                val bytes = fetch(e.fid) ?: continue
+                if (thumbs.save(e.fid, bytes)) {
+                    thumbState = thumbState + (e.fid to thumbs.fileOf(e.fid))
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (ex: Exception) {
+                // 单张失败不影响别的
+            }
+        }
+    }
+
+    /*
+     * 预取缩略图。
+     *
+     * ## 为什么预取而不是"格子用到才拉"（LazyGrid 的坑）
+     *
+     * LazyGrid 会反复重组，格子滚出屏幕再滚回来就重新触发加载。
+     * 而一张缩略图要走「302 拿 CDN 地址 + 下载字节」两步网络 ——
+     * 反复触发会把流量和配额都烧掉，用户还看到图在闪。
+     *
+     * 这里一进页面把缺的一次性拉完（已有缓存直接跳过），
+     * 拉完塞进 thumbState，格子只做**本地文件**加载：零网络、零闪动。
+     *
+     * 并发 3：夸克对突发请求不友好；本来就是后台任务，
+     * 用户先看到占位图，图一张张补上。
+     */
+    LaunchedEffect(refreshTick, topItems.size) {
+        val fetch = fetchThumb ?: return@LaunchedEffect
+        val thumbs = components.thumbs
+
+        // 先显示已有缓存，不等网络
+        val initial = HashMap<String, File>()
+        for (it in topItems) {
+            if (thumbs.has(it.fid)) initial[it.fid] = thumbs.fileOf(it.fid)
+        }
+        if (initial.isNotEmpty()) thumbState = initial
+
+        val missing = topItems.filter { !thumbs.has(it.fid) }
+        if (missing.isEmpty()) return@LaunchedEffect
+
+        /*
+         * 逐张拉（不并发）。
+         *
+         * 一开始想开 3 路并发，但在 Compose 的 LaunchedEffect 里
+         * 用 async 需要显式作用域，代码反而绕；而实际场景里
+         * 「其他视频」通常只有个位数条目，串行几秒就拉完了，
+         * 用户看占位图一张张变图，体感没差别。
+         *
+         * 真到几十张时再引入并发 —— 那时也应该是后台任务，
+         * 不该占着这个页面的 effect。
+         */
+        for (item in missing) {
+            try {
+                val bytes = fetch(item.fid) ?: continue
+                if (thumbs.save(item.fid, bytes)) {
+                    thumbState = thumbState + (item.fid to thumbs.fileOf(item.fid))
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 单张失败不影响别的，格子保持占位图
+            }
         }
     }
 
@@ -192,6 +297,7 @@ fun OtherMediaPage(
             TopLevelGrid(
                 items = topItems,
                 colors = colors,
+                thumbState = thumbState,
                 onOpenDir = { item -> dirStack = dirStack + item },
                 onPlayFile = { item -> onPlay(item.fid, item.name, item.sourceId) },
                 onLongPress = { item -> correcting = item },
@@ -200,6 +306,7 @@ fun OtherMediaPage(
             DirContentGrid(
                 entries = entries,
                 colors = colors,
+                thumbState = thumbState,
                 onPlay = { e -> onPlay(e.fid, e.name, currentDir.sourceId) },
             )
         }
@@ -227,6 +334,8 @@ fun OtherMediaPage(
 private fun TopLevelGrid(
     items: List<OtherMediaStore.Item>,
     colors: AppColors,
+    /** fid → 已缓存的本地缩略图文件。没有就显示占位。 */
+    thumbState: Map<String, File>,
     onOpenDir: (OtherMediaStore.Item) -> Unit,
     onPlayFile: (OtherMediaStore.Item) -> Unit,
     onLongPress: (OtherMediaStore.Item) -> Unit,
@@ -256,7 +365,7 @@ private fun TopLevelGrid(
         items(items, key = { it.fid }) { item ->
             OtherCell(
                 name = item.name,
-                thumbnail = item.thumbnail,
+                thumbnail = thumbState[item.fid],
                 isDir = item.isDir,
                 colors = colors,
                 onClick = {
@@ -275,6 +384,8 @@ private fun TopLevelGrid(
 private fun DirContentGrid(
     entries: List<DriveEntry>,
     colors: AppColors,
+    /** fid → 已缓存的本地缩略图文件。和顶层共用同一个缓存。 */
+    thumbState: Map<String, File>,
     onPlay: (DriveEntry) -> Unit,
 ) {
     if (entries.isEmpty()) {
@@ -293,7 +404,7 @@ private fun DirContentGrid(
         items(entries, key = { it.fid }) { e ->
             OtherCell(
                 name = e.name,
-                thumbnail = null,
+                thumbnail = thumbState[e.fid],
                 isDir = false,
                 colors = colors,
                 onClick = { onPlay(e) },
@@ -308,7 +419,8 @@ private fun DirContentGrid(
 @Composable
 private fun OtherCell(
     name: String,
-    thumbnail: String?,
+    /** 本地缓存的缩略图文件。null = 没有缓存，显示占位。 */
+    thumbnail: File?,
     isDir: Boolean,
     colors: AppColors,
     onClick: () -> Unit,
@@ -338,8 +450,7 @@ private fun OtherCell(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
-            } else {
-                /*
+            } else {                /*
                  * 没有缩略图 → 首字占位。
                  *
                  * 用首字而不是灰块：用户能立刻认出是哪个文件，

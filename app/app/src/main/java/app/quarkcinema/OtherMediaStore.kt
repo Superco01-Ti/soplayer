@@ -32,13 +32,24 @@ class OtherMediaStore(private val dir: File) {
     /**
      * 一条「其他」视频记录。
      *
+     * ## 为什么这里不存缩略图路径
+     *
+     * 缩略图按 fid 存在 [ThumbStore] 里，文件名就是 `<fid>.webp` ——
+     * 路径能算出来，没必要在数据库里再存一份。
+     *
+     * 存了反而有两个坑：
+     * · 两份数据可能不一致（文件被清、记录还在）
+     * · 早期版本存的是 CDN URL，那个带 auth_key、约 3 小时过期，
+     *   三小时后整页裂图（这是真机验证过的事实）
+     *
+     * 用 `components.thumbs.has(fid)` 判存在，`fileOf(fid)` 取路径。
+     *
      * @param fid 网盘 fid。文件就是文件 id，目录就是目录 id
      * @param name 文件名或目录名，列表上直接显示
      * @param parentFid 父目录 fid。播放/列目录要用
      * @param sourceId 来自哪个源（quark / webdav:1 / smb:1）
      * @param isDir 是目录（一整个文件夹的非影视）还是单个文件
      * @param size 字节数。目录为 0
-     * @param thumbnail 缩略图 URL。拿不到时 null，界面用占位图
      */
     data class Item(
         val fid: String,
@@ -47,7 +58,6 @@ class OtherMediaStore(private val dir: File) {
         val sourceId: String = SourceRegistry.QUARK_ID,
         val isDir: Boolean = false,
         val size: Long = 0L,
-        val thumbnail: String? = null,
         val addedAt: Long = 0L,
     )
 
@@ -73,7 +83,6 @@ class OtherMediaStore(private val dir: File) {
                     sourceId = o.optString("sourceId", SourceRegistry.QUARK_ID),
                     isDir = o.optBoolean("isDir", false),
                     size = o.optLong("size", 0L),
-                    thumbnail = o.optString("thumbnail").takeIf { it.isNotBlank() },
                     addedAt = o.optLong("addedAt", 0L),
                 )
             }
@@ -95,7 +104,6 @@ class OtherMediaStore(private val dir: File) {
                         .put("sourceId", it.sourceId)
                         .put("isDir", it.isDir)
                         .put("size", it.size)
-                        .put("thumbnail", it.thumbnail ?: "")
                         .put("addedAt", it.addedAt),
                 )
             }

@@ -1347,6 +1347,149 @@ class QuarkApi(
             }
         }
 
+    /**
+     * 下载一个视频的缩略图字节。
+     *
+     * ## 三步链路（真机实测，见 docs/分类细化设计.md）
+     *
+     * ```
+     * GET /file/video/thumbnail?fid=xxx   带 __puus
+     *   → 302 Location: https://thumb-c-zb.drive.quark.cn/...?auth_key=...
+     *   → 那个 CDN 地址**不带任何凭证**也返回 200 + image/webp
+     * ```
+     *
+     * ## 为什么必须先有 __puus（踩了很久的坑）
+     *
+     * 不带它时这个接口固定返回：
+     *
+     * ```
+     * 401 {"code":31001,"message":"require login [auth miss]"}
+     * ```
+     *
+     * 而同一个 cookie 下 `/file/sort` 是 200 —— 所以不是 cookie 过期。
+     *
+     * 真相来自 AList 的 PR#9596：`__puus` 约 3 小时过期，
+     * 且**夸克只在请求不带它时才重新签发**。所以只要手上没有
+     * `__puus`，服务端就会在任意 API 的响应头里 `Set-Cookie` 发一个。
+     * 拿到后整个缩略图链路才通。
+     *
+     * @return WebP 字节；任何一步失败返回 null（调用方回退占位图）
+     */
+    suspend fun fetchThumbnail(
+        cookie: String,
+        fid: String,
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        try {
+            val ck = cookieWithPuus(cookie)
+            val url = "$API_BASE/file/video/thumbnail?fid=$fid"
+
+            /*
+             * 手动跟随重定向：OkHttp 默认会跟，但我们需要在跟之前
+             * 拿一次 Set-Cookie（有些跳转本身也会刷新 __puus），
+             * 而且 CDN 那一步不需要带 cookie —— 带着反而多泄露一次登录态。
+             */
+            val req = Request.Builder().url(url).headers(baseHeaders(ck)).build()
+
+            client.newCall(req).execute().use { resp ->
+                capturePuus(resp)
+
+                val target = when (resp.code) {
+                    in 300..399 -> resp.header("Location")
+                    200 -> null      // 直接给字节了（少见，但别当错）
+                    else -> null
+                }
+
+                // 情况 A：直接返回图片字节
+                if (target == null && resp.isSuccessful) {
+                    val ct = resp.header("Content-Type").orEmpty()
+                    if (ct.startsWith("image/")) {
+                        return@use resp.body?.bytes()
+                    }
+                    // 不是图片 → 大概率是 401 JSON，走失败路径
+                    return@use null
+                }
+
+                if (target == null) {
+                    Log.w("Quark", "缩略图失败 HTTP ${resp.code} fid=$fid")
+                    return@use null
+                }
+
+                // 情况 B：302 → CDN。**这一步不带 cookie**
+                val cdnReq = Request.Builder().url(target)
+                    .header("user-agent", USER_AGENT)
+                    .build()
+                client.newCall(cdnReq).execute().use { img ->
+                    if (!img.isSuccessful) {
+                        Log.w("Quark", "缩略图 CDN 失败 HTTP ${img.code} fid=$fid")
+                        return@use null
+                    }
+                    img.body?.bytes()
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("Quark", "取缩略图异常 fid=$fid：${e.message}")
+            null
+        }
+    }
+
+    /*
+     * ────────────────────────────── __puus 管理 ──────────────────────────────
+     *
+     * 一个进程内缓存 + 一个「没有就去要」的补充动作。刻意不持久化到磁盘：
+     * 它 3 小时就过期，落盘的收益抵不上「磁盘里存着一份过期值、
+     * 而代码以为有效从而不去刷新」的风险。
+     */
+
+    @Volatile
+    private var cachedPuus: String? = null
+
+    /** 从响应头里捡 `__puus`（夸克只在不带它时下发）。 */
+    private fun capturePuus(resp: okhttp3.Response) {
+        try {
+            for (h in resp.headers.values("Set-Cookie")) {
+                val m = Regex("__puus=([^;\\s]+)").find(h) ?: continue
+                cachedPuus = m.groupValues[1]
+                return
+            }
+        } catch (e: Exception) {
+            // 拿不到就算了，不影响主流程
+        }
+    }
+
+    /**
+     * 拿到一个带 `__puus` 的 cookie。
+     *
+     * 有缓存就用缓存；没有就发一次最轻的请求让服务端下发。
+     * 用 `/config` 而不是 `/file/sort`：它不需要参数、不读用户数据。
+     */
+    private suspend fun cookieWithPuus(cookie: String): String {
+        val have = cachedPuus
+        if (have != null && "__puus=" in cookie) {
+            // cookie 里已经带了，别重复加
+            return cookie
+        }
+
+        if (have == null) {
+            try {
+                val req = Request.Builder()
+                    .url("$API_BASE/config?pr=ucpro&fr=pc")
+                    .headers(baseHeaders(cookie))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    capturePuus(resp)
+                }
+            } catch (e: Exception) {
+                Log.w("Quark", "取 __puus 失败：${e.message}")
+            }
+        }
+
+        val puus = cachedPuus ?: return cookie
+        if ("__puus=" in cookie) return cookie
+        return cookie.trimEnd(';', ' ') + "; __puus=" + puus
+    }
+
     private suspend fun driveJson(
         cookie: String,
         path: String,
@@ -1372,6 +1515,15 @@ class QuarkApi(
         }
 
         client.newCall(builder.build()).execute().use { response ->
+            /*
+             * 顺手捡 __puus。
+             *
+             * 夸克只在不带它时下发，所以正常业务请求（列目录、指纹）
+             * 天然就会触发 Set-Cookie —— 我们只要别把响应头丢掉，
+             * 缩略图那边就不用额外发一次"要 token"的请求。
+             */
+            capturePuus(response)
+
             val text = response.body?.string().orEmpty()
             try {
                 JSONObject(text)

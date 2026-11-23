@@ -104,6 +104,14 @@ class MainActivity : ComponentActivity() {
         PlayerConfig.load(this)
 
         /*
+         * 恢复「上次同步走了哪条路」。
+         *
+         * 开发者模式最常用的场景是「刚才刮削不对劲，打开看看」——
+         * 而那时往往已经重启过 App。不落盘的话这里只会显示「未运行」。
+         */
+        SyncTrace.attach(this)
+
+        /*
          * 开启免编译调参通道（仅 debug）。
          *
          *   adb shell am broadcast -a app.qc.config --es k subtitleScale --ef v 1.4
@@ -196,6 +204,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
      * registry 不持有 CookieStore，由这里注入取值方式。
      */
     remember(store) { registry.nicknameOf = { store.nickname } }
+
     val scope = rememberCoroutineScope()
 
     var busyText by remember { mutableStateOf<String?>(null) }
@@ -257,6 +266,45 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
         "看过的片段会缓存到本地，重看秒开"
     }    // 登录态变化要能触发重组，所以单独用一个版本号
     var sessionVersion by remember { mutableStateOf(0) }
+
+    /*
+     * 把源列表绑给 ViewModel / ScrapeRunner。
+     *
+     * ## 为什么放在 Activity 层而不是媒体库页
+     *
+     * 用户删掉一个源（比如移除 WebDAV）后，媒体库不该再显示它的内容 ——
+     * 绑定表里的 `webdav:1` 记录还留着（保留历史），但点进去源都没了。
+     *
+     * 如果绑定放在媒体库页里，只有进过那个页面才生效：用户删完源
+     * 直接回媒体库，看到的还是旧数据。放在这里，任何页面读到的
+     * 都是当前真实源列表。
+     */
+    LaunchedEffect(sessionVersion) {
+        viewModel.bindScrapeSources { registry.all() }
+    }
+
+    /*
+     * 调试服务在 Activity 层 attach。
+     *
+     * ## 为什么不放在开发者模式页
+     *
+     * 那个页面要手动进入才 attach —— 意味着「App 刚启动时
+     * 调不到接口」，而这恰恰是最需要观察的时候（启动即刮削）。
+     *
+     * 放在这里，只要用户在设置里开过开关，启动就自动监听。
+     */
+    LaunchedEffect(Unit) {
+        DevServerHolder.attach(
+            context,
+            DevHandlers(
+                context = context.applicationContext,
+                components = viewModel.scrape,
+                viewModel = viewModel,
+                quark = quark,
+                cookieOf = { store.cookie },
+            ),
+        )
+    }
 
     /**
      * 系统返回键的逐级回退。
@@ -624,6 +672,14 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             }
                         }
                     },
+                    onOpenDevMode = { viewModel.goDevMode() },
+                )
+
+                is Screen.DevMode -> DevModePage(
+                    viewModel = viewModel,
+                    quark = quark,
+                    cookieOf = { store.cookie },
+                    onBack = { viewModel.onBackPressed() },
                 )
 
                 is Screen.Files -> FilesPage(

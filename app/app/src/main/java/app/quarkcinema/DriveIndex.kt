@@ -74,8 +74,51 @@ class DriveIndex(
          * 三个真实目录的 fid —— 它们分散在网盘不同位置。
          */
         val members: List<String> = emptyList(),
-        /** 这个节点最后确认存在的时间。用于增量同步。 */
+        /**
+         * 这个节点最后一次被网盘确认存在的时刻（整轮同步的起始时间）。
+         *
+         * 用于判断「快照有多旧」（[lastSyncedAt]），**不参与指纹比对**。
+         * 指纹比对看 [fingerprintAt] 和 [items]。
+         */
         val syncedAt: Long = 0,
+        /**
+         * 网盘的 `updated_at` —— 增量扫描的**指纹字段**。
+         *
+         * ## 为什么不能拿 [syncedAt] 比（真机 bug）
+         *
+         * 早先把 `syncedAt`（本地同步时刻）和网盘的 `updatedAt` 比，
+         * 两个根本不是一个东西：
+         *
+         * ```
+         * syncedAt   = 1795377972554   本地写索引的时间
+         * updatedAt  = 1795367466115   网盘改文件的时间
+         * ```
+         *
+         * 永远不相等 → 每个目录每轮都被判「脏」→ 增量退化成全量。
+         * 真机表现：重列 854 个（等于全部目录），变动 1588 条全是假的。
+         *
+         * 必须存网盘自己给的值，下一轮才能和它比。
+         *
+         * 0 = 这个源不提供（WebDAV/SMB），或旧快照没存过。
+         */
+        val fingerprintAt: Long = 0,
+        /**
+         * 目录的直接子项数（网盘的 `include_items`）。
+         *
+         * ## 增量扫描的第二个判据
+         *
+         * `updated_at` 在**删除/移出**时不刷新，只有本字段会 −1。
+         * 两个一起比才不漏：
+         *
+         * | 操作 | updatedAt | itemCount |
+         * |---|---|---|
+         * | 新增/移入 | 刷新 | +1 |
+         * | 改名 | 刷新 | **不变** |
+         * | 删除/移出 | **不变** | −1 |
+         *
+         * -1 = 这个源不提供（WebDAV/SMB），或旧快照没存过。
+         */
+        val items: Int = -1,
     ) {
         /** 虚拟分组没有真实 fid，用这个当键。 */
         val key: String get() = if (kind == NodeKind.Group) "g:$name" else fid
@@ -117,6 +160,8 @@ class DriveIndex(
                         isMedia = o.optBoolean("isMedia", false),
                         members = members,
                         syncedAt = o.optLong("syncedAt", 0L),
+                        fingerprintAt = o.optLong("fingerprintAt", 0L),
+                        items = o.optInt("items", -1),
                     )
                     put(node)
                 }
@@ -145,6 +190,8 @@ class DriveIndex(
                     .put("size", n.size)
                     .put("isMedia", n.isMedia)
                     .put("syncedAt", n.syncedAt)
+                    .put("fingerprintAt", n.fingerprintAt)
+                    .put("items", n.items)
                 if (n.members.isNotEmpty()) {
                     o.put("members", JSONArray(n.members))
                 }
@@ -213,9 +260,54 @@ class DriveIndex(
                     size = e.size,
                     isMedia = e.isMedia,
                     syncedAt = syncedAt,
+                    fingerprintAt = e.updatedAt,
+                    items = e.itemCount,
                 )
             )
         }
+    }
+
+    /**
+     * 用一份**完整**的子项列表替换某目录的内容（会删掉不在列表里的）。
+     *
+     * ## 为什么需要它（增量扫描的必需项）
+     *
+     * [putReal] 只做「新增或覆盖」，**从不删除**。在增量场景里这会让
+     * 已删除的文件永远留在索引里 —— 表现是：网盘里删了一集，
+     * 媒体库照样显示、点进去播不了。
+     *
+     * 所以增量重列某个目录时用这个方法：新列表里没有的子项，
+     * 从索引里摘掉。
+     *
+     * ## 只摘「父节点是它」的子项
+     *
+     * 子项可能因为移动而换了父（`parentFid` 已经变了），
+     * 那种不该在这里删 —— 它在新父目录下会被重新收录。
+     *
+     * @return 被摘掉的 fid（调用方据此判断删除了什么）
+     */
+    fun replaceChildren(
+        parentFid: String,
+        entries: List<DriveEntry>,
+        syncedAt: Long,
+    ): List<String> {
+        ensureLoaded()
+        val keep = entries.map { it.fid }.toHashSet()
+        val removed = ArrayList<String>()
+
+        val oldKids = childrenOf[parentFid]?.toList().orEmpty()
+        for (oldFid in oldKids) {
+            if (oldFid in keep) continue
+            val node = nodes[oldFid] ?: continue
+            // 已经搬到别处了 → 不在这里删
+            if (node.parentFid != parentFid) continue
+            nodes.remove(oldFid)
+            removed.add(oldFid)
+        }
+        childrenOf[parentFid]?.removeAll(removed.toSet())
+
+        putReal(parentFid, entries, syncedAt)
+        return removed
     }
 
     // ============================================================ 虚拟分组
@@ -311,5 +403,197 @@ class DriveIndex(
             cur = nodes[cur.parentFid]
         }
         return "/" + parts.reversed().joinToString("/")
+    }
+
+    // ============================================================ 增量 diff
+
+    /**
+     * 一次结构变动。
+     *
+     * 按 **fid 为身份**比对 —— fid 是网盘给的稳定 id，
+     * 名字会变、位置会变，fid 不会。
+     */
+    sealed interface Change {
+        val fid: String
+        val path: String
+
+        /** 新增（新文件/新目录）。 */
+        data class Create(
+            override val fid: String,
+            override val path: String,
+            val isDir: Boolean,
+        ) : Change
+
+        /** 改名或移动（fid 不变、位置或名字变了）。 */
+        data class Rename(
+            override val fid: String,
+            override val path: String,
+            val oldPath: String,
+            val oldName: String,
+            val newName: String,
+        ) : Change
+
+        /** 删除或移出。 */
+        data class Remove(
+            override val fid: String,
+            override val path: String,
+            val isDir: Boolean,
+        ) : Change
+    }
+
+    /**
+     * 与本快照的另一份索引做 diff。
+     *
+     * ## 用途
+     *
+     * 增量扫描拿到新结构后，先和旧快照比一遍，就知道**哪些目录需要
+     * 重新搜 TMDB**（新增/改名的），哪些绑定要作废（删除的）。
+     * 这让 TMDB 请求数等于「变动数」而不是「目录总数」。
+     *
+     * ## 纯内存，可单测
+     *
+     * 不碰网络、不碰磁盘 —— 两边都是已经加载好的 [DriveIndex]。
+     * 测试形状照 `DriveIndexTest`。
+     *
+     * ## 只比真实节点
+     *
+     * 虚拟分组（[NodeKind.Group]）是我们自己算出来的派生数据，
+     * 不参与 diff —— 否则每次都会报一堆假变动。
+     *
+     * @param old 上一轮的快照
+     * @return 按「删除 → 改名 → 新增」排序的变动列表
+     */
+    fun diffAgainst(old: DriveIndex): List<Change> {
+        ensureLoaded()
+        old.ensureLoaded()
+
+        val oldReal = old.nodes.values.filter { it.kind != NodeKind.Group }.associateBy { it.fid }
+        val newReal = nodes.values.filter { it.kind != NodeKind.Group }.associateBy { it.fid }
+
+        val removes = ArrayList<Change>()
+        val renames = ArrayList<Change>()
+        val creates = ArrayList<Change>()
+
+        for ((fid, o) in oldReal) {
+            val n = newReal[fid]
+            if (n == null) {
+                /*
+                 * 新快照里没有 → 删除或移出。
+                 *
+                 * 路径用**旧**路径：用户要按它去找「哪个绑定失效了」。
+                 */
+                removes.add(Change.Remove(fid, old.pathOf(fid), o.kind == NodeKind.Dir))
+                continue
+            }
+            /*
+             * fid 还在：比对「父 + 名字」。
+             *
+             * 父变了 = 移动，名字变了 = 改名。两者都算 Rename ——
+             * 对调用方来说处理方式一样（重算路径、重刮）。
+             */
+            if (n.parentFid != o.parentFid || n.name != o.name) {
+                renames.add(
+                    Change.Rename(
+                        fid = fid,
+                        path = pathOf(fid),
+                        oldPath = old.pathOf(fid),
+                        oldName = o.name,
+                        newName = n.name,
+                    )
+                )
+            }
+        }
+
+        for ((fid, n) in newReal) {
+            if (fid !in oldReal) {
+                creates.add(Change.Create(fid, pathOf(fid), n.kind == NodeKind.Dir))
+            }
+        }
+
+        return removes + renames + creates
+    }
+
+    /**
+     * 所有含媒体的目录（增量扫描的候选集）。
+     *
+     * ## 为什么不能只扫「这一轮列出来的目录」
+     *
+     * 早先候选集来自「本轮 BFS 走到的目录」。增量模式下大部分目录
+     * 这一轮**根本没列**（指纹没变），于是它们全都不进候选 ——
+     * 刮削会以为它们消失了。
+     *
+     * 正确做法：候选集来自**快照**，不来自本轮遍历。
+     */
+    fun dirsWithMedia(): List<Node> {
+        ensureLoaded()
+        val out = ArrayList<Node>()
+        for (n in nodes.values) {
+            if (n.kind != NodeKind.Dir) continue
+            val hasMedia = children(n.fid).any { it.kind == NodeKind.File && it.isMedia }
+            if (hasMedia) out.add(n)
+        }
+        return out
+    }
+
+    /** 所有真实目录（不含虚拟分组、不含文件）。 */
+    fun allDirs(): List<Node> {
+        ensureLoaded()
+        return nodes.values.filter { it.kind == NodeKind.Dir }
+    }
+
+    /**
+     * 快照最后一次被更新的时刻（所有节点 `syncedAt` 的最大值）。
+     *
+     * ## 为什么需要它
+     *
+     * `DriveSync` 的「距上次全量太久就强制全量」判断，如果用进程内变量，
+     * **App 重启就归零** —— 每次启动后的第一次刮削都变成全量，
+     * 增量的意义全没了（真机踩过：重启后又是 195 个目录）。
+     *
+     * 从索引里读，才能跨进程记住「上次是什么时候同步的」。
+     */
+    fun lastSyncedAt(): Long {
+        ensureLoaded()
+        var max = 0L
+        for (n in nodes.values) {
+            if (n.syncedAt > max) max = n.syncedAt
+        }
+        return max
+    }
+
+    /** 按路径找节点（`/来自：分享/伟大的长征`）。找不到返回 null。 */
+    fun nodeByPath(path: String): Node? {
+        ensureLoaded()
+        if (path.isBlank() || path == "/") return null
+        var cur: Node? = null
+        var guard = 0
+        for (seg in path.trim('/').split('/')) {
+            if (guard++ > 64) return null
+            val parentFid = cur?.fid ?: "0"
+            cur = children(parentFid).firstOrNull { it.name == seg } ?: return null
+        }
+        return cur
+    }
+
+    /**
+     * 复制一份「只含结构」的快照，用于 [diffAgainst]。
+     *
+     * ## 为什么要复制
+     *
+     * `putReal` 是原地改写同一个索引。要在改写**之后**和改写**之前**比，
+     * 就必须在改写前留一份。复制是纯内存操作，几千个节点也就几毫秒。
+     *
+     * 只带 diff 用得到的字段（fid/parentFid/name/kind），
+     * 省掉 members 之类不影响结构判定的东西。
+     */
+    fun snapshotForDiff(): DriveIndex {
+        ensureLoaded()
+        val copy = DriveIndex(File(dir, ".diff_snapshot"))
+        copy.nodes.putAll(nodes)
+        for ((parent, kids) in childrenOf) {
+            copy.childrenOf[parent] = ArrayList(kids)
+        }
+        copy.loaded = true
+        return copy
     }
 }

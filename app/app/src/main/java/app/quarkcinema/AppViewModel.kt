@@ -127,6 +127,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         persistRoute()
     }
 
+    /**
+     * 进开发者模式。
+     *
+     * 从设置页进入，返回时回设置页（见 [onBackPressed]）。
+     */
+    fun goDevMode() {
+        screen = Screen.DevMode
+        persistRoute()
+    }
+
+    /**
+     * 刮削要用的源列表。UI 层注入（它持有 registry）。
+     *
+     * 调试接口也走这里 —— 保证「接口触发」和「用户点开始」
+     * 命中完全相同的链路，否则验的不是用户会遇到的东西。
+     */
+    private var scrapeSourcesProvider: (() -> List<MediaSource>)? = null
+
+    fun bindScrapeSources(provider: () -> List<MediaSource>) {
+        scrapeSourcesProvider = provider
+        // 统计作品数时也要用同一份源列表（否则「识别出 N 部」会虚高）
+        scrapeRunner.bindSources(provider)
+    }
+
+    fun sourcesForScrape(): List<MediaSource> = scrapeSourcesProvider?.invoke().orEmpty()
+
     fun goFiles(hit: SearchHit) {
         clearCrumbs()
         screen = Screen.Files(hit)
@@ -227,6 +253,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         ScrapeRunner(
             components = scrape,
             listDir = { fid -> scrapeListDir?.invoke(fid) ?: emptyList() },
+            /*
+             * 指纹批量取。
+             *
+             * 用「每次调用时再查变量」而不是求值时快照 —— 因为
+             * `scrapeRunner` 是 lazy 的，可能在 UI 注入之前就被求值。
+             * 闭包读的是变量本身，后续注入自然生效。
+             *
+             * 没注入时抛异常让 runner 捕获并退回全量：比返回空 Map 好，
+             * 空 Map 会被当成「所有目录指纹都没回来」→ 全部重列。
+             */
+            pathList = { paths ->
+                val fn = scrapePathList
+                    ?: throw IllegalStateException("未注入指纹能力")
+                fn(paths)
+            },
         )
     }
 
@@ -234,14 +275,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var scrapeListDir: (suspend (String) -> List<DriveEntry>)? = null
 
     /**
+     * 批量取目录指纹的实现（增量同步用）。UI 层注入。
+     *
+     * 只有夸克有 `path_list`；外部源留空 → 退回全量。
+     */
+    private var scrapePathList: (suspend (List<String>) -> Map<String, DriveEntry>)? = null
+
+    /**
      * 注入网盘数据源。
      *
      * UI 拿到 cookie 后调用一次。之后即使 UI 销毁，
-     * 刮削仍能用这个闭包继续跑（闭包捕获的是 QuarkApi 和 cookie
+     * 刮削仍能用这些闭包继续跑（闭包捕获的是 QuarkApi 和 cookie
      * 字符串，不需要 Activity）。
+     *
+     * @param listDir 列单个目录
+     * @param pathList 批量取目录指纹（增量同步用）。null = 这个源没有
+     *        该能力（外部源），runner 会退回全量
      */
-    fun bindScrapeRunner(listDir: suspend (String) -> List<DriveEntry>) {
+    fun bindScrapeRunner(
+        listDir: suspend (String) -> List<DriveEntry>,
+        pathList: (suspend (List<String>) -> Map<String, DriveEntry>)? = null,
+    ) {
         scrapeListDir = listDir
+        scrapePathList = pathList
     }
 
     /** 媒体库聚合。快捷方式，避免每处都写 `scrape.library`。 */
@@ -314,6 +370,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
              */
             is Screen.Library -> { goAccounts(); true }
             is Screen.WorkDetail -> { goLibrary(); true }
+            /* 开发者模式从设置页进，退回设置页。 */
+            is Screen.DevMode -> { goSettings(); true }
             is Screen.Play -> {
                 screen = when (val origin = current.origin) {
                     is PlayOrigin.FromShare -> Screen.Files(origin.hit)
@@ -358,7 +416,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return when (current) {
             is Screen.Search, is Screen.Accounts, is Screen.Settings -> false
             is Screen.Files, is Screen.Drive, is Screen.Play,
-            is Screen.Library, is Screen.WorkDetail -> true
+            is Screen.Library, is Screen.WorkDetail, is Screen.DevMode -> true
         }
     }
 
@@ -484,6 +542,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
              */
             is Screen.Library -> ""
             is Screen.WorkDetail -> ""
+            // 开发者模式是临时诊断页，重启没必要回来
+            is Screen.DevMode -> ""
             is Screen.Play -> when (val origin = current.origin) {
                 is PlayOrigin.FromShare -> origin.hit.shareUrl
                 is PlayOrigin.FromDrive -> if (origin.sourceId == SourceRegistry.QUARK_ID) {

@@ -50,6 +50,18 @@ import kotlinx.coroutines.sync.withPermit
 class ScrapeRunner(
     private val components: ScrapeComponents,
     private val listDir: suspend (String) -> List<DriveEntry>,
+    /**
+     * 批量取目录指纹（增量同步用）。
+     *
+     * ## 为什么是注入而不是直接 new QuarkApi
+     *
+     * 只有夸克有 `path_list` 接口。外部源（WebDAV/SMB）没有等价能力，
+     * 传 null 即可 —— 那种情况下增量退化成「每次都全量」，
+     * 行为正确只是慢。
+     *
+     * 也便于单测：塞个假实现就能验证调度逻辑。
+     */
+    private val pathList: (suspend (List<String>) -> Map<String, DriveEntry>)? = null,
 ) {
     /**
      * 本次刮削的资源源。null = 用构造时绑定的默认 listDir（夸克兼容）。
@@ -59,6 +71,17 @@ class ScrapeRunner(
      * 外部源跳过 DriveSync（那是 AI/映射表特有）。
      */
     private var currentSource: MediaSource? = null
+
+    /**
+     * 上一轮增量里「因变动而重列」的目录路径。
+     *
+     * ## 为什么要跨轮记住
+     *
+     * 夸克有 5.5 秒节流：父目录刷新后 5.5 秒内的改名不刷新
+     * `updated_at`，条数也不变。本轮刚动过的目录，下一轮
+     * 无条件再看一次才能确保看见（实测见调研文档 §5.7）。
+     */
+    private var pendingRecheck: Set<String> = emptySet()
 
     /**
      * 刮削状态。
@@ -183,6 +206,22 @@ class ScrapeRunner(
     private val effectiveListDir: suspend (String) -> List<DriveEntry>
         get() = currentSource?.let { s -> { fid -> s.listDir(fid) } } ?: listDir
 
+    /**
+     * 当前是不是夸克源。
+     *
+     * ## 为什么要单独判（真机 bug）
+     *
+     * 早先写的是 `currentSource == null` —— 假设「null 就是夸克」。
+     * 但全源刮削时 targets 来自 `registry.all()`，里面是**真实的
+     * QuarkSource 对象**，不是 null。于是这个判断永远为 false，
+     * 整个索引同步被静默跳过：`drive_index.json` 根本没生成，
+     * 增量能力形同虚设。
+     *
+     * 改成按 `id` 判，不管调用方传的是 null 还是 QuarkSource 都正确。
+     */
+    private fun isQuarkSource(): Boolean =
+        currentSource == null || currentSource?.id == SourceRegistry.QUARK_ID
+
     private val effectiveSourceId: String
         get() = currentSource?.id ?: SourceRegistry.QUARK_ID
 
@@ -251,25 +290,26 @@ class ScrapeRunner(
         allowAi: Boolean,
     ): OneResult {
         /*
-         * 同步网盘结构（仅夸克、仅 AI）。
+         * ① 同步网盘结构（仅夸克）。
          *
-         * DriveSync 把整棵树写进 DriveIndex —— 那是 AI 刮削的映射表。
-         * 外部源没有本地映射表，LibraryScanner 本身就是实时列目录。
+         * ## 为什么现在所有模式都要同步
+         *
+         * 早先只有 AI 模式同步 —— 因为 DriveIndex 只被当成「AI 的映射表」。
+         * 但它是**整个网盘的本地镜像**，原生刮削同样需要：
+         *
+         * · 候选集从快照取（而不是「这一轮 BFS 走到的目录」），
+         *   这样没变的目录也还在候选里
+         * · 结构变动靠 diff 算出来，只对变了的目录重搜 TMDB
+         *
+         * 有快照 → 走增量（只列变了的目录）；没快照/太旧 → 走全量。
+         * 外部源没有指纹接口，保持实时列目录，跳过这一步。
          */
-        if (currentSource == null && allowAi && mode == ScrapeMode.AI) {
-            _state.value = State.Syncing(DriveSync.Progress(0, 0, 0, "正在同步网盘结构…"))
-            try {
-                val sync = DriveSync(
-                    listDir = effectiveListDir,
-                    index = components.driveIndex,
-                )
-                sync.sync { p -> _state.value = State.Syncing(p) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                android.util.Log.w("Scrape", "同步网盘失败：${e.message}")
-            }
-        }
+        /*
+         * 同步索引，拿到「哪些目录需要重新识别」。
+         *
+         * null = 全量（要扫全部候选）；非 null = 只扫这些。
+         */
+        val dirtyFids = if (isQuarkSource()) syncIndex(prefix) else null
 
         val effectiveMode = when {
             !allowAi && mode == ScrapeMode.AI -> {
@@ -280,12 +320,161 @@ class ScrapeRunner(
         }
 
         return when (effectiveMode) {
-            ScrapeMode.NATIVE -> runNative(prefix)
-            ScrapeMode.AI -> runAi(prefix)
+            ScrapeMode.NATIVE -> runNative(prefix, dirtyFids)
+            ScrapeMode.AI -> runAi(prefix, dirtyFids)
         }
     }
 
-    private suspend fun runNative(prefix: String = ""): OneResult {
+    /**
+     * 同步网盘结构：有快照走增量，否则走全量。
+     *
+     * ## 判定
+     *
+     * | 条件 | 走哪条 |
+     * |---|---|
+     * | 快照为空 | 全量（首次） |
+     * | 距上次全量 > [FULL_SYNC_MAX_AGE] | 全量（兜底，防止增量漂移累积） |
+     * | 增量抛错 | 全量（宁可慢，不能空） |
+     * | 其余 | 增量 |
+     *
+     * ## 为什么要有「定期全量」
+     *
+     * 增量靠指纹，指纹判错就会一直错下去（漂移累积）。
+     * 定期全量把基准拉回来。12 小时是权衡：太勤等于没做增量，
+     * 太懒则错了要错很久。
+     *
+     * ## 返回值
+     *
+     * 返回「**哪些目录需要重新识别**」。null = 全量（要扫全部候选），
+     * 空集 = 结构没变（一个都不用重搜）。
+     *
+     * 这个集合是整个增量方案的收益来源：不传下去的话，
+     * 索引同步省了列目录，但识别仍会逐个搜 TMDB（真机踩过）。
+     */
+    private suspend fun syncIndex(prefix: String): Set<String>? {
+        val idx = components.driveIndex
+        val hasSnapshot = !idx.isEmpty()
+
+        /*
+         * 「距上次同步多久」从**索引里读**，不用进程内变量。
+         *
+         * 用变量的话 App 一重启就归零，每次启动后的第一次刮削都变全量 ——
+         * 增量的意义就没了（真机踩过：重启后又扫 195 个目录）。
+         */
+        val lastSynced = idx.lastSyncedAt()
+        val tooOld = lastSynced > 0 &&
+            System.currentTimeMillis() - lastSynced > FULL_SYNC_MAX_AGE
+
+        /*
+         * 没有指纹能力 → 只能全量。
+         *
+         * 两种情况：
+         * · 外部源（WebDAV/SMB）没有等价接口
+         * · 构造时没传 pathList（单测/降级）
+         */
+        val canIncremental = pathList != null && isQuarkSource()
+
+        /*
+         * 开发者模式的强制开关优先于自动判断。
+         *
+         * 用途：验证「增量到底生效没有」。自动判断出错时，
+         * 靠它把两条路径分别跑一遍，才能确定问题在判断逻辑还是增量本身。
+         */
+        val dev = DevMode(components.app)
+        val forceFull = dev.enabled && dev.forceFullSync
+        val forceInc = dev.enabled && dev.forceIncremental
+
+        if (!hasSnapshot || tooOld || !canIncremental || forceFull) {
+            /*
+             * 这条日志是排查「为什么又走全量」的唯一证据。
+             *
+             * 四个值分别对应四个可能原因，缺一个就不知道到底卡在哪：
+             * · hasSnapshot=false  → 索引没建（首次 / 被清）
+             * · tooOld=true        → 距上次同步超 12 小时
+             * · canIncremental=false → 不是夸克源，或没注入指纹能力
+             * · forceFull=true     → 开发者模式强制
+             */
+            DevLog.i(
+                "Sync",
+                "走全量 hasSnapshot=$hasSnapshot tooOld=$tooOld canIncremental=$canIncremental " +
+                    "forceFull=$forceFull " +
+                    "lastSynced=${if (lastSynced > 0) "${(System.currentTimeMillis() - lastSynced) / 1000}s前" else "无"} " +
+                    "nodes=${idx.count()}",
+            )
+            SyncTrace.record("全量同步", "索引 ${idx.count()} 节点，上次同步 ${if (lastSynced > 0) "有" else "无"}")
+            _state.value = State.Syncing(DriveSync.Progress(0, 0, 0, "${prefix}正在同步网盘结构…"))
+            try {
+                val sync = DriveSync(listDir = effectiveListDir, index = idx)
+                sync.sync { p -> _state.value = State.Syncing(p) }
+                pendingRecheck = emptySet()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("Scrape", "全量同步失败：${e.message}")
+            }
+            // 全量 → 所有候选都要重新识别
+            return null
+        }
+
+        /*
+         * 增量。
+         */
+        _state.value = State.Syncing(DriveSync.Progress(0, 0, 0, "${prefix}检查网盘变动…"))
+        try {
+            val inc = IncrementalSync(
+                pathList = pathList!!,
+                listDir = effectiveListDir,
+                index = idx,
+            )
+            val r = inc.run(recheck = pendingRecheck) { p ->
+                _state.value = State.Syncing(
+                    DriveSync.Progress(
+                        dirsDone = p.relisted,
+                        dirsTotal = p.checkedTotal,
+                        filesFound = 0,
+                        currentName = "${prefix}检查变动 ${p.checked}/${p.checkedTotal}",
+                    )
+                )
+            }
+            pendingRecheck = inc.lastRecheck
+            DevLog.i(
+                "Sync",
+                "走增量：检查 ${r.checked} 个目录，重列 ${r.relisted} 个，变动 ${r.changes.size} 条",
+            )
+            SyncTrace.record(
+                if (r.isNoop) "增量同步（无变动）" else "增量同步",
+                "检查 ${r.checked} 个目录，重列 ${r.relisted} 个，变动 ${r.changes.size} 条",
+            )
+            /*
+             * 交给识别层的集合：变动涉及的目录。
+             *
+             * 用「重列过的目录」而不是「changes 里的 fid」：
+             * changes 里既有目录也有文件，而识别是按**目录**做的。
+             * 重列过的目录正好覆盖了所有可能变化的目录。
+             */
+            return r.relistedFids
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            /*
+             * 增量失败 → 退回全量。宁可慢一轮，也不能让索引停在旧状态。
+             */
+            DevLog.w("Sync", "增量同步失败，退回全量：${e.message}")
+            SyncTrace.record("增量失败→全量", e.message ?: "")
+            try {
+                val sync = DriveSync(listDir = effectiveListDir, index = idx)
+                sync.sync { p -> _state.value = State.Syncing(p) }
+                pendingRecheck = emptySet()
+            } catch (e2: CancellationException) {
+                throw e2
+            } catch (e2: Exception) {
+                android.util.Log.w("Scrape", "全量同步也失败：${e2.message}")
+            }
+            return null
+        }
+    }
+
+    private suspend fun runNative(prefix: String = "", onlyFids: Set<String>? = null): OneResult {
         val svc = components.serviceOrNull() ?: run {
             _state.value = State.Failed("还没配置 TMDB 凭证")
             return OneResult(0, false)
@@ -304,7 +493,7 @@ class ScrapeRunner(
             rootName = effectiveRootName,
         )
 
-        val result = scanner.scanAll { p ->
+        val result = scanner.scanAll(onlyFids = onlyFids) { p ->
             _state.value = State.Scanning(
                 p.copy(currentName = prefix + p.currentName)
             )
@@ -330,7 +519,7 @@ class ScrapeRunner(
         return OneResult(result.scanned, result.cancelled)
     }
 
-    private suspend fun runAi(prefix: String = ""): OneResult {
+    private suspend fun runAi(prefix: String = "", onlyFids: Set<String>? = null): OneResult {
         val svc = components.serviceOrNull() ?: run {
             _state.value = State.Failed("还没配置 TMDB 凭证")
             return OneResult(0, false)
@@ -360,7 +549,7 @@ class ScrapeRunner(
             rootFid = effectiveRootFid,
             rootName = effectiveRootName,
         )
-        scanner.scanAll { p ->
+        scanner.scanAll(onlyFids = onlyFids) { p ->
             _state.value = State.Scanning(p.copy(currentName = prefix + p.currentName))
         }
 
@@ -447,11 +636,32 @@ class ScrapeRunner(
      * 来源合并成一个作品。这才是用户眼里的「部数」。
      */
     private fun countWorks(): Int {
+        /*
+         * 和媒体库用同一份 alive 集合 —— 否则「识别出 N 部」
+         * 和海报墙上实际显示的数量对不上（删过源时必然出现）。
+         */
+        components.library.aliveSourceIds = aliveSourceIds()
         val catalog = components.library.buildCatalog(
             bindings = components.store.allSeries(),
             files = components.store.allFiles(),
         )
         return catalog.total
+    }
+
+    /**
+     * 当前活着的源 id。
+     *
+     * 从注册表读，而不是缓存 —— 用户随时可能增删源。
+     * 读不到（没注入）时返回 null，表示「不过滤」。
+     */
+    private fun aliveSourceIds(): Set<String>? =
+        sourcesProvider?.invoke()?.map { it.id }?.toSet()
+
+    /** 源列表提供者。UI 层注入。 */
+    private var sourcesProvider: (() -> List<MediaSource>)? = null
+
+    fun bindSources(provider: () -> List<MediaSource>) {
+        sourcesProvider = provider
     }
 
     /**
@@ -506,6 +716,19 @@ class ScrapeRunner(
     }
 
     private companion object {
+        /**
+         * 距上次全量超过这个时长，强制走一次全量。
+         *
+         * ## 为什么需要
+         *
+         * 增量靠指纹判脏，判错会一直错下去（漂移累积）。
+         * 定期全量把基准拉回来。
+         *
+         * 12 小时是权衡：太勤等于没做增量（每次刮削都全量），
+         * 太懒则错了要错很久（用户看到旧数据）。
+         */
+        private const val FULL_SYNC_MAX_AGE = 12L * 60 * 60 * 1000
+
         /**
          * 补元信息的并发度。
          *

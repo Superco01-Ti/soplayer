@@ -683,6 +683,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                 )
 
                 is Screen.OtherMedia -> OtherMediaPage(
+                    viewModel = viewModel,
                     components = viewModel.scrape,
                     /*
                      * 列出某个目录的内容。

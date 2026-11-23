@@ -60,6 +60,7 @@ import java.io.File
  */
 @Composable
 fun OtherMediaPage(
+    viewModel: AppViewModel,
     components: ScrapeComponents,
     /** 列目录。传 null 表示没有列目录能力（只显示顶层）。 */
     listDir: (suspend (String) -> List<DriveEntry>)?,
@@ -79,11 +80,21 @@ fun OtherMediaPage(
     val colors = LocalAppColors.current
 
     /*
-     * 当前进入的目录。null = 顶层（显示「其他」条目列表）。
+     * 当前目录层级 —— 读 ViewModel 的，不是页面内部状态。
      *
-     * 用栈而不是单个值：以后要支持多级下钻时不用改结构。
+     * ## 为什么（真机 bug，Master 报的）
+     *
+     * 早先这里是 `remember { emptyList() }`。在目录里点开一个视频
+     * 进播放器、再返回时，`Screen.OtherMedia` 被重建，`remember`
+     * 归零 —— 用户直接掉回顶层，得重新一层层点进去。
+     *
+     * 层级是**导航状态**，该和屏幕栈同生命周期，所以放 ViewModel。
+     * 播放器来回一趟，它原样还在。
+     *
+     * 顺带：返回键也不用自己拦了 —— `otherCrumbs` 进了
+     * ViewModel 的 `crumbsOf`，全局 `onBackPressed` 会先退目录层。
      */
-    var dirStack by remember { mutableStateOf<List<OtherMediaStore.Item>>(emptyList()) }
+    val crumbs = viewModel.otherCrumbs
     var entries by remember { mutableStateOf<List<DriveEntry>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -106,28 +117,26 @@ fun OtherMediaPage(
      */
     var thumbState by remember { mutableStateOf<Map<String, File>>(emptyMap()) }
 
-    val currentDir = dirStack.lastOrNull()
-    val topItems = remember(dirStack, refreshTick) { components.otherMedia.all() }
+    // 当前目录：层级栈顶。null = 顶层
+    val currentDirFid = crumbs.lastOrNull()?.first
+    val currentDirName = crumbs.lastOrNull()?.second
+    val topItems = remember(refreshTick, crumbs.size) { components.otherMedia.all() }
 
     /*
-     * 系统返回键：先退目录，再退页面。
+     * 当前目录属于哪个源。
      *
-     * ## 为什么必须拦截（真机 bug）
-     *
-     * 目录栈是这个 Composable 的内部状态，ViewModel 不知道它。
-     * 不拦截的话，用户在 `来自：云收藏` 里按返回 —— 系统直接
-     * 退出到媒体库首页，跳过「其他视频」这一层，很突兀。
-     *
-     * 用户的心智是「返回 = 退一步」：
-     *   目录内 → 上层目录 → 「其他」顶层 → 媒体库
+     * 层级栈里只存了 fid + 名字，没存 sourceId —— 从顶层条目里
+     * 查一下即可（同一个 fid 只可能属于一个源）。查不到就退回夸克：
+     * 现在能进「其他视频」的源只有夸克。
      */
-    androidx.activity.compose.BackHandler(enabled = dirStack.isNotEmpty()) {
-        dirStack = dirStack.dropLast(1)
+    val dirSourceId: String = remember(currentDirFid, topItems) {
+        topItems.firstOrNull { it.fid == currentDirFid }?.sourceId
+            ?: SourceRegistry.QUARK_ID
     }
 
     // 进入某个目录时列它的内容
-    LaunchedEffect(currentDir) {
-        val dir = currentDir ?: run {
+    LaunchedEffect(currentDirFid) {
+        val dirFid = currentDirFid ?: run {
             entries = emptyList()
             return@LaunchedEffect
         }
@@ -138,7 +147,7 @@ fun OtherMediaPage(
         loading = true
         error = null
         try {
-            entries = list(dir.fid).filter { !it.isDir && it.isMedia }
+            entries = list(dirFid).filter { !it.isDir && it.isMedia }
             if (entries.isEmpty()) error = "这个文件夹里没有视频"
         } catch (e: Exception) {
             error = "列目录失败：${e.message}"
@@ -256,23 +265,20 @@ fun OtherMediaPage(
                     .clip(RoundedCornerShape(8.dp))
                     .clickable {
                         /*
-                         * 在目录里 → 退一层；在顶层 → 退出页面。
+                         * 走全局的返回逻辑（ViewModel.onBackPressed）。
                          *
-                         * 用户的直觉是「返回」永远退一步，
-                         * 不是「一下子跳回媒体库」。
+                         * 它会先退目录层级（otherCrumbs 已在 crumbsOf 里），
+                         * 退完才退出页面 —— 和系统返回键完全同一条路径。
+                         * 自己判 dirStack 的话，两处逻辑就会各走各的。
                          */
-                        if (dirStack.isNotEmpty()) {
-                            dirStack = dirStack.dropLast(1)
-                        } else {
-                            onBack()
-                        }
+                        onBack()
                     }
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             )
             Spacer(Modifier.width(8.dp))
             Column {
                 Text(
-                    currentDir?.name ?: "其他视频",
+                    currentDirName ?: "其他视频",
                     color = colors.textMain,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -282,7 +288,7 @@ fun OtherMediaPage(
                     when {
                         loading -> "正在读取…"
                         error != null -> error!!
-                        currentDir != null -> "${entries.size} 个视频"
+                        currentDirFid != null -> "${entries.size} 个视频"
                         topItems.isEmpty() -> "没有识别不出的视频"
                         else -> "${topItems.size} 项 · 非影视内容"
                     },
@@ -293,12 +299,15 @@ fun OtherMediaPage(
         }
 
         // ------------------------------------------------ 内容
-        if (currentDir == null) {
+        if (currentDirFid == null) {
             TopLevelGrid(
                 items = topItems,
                 colors = colors,
                 thumbState = thumbState,
-                onOpenDir = { item -> dirStack = dirStack + item },
+                onOpenDir = { item ->
+                    // 把目录压进 ViewModel 的层级栈 —— 播放器来回也不丢
+                    viewModel.otherCrumbs.add(item.fid to item.name)
+                },
                 onPlayFile = { item -> onPlay(item.fid, item.name, item.sourceId) },
                 onLongPress = { item -> correcting = item },
             )
@@ -307,7 +316,7 @@ fun OtherMediaPage(
                 entries = entries,
                 colors = colors,
                 thumbState = thumbState,
-                onPlay = { e -> onPlay(e.fid, e.name, currentDir.sourceId) },
+                onPlay = { e -> onPlay(e.fid, e.name, dirSourceId) },
             )
         }
     }

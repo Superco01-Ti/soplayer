@@ -775,6 +775,17 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                         work = current.work,
                         onBack = { viewModel.onBackPressed() },
                         sourceLabelOf = { sid -> registry.labelOf(sid) },
+                        /*
+                         * 按季拉集名/剧照。
+                         *
+                         * 复用 ViewModel 的 scrape 组件里的 TmdbClient —— 那是一个
+                         * 实例，UA/备援域名都配好了。拉不到时页面自动回退成
+                         * 只显示集号，不影响播放。
+                         */
+                        episodeInfoOf = { tvId, season ->
+                            viewModel.scrape.tmdb?.seasonEpisodes(tvId, season)
+                                ?: emptyList()
+                        },
                         onPlaySource = { source ->
                             /*
                              * 两种资源两种走法。

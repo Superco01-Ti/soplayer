@@ -107,10 +107,14 @@ class MediaLibrary(
          */
         val cast: List<TmdbClient.CastInfo> = emptyList(),
     ) {
-        val posterUrl: String? get() = posterPath?.let { "$IMAGE_BASE$it" }
-        val backdropUrl: String? get() = backdropPath?.let { "$IMAGE_BASE$it" }
+        /*
+         * 尺寸常量统一从 TmdbClient 拿 —— 两处各写一份 w500 时
+         * 改了一处忘了另一处，头图明明改了 w1280 这里还是糊的。
+         */
+        val posterUrl: String? get() = posterPath?.let { "${TmdbClient.IMG_POSTER}$it" }
+        val backdropUrl: String? get() = backdropPath?.let { "${TmdbClient.IMG_BACKDROP}$it" }
         val galleryUrls: List<String> get() = galleryPaths.mapNotNull { p ->
-            p.takeIf { it.isNotBlank() }?.let { "$IMAGE_BASE$it" }
+            p.takeIf { it.isNotBlank() }?.let { "${TmdbClient.IMG_BACKDROP}$it" }
         }
     }
 
@@ -288,7 +292,7 @@ class MediaLibrary(
         val hasVariants: Boolean get() = variants.size > 1
         /** 默认播最好的那个。 */
         val best: EpisodeVariant get() = variants.first()
-        val stillUrl: String? get() = stillPath?.let { "$IMAGE_BASE$it" }
+        val stillUrl: String? get() = stillPath?.let { "${TmdbClient.IMG_STILL}$it" }
     }
 
     /** 一季的集列表。 */
@@ -610,16 +614,27 @@ class MediaLibrary(
                 val id = o.optInt("tmdbId", 0)
                 if (id <= 0) continue
                 /*
-                 * 旧缓存缺 isVariety → 当过期，不载入。
+                 * 旧缓存缺字段 → 当过期，不载入。
                  *
-                 * 不这么做的话，本次新增的综艺分类对老缓存全部失效：
-                 * 它们读出来 isVariety 恒为 false，综艺永远留在剧集里
-                 * （真机：《你好，星期六》是 type=Reality，但旧缓存
-                 * 没存这个字段，界面分不出来）。
+                 * 不这么做的话，新增的字段对老缓存全部失效：
+                 * 读出来是默认值（false / 空列表），界面永远看不到
+                 * 新能力 —— 而且缓存"看似有效"，180 天 TTL 内
+                 * 永远不会被重拉。
                  *
-                 * 代价是首次升级会重拉一遍详情（25 部左右，有并发，可接受）。
+                 * 踩过两次的坑：
+                 * · 缺 isVariety → 综艺永远留在剧集里
+                 *   （真机《你好，星期六》type=Reality 却分不出来）
+                 * · 缺 galleryPaths → 头图永远 1 张、演职员永远空
+                 *
+                 * cast 也单独判：早期版本可能只写了 galleryPaths
+                 * 没写 cast，那种"半新"的缓存同样得重拉。
+                 *
+                 * 代价是首次升级重拉一遍详情（25 部左右，有并发，可接受）。
                  */
-                if (!o.has("isVariety")) continue
+                if (!o.has("isVariety") ||
+                    !o.has("galleryPaths") ||
+                    !o.has("cast")
+                ) continue
                 metaCache[id] = Meta(
                     tmdbId = id,
                     mediaType = o.optInt("mediaType", 3),
@@ -690,8 +705,6 @@ class MediaLibrary(
     }
 
     companion object {
-        private const val IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
-
         /** JSON 字符串数组 → List。读缓存时用。 */
         private fun parseStringArray(arr: org.json.JSONArray?): List<String> {
             if (arr == null) return emptyList()

@@ -123,6 +123,16 @@ class ScrapeComponents(context: Context) {
      * 为什么不存 CDN 地址：那个地址带 auth_key，约 3 小时过期，
      * 存下来三小时后就是一片裂图。见 [ThumbStore] 类注释。
      */
+    /**
+     * 每季集信息缓存（集名 + 剧照相对路径）。
+     *
+     * 详情页按季拉 TMDB 后存这里，第二次进同一部剧不用再走网络。
+     * 和绑定表分开存：那是刮削产物，这是网络补充数据，生命周期不同。
+     */
+    val episodeInfos: EpisodeInfoStore by lazy {
+        EpisodeInfoStore(File(app.filesDir, "scrape"))
+    }
+
     val thumbs: ThumbStore by lazy {
         ThumbStore.underFiles(app.filesDir)
     }

@@ -786,6 +786,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             viewModel.scrape.tmdb?.seasonEpisodes(tvId, season)
                                 ?: emptyList()
                         },
+                        infoCache = viewModel.scrape.episodeInfos,
                         onPlaySource = { source ->
                             /*
                              * 两种资源两种走法。

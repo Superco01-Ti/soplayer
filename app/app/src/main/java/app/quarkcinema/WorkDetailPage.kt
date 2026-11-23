@@ -84,6 +84,8 @@ fun WorkDetailPage(
      * 按季调用，不是按集 —— 一部剧几百集，逐集请求会炸 TMDB 配额。
      */
     episodeInfoOf: (suspend (tvId: Int, season: Int) -> List<TmdbClient.EpisodeInfo>)? = null,
+    /** 每季集信息缓存。null = 不缓存，每次都走网络。 */
+    infoCache: EpisodeInfoStore? = null,
 ) {
     val colors = LocalAppColors.current
 
@@ -111,20 +113,46 @@ fun WorkDetailPage(
     /*
      * 当前季的 TMDB 集信息（集名 + 剧照）。
      *
-     * ## 为什么只拉当前季、且不落盘
+     * 先查本地缓存 —— 第二次进同一部剧秒出，不走网络。
+     * 没命中才按季拉（不是逐集，那会炸配额），拉到后存缓存。
      *
-     * 用户一次只看一季，按季拉一次就够；几百集全拉会炸配额。
-     * 也不写进绑定表 —— 那是刮削的数据，不该被详情页的网络请求污染。
+     * 缓存独立成 episode_info.json，不碰绑定表：
+     * 那是刮削产物，这是网络补充数据，生命周期不同。
      *
      * 失败就留空：选集格子回退成只显示集号，不影响播放。
      */
     var episodeInfos by remember { mutableStateOf<Map<Int, TmdbClient.EpisodeInfo>>(emptyMap()) }
     LaunchedEffect(work.tmdbId, currentSeason?.season) {
         val seasonNum = currentSeason?.season ?: return@LaunchedEffect
-        val fetch = episodeInfoOf ?: return@LaunchedEffect
         if (!work.isTv) return@LaunchedEffect
+
+        // ① 先查缓存
+        val cached = infoCache?.get(work.tmdbId, seasonNum)
+        if (cached != null) {
+            episodeInfos = cached.associate { e ->
+                e.number to TmdbClient.EpisodeInfo(
+                    number = e.number,
+                    name = e.name,
+                    overview = "",
+                    airDate = null,
+                    runtime = null,
+                    stillPath = e.stillPath,
+                )
+            }
+            return@LaunchedEffect
+        }
+
+        // ② 没命中才走网络
+        val fetch = episodeInfoOf ?: return@LaunchedEffect
         try {
-            episodeInfos = fetch(work.tmdbId, seasonNum).associateBy { it.number }
+            val fresh = fetch(work.tmdbId, seasonNum)
+            episodeInfos = fresh.associateBy { it.number }
+            // 只存必要三件套，不把整条 EpisodeInfo 序列化
+            infoCache?.put(
+                work.tmdbId,
+                seasonNum,
+                fresh.map { Triple(it.number, it.name, it.stillPath) },
+            )
         } catch (e: Exception) {
             // 拉不到就保持集号视图，不打断用户
             episodeInfos = emptyMap()

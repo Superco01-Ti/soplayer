@@ -137,6 +137,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         persistRoute()
     }
 
+    /** 进「其他」视频分页。 */
+    fun goOtherMedia() {
+        screen = Screen.OtherMedia
+        persistRoute()
+    }
+
     /**
      * 刮削要用的源列表。UI 层注入（它持有 registry）。
      *
@@ -372,6 +378,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             is Screen.WorkDetail -> { goLibrary(); true }
             /* 开发者模式从设置页进，退回设置页。 */
             is Screen.DevMode -> { goSettings(); true }
+            is Screen.OtherMedia -> { goLibrary(); true }
             is Screen.Play -> {
                 screen = when (val origin = current.origin) {
                     is PlayOrigin.FromShare -> Screen.Files(origin.hit)
@@ -382,6 +389,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                      */
                     is PlayOrigin.FromLibrary ->
                         origin.work?.let { Screen.WorkDetail(it) } ?: Screen.Library
+                    // 从「其他视频」进的：退回那个分页继续翻
+                    is PlayOrigin.FromOther -> Screen.OtherMedia
                 }
                 persistRoute()
                 true
@@ -416,7 +425,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return when (current) {
             is Screen.Search, is Screen.Accounts, is Screen.Settings -> false
             is Screen.Files, is Screen.Drive, is Screen.Play,
-            is Screen.Library, is Screen.WorkDetail, is Screen.DevMode -> true
+            is Screen.Library, is Screen.WorkDetail, is Screen.DevMode, is Screen.OtherMedia -> true
         }
     }
 
@@ -544,6 +553,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             is Screen.WorkDetail -> ""
             // 开发者模式是临时诊断页，重启没必要回来
             is Screen.DevMode -> ""
+            is Screen.OtherMedia -> ""
             is Screen.Play -> when (val origin = current.origin) {
                 is PlayOrigin.FromShare -> origin.hit.shareUrl
                 is PlayOrigin.FromDrive -> if (origin.sourceId == SourceRegistry.QUARK_ID) {
@@ -551,6 +561,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 } else "$ROUTE_DRIVE_PREFIX${origin.sourceId}"
                 // 媒体库同样不持久化，重启回搜索页即可
                 is PlayOrigin.FromLibrary -> ""
+                is PlayOrigin.FromOther -> ""
             }
         }
         NavSnapshot.save(getApplication(), route)

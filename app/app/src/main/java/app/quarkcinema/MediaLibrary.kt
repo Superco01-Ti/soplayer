@@ -82,6 +82,20 @@ class MediaLibrary(
         val seasonCount: Int?,
         /** 缓存时间，用于 6 个月清理（TMDB 条款要求）。 */
         val cachedAt: Long,
+        /**
+         * 是不是综艺（真人秀）。
+         *
+         * 来自 TMDB `type=Reality` 或 genre 10764。
+         * 用于把综艺从剧集里分出来单独成一类。
+         */
+        val isVariety: Boolean = false,
+        /**
+         * 用户手动指定的分类。
+         *
+         * null = 用 TMDB 自动判断；非 null 覆盖自动结果 ——
+         * 手动纠错「分类→其他/综艺/电影/剧集」写这里。
+         */
+        val manualCategory: String? = null,
     ) {
         val posterUrl: String? get() = posterPath?.let { "$IMAGE_BASE$it" }
         val backdropUrl: String? get() = backdropPath?.let { "$IMAGE_BASE$it" }
@@ -272,9 +286,12 @@ class MediaLibrary(
     data class Catalog(
         val movies: List<Work>,
         val tvShows: List<Work>,
+        /** 综艺（真人秀），从剧集里分出来。 */
+        val variety: List<Work>,
+        /** 非影视视频，不在首页显示。 */
         val others: List<Work>,
     ) {
-        val total: Int get() = movies.size + tvShows.size + others.size
+        val total: Int get() = movies.size + tvShows.size + variety.size + others.size
         val isEmpty: Boolean get() = total == 0
     }
 
@@ -308,6 +325,25 @@ class MediaLibrary(
     fun putMeta(m: Meta) {
         ensureMetaLoaded()
         metaCache[m.tmdbId] = m
+        persistMeta()
+    }
+
+    /**
+     * 手动指定作品分类（纠错时用）。
+     *
+     * @param category "movie" / "tv" / "variety" / "other"；
+     *        null = 回到 TMDB 自动判断
+     *
+     * ## 为什么存在元信息里
+     *
+     * 分类是**这部作品**的属性，不是某个目录的。同一部剧可能有
+     * 三个目录（不同画质），用户纠错一次应该三个都变 ——
+     * 存在 tmdbId 维度正好。
+     */
+    fun setManualCategory(tmdbId: Int, category: String?) {
+        ensureMetaLoaded()
+        val m = metaCache[tmdbId] ?: return
+        metaCache[tmdbId] = m.copy(manualCategory = category)
         persistMeta()
     }
 
@@ -405,6 +441,7 @@ class MediaLibrary(
 
         val movies = ArrayList<Work>()
         val tv = ArrayList<Work>()
+        val variety = ArrayList<Work>()
         val others = ArrayList<Work>()
 
         for ((tmdbId, sources) in grouped) {
@@ -465,9 +502,18 @@ class MediaLibrary(
             )
 
             val work = Work(meta = m, sources = sources.sortedByDescending { it.episodeCount })
-            when (m.mediaType) {
-                2 -> movies.add(work)
-                3 -> tv.add(work)
+            /*
+             * manualCategory 优先于自动判断 —— 手动纠错的结果要尊重。
+             * 综艺从剧集里分出来（TMDB type=Reality 或 genre 10764）。
+             */
+            val category = m.manualCategory
+            when {
+                category == "movie" || (category == null && m.mediaType == 2) -> movies.add(work)
+                category == "variety" || (category == null && m.mediaType == 3 && m.isVariety) ->
+                    variety.add(work)
+                (category == "tv" && m.mediaType == 3) ||
+                    (category == null && m.mediaType == 3) -> tv.add(work)
+                category == "other" || m.mediaType !in setOf(2, 3) -> others.add(work)
                 else -> others.add(work)
             }
         }
@@ -477,6 +523,7 @@ class MediaLibrary(
         return Catalog(
             movies = movies.sortedWith(order),
             tvShows = tv.sortedWith(order),
+            variety = variety.sortedWith(order),
             others = others.sortedWith(order),
         )
     }
@@ -541,6 +588,17 @@ class MediaLibrary(
                 val o = arr.optJSONObject(i) ?: continue
                 val id = o.optInt("tmdbId", 0)
                 if (id <= 0) continue
+                /*
+                 * 旧缓存缺 isVariety → 当过期，不载入。
+                 *
+                 * 不这么做的话，本次新增的综艺分类对老缓存全部失效：
+                 * 它们读出来 isVariety 恒为 false，综艺永远留在剧集里
+                 * （真机：《你好，星期六》是 type=Reality，但旧缓存
+                 * 没存这个字段，界面分不出来）。
+                 *
+                 * 代价是首次升级会重拉一遍详情（25 部左右，有并发，可接受）。
+                 */
+                if (!o.has("isVariety")) continue
                 metaCache[id] = Meta(
                     tmdbId = id,
                     mediaType = o.optInt("mediaType", 3),
@@ -554,6 +612,8 @@ class MediaLibrary(
                     episodeCount = o.optInt("episodeCount", 0).takeIf { it > 0 },
                     seasonCount = o.optInt("seasonCount", 0).takeIf { it > 0 },
                     cachedAt = o.optLong("cachedAt", 0L),
+                    isVariety = o.optBoolean("isVariety", false),
+                    manualCategory = o.optString("manualCategory").takeIf { it.isNotBlank() },
                 )
             }
         } catch (e: Exception) {
@@ -579,7 +639,9 @@ class MediaLibrary(
                         .put("voteAverage", m.voteAverage)
                         .put("episodeCount", m.episodeCount ?: 0)
                         .put("seasonCount", m.seasonCount ?: 0)
-                        .put("cachedAt", m.cachedAt),
+                        .put("cachedAt", m.cachedAt)
+                        .put("isVariety", m.isVariety)
+                        .put("manualCategory", m.manualCategory ?: ""),
                 )
             }
             File(dir, "media_meta.json").writeText(
@@ -621,6 +683,7 @@ class MediaLibrary(
             episodeCount = d.episodeCount,
             seasonCount = d.seasonCount,
             cachedAt = System.currentTimeMillis(),
+            isVariety = d.isVariety,
         )
     }
 }

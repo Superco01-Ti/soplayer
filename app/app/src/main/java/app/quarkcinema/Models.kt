@@ -425,6 +425,14 @@ sealed interface Screen {
      * 从设置页底部进入，页面内另有总开关（默认关闭）。
      */
     data object DevMode : Screen
+
+    /**
+     * 「其他」视频分页。
+     *
+     * 非影视的媒体（识别不出来的视频），不进首页海报墙 ——
+     * 首页只给一个入口，点进来这里是缩略图网格。
+     */
+    data object OtherMedia : Screen
 }
 
 /**
@@ -451,4 +459,12 @@ sealed interface PlayOrigin {
      *        null 时回到媒体库海报墙。
      */
     data class FromLibrary(val work: MediaLibrary.Work? = null) : PlayOrigin
+
+    /**
+     * 从「其他视频」分页进入播放。
+     *
+     * 返回目标是那个分页，不是媒体库 —— 用户在那儿翻自己的
+     * 录屏/教程，播完要继续找下一个。
+     */
+    data object FromOther : PlayOrigin
 }

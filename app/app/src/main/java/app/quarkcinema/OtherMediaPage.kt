@@ -1,0 +1,378 @@
+package app.quarkcinema
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+
+/**
+ * 「其他」视频分页。
+ *
+ * ## 为什么单独一页
+ *
+ * 这些是用户网盘里**不是影视**的视频（录屏、教程、私人视频、游戏录像…）。
+ * 它们没有 TMDB 元信息 —— 没有海报、没有简介、没有评分。
+ *
+ * 放进首页海报墙会有两个问题：
+ * 1. 视觉上不一致（一张灰图突兀地插在电影海报里）
+ * 2. 用户翻海报是找片看的，混进一堆录屏会干扰
+ *
+ * ## 目录可以进去
+ *
+ * 「其他」条目有两种：单个文件、一个目录（里面多个视频）。
+ * **点目录不应该直接播** —— 用户不知道里面是什么、想播哪一个。
+ * 点进去列出来让他选，这才是正常直觉。
+ *
+ * 这个页面内部维护一个「当前在哪个目录」的栈，不新增 Screen ——
+ * 它只是一个浏览层级，不是独立功能。
+ */
+@Composable
+fun OtherMediaPage(
+    components: ScrapeComponents,
+    /** 列目录。传 null 表示没有列目录能力（只显示顶层）。 */
+    listDir: (suspend (String) -> List<DriveEntry>)?,
+    onBack: () -> Unit,
+    /** 播一个具体视频。 */
+    onPlay: (fid: String, name: String, sourceId: String) -> Unit,
+) {
+    val colors = LocalAppColors.current
+
+    /*
+     * 当前进入的目录。null = 顶层（显示「其他」条目列表）。
+     *
+     * 用栈而不是单个值：以后要支持多级下钻时不用改结构。
+     */
+    var dirStack by remember { mutableStateOf<List<OtherMediaStore.Item>>(emptyList()) }
+    var entries by remember { mutableStateOf<List<DriveEntry>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    /*
+     * 长按选中的条目 —— 弹纠错对话框。
+     *
+     * 只在顶层有意义：目录内的视频是网盘里的具体文件，
+     * 不是「其他」条目，纠错要纠那个条目。
+     */
+    var correcting by remember { mutableStateOf<OtherMediaStore.Item?>(null) }
+    /** 纠错成功后的刷新计数。 */
+    var refreshTick by remember { mutableStateOf(0) }
+
+    val currentDir = dirStack.lastOrNull()
+    val topItems = remember(dirStack, refreshTick) { components.otherMedia.all() }
+
+    /*
+     * 系统返回键：先退目录，再退页面。
+     *
+     * ## 为什么必须拦截（真机 bug）
+     *
+     * 目录栈是这个 Composable 的内部状态，ViewModel 不知道它。
+     * 不拦截的话，用户在 `来自：云收藏` 里按返回 —— 系统直接
+     * 退出到媒体库首页，跳过「其他视频」这一层，很突兀。
+     *
+     * 用户的心智是「返回 = 退一步」：
+     *   目录内 → 上层目录 → 「其他」顶层 → 媒体库
+     */
+    androidx.activity.compose.BackHandler(enabled = dirStack.isNotEmpty()) {
+        dirStack = dirStack.dropLast(1)
+    }
+
+    // 进入某个目录时列它的内容
+    LaunchedEffect(currentDir) {
+        val dir = currentDir ?: run {
+            entries = emptyList()
+            return@LaunchedEffect
+        }
+        val list = listDir ?: run {
+            error = "当前源不支持列目录"
+            return@LaunchedEffect
+        }
+        loading = true
+        error = null
+        try {
+            entries = list(dir.fid).filter { !it.isDir && it.isMedia }
+            if (entries.isEmpty()) error = "这个文件夹里没有视频"
+        } catch (e: Exception) {
+            error = "列目录失败：${e.message}"
+            entries = emptyList()
+        } finally {
+            loading = false
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.bg)
+            .statusBarsPadding(),
+    ) {
+        // ------------------------------------------------ 顶栏
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "←",
+                color = colors.textMain,
+                fontSize = 20.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        /*
+                         * 在目录里 → 退一层；在顶层 → 退出页面。
+                         *
+                         * 用户的直觉是「返回」永远退一步，
+                         * 不是「一下子跳回媒体库」。
+                         */
+                        if (dirStack.isNotEmpty()) {
+                            dirStack = dirStack.dropLast(1)
+                        } else {
+                            onBack()
+                        }
+                    }
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Column {
+                Text(
+                    currentDir?.name ?: "其他视频",
+                    color = colors.textMain,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+                Text(
+                    when {
+                        loading -> "正在读取…"
+                        error != null -> error!!
+                        currentDir != null -> "${entries.size} 个视频"
+                        topItems.isEmpty() -> "没有识别不出的视频"
+                        else -> "${topItems.size} 项 · 非影视内容"
+                    },
+                    color = colors.textDim,
+                    fontSize = 10.sp,
+                )
+            }
+        }
+
+        // ------------------------------------------------ 内容
+        if (currentDir == null) {
+            TopLevelGrid(
+                items = topItems,
+                colors = colors,
+                onOpenDir = { item -> dirStack = dirStack + item },
+                onPlayFile = { item -> onPlay(item.fid, item.name, item.sourceId) },
+                onLongPress = { item -> correcting = item },
+            )
+        } else {
+            DirContentGrid(
+                entries = entries,
+                colors = colors,
+                onPlay = { e -> onPlay(e.fid, e.name, currentDir.sourceId) },
+            )
+        }
+    }
+
+    /*
+     * 长按纠错对话框。
+     *
+     * 放在 Column 外面（Dialog 是独立窗口），但要在同一个
+     * Composable 作用域里才能改 correcting 状态。
+     */
+    correcting?.let { item ->
+        CorrectOtherDialog(
+            item = item,
+            components = components,
+            colors = colors,
+            onDismiss = { correcting = null },
+            onCorrected = { refreshTick++ },
+        )
+    }
+}
+
+/** 顶层：「其他」条目。 */
+@Composable
+private fun TopLevelGrid(
+    items: List<OtherMediaStore.Item>,
+    colors: AppColors,
+    onOpenDir: (OtherMediaStore.Item) -> Unit,
+    onPlayFile: (OtherMediaStore.Item) -> Unit,
+    onLongPress: (OtherMediaStore.Item) -> Unit,
+) {
+    if (items.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("这里还是空的", color = colors.textDim, fontSize = 14.sp)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "刮削时认不出是哪部影视的视频会收在这里",
+                    color = colors.textDim.copy(alpha = 0.7f),
+                    fontSize = 11.sp,
+                )
+            }
+        }
+        return
+    }
+
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(3),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        items(items, key = { it.fid }) { item ->
+            OtherCell(
+                name = item.name,
+                thumbnail = item.thumbnail,
+                isDir = item.isDir,
+                colors = colors,
+                onClick = {
+                    // 目录 → 进去；文件 → 直接播
+                    if (item.isDir) onOpenDir(item) else onPlayFile(item)
+                },
+                onLongClick = { onLongPress(item) },
+            )
+        }
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+/** 目录内：可播的视频列表。 */
+@Composable
+private fun DirContentGrid(
+    entries: List<DriveEntry>,
+    colors: AppColors,
+    onPlay: (DriveEntry) -> Unit,
+) {
+    if (entries.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text("没有可播放的视频", color = colors.textDim, fontSize = 12.sp)
+        }
+        return
+    }
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(3),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        items(entries, key = { it.fid }) { e ->
+            OtherCell(
+                name = e.name,
+                thumbnail = null,
+                isDir = false,
+                colors = colors,
+                onClick = { onPlay(e) },
+            )
+        }
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+/** 一个「其他」格子（顶层条目和目录内视频共用）。 */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun OtherCell(
+    name: String,
+    thumbnail: String?,
+    isDir: Boolean,
+    colors: AppColors,
+    onClick: () -> Unit,
+    /** 长按纠错。目录内的视频不需要，传 null。 */
+    onLongClick: (() -> Unit)? = null,
+) {
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            ),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(6.dp))
+                .background(colors.surfaceHigh),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (thumbnail != null) {
+                AsyncImage(
+                    model = thumbnail,
+                    contentDescription = name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                /*
+                 * 没有缩略图 → 首字占位。
+                 *
+                 * 用首字而不是灰块：用户能立刻认出是哪个文件，
+                 * 而灰块看起来像加载失败（这个教训在 PosterCard 上踩过）。
+                 */
+                Text(
+                    text = if (isDir) "📁" else name.take(1).uppercase(),
+                    color = colors.accent.copy(alpha = 0.65f),
+                    fontSize = if (isDir) 22.sp else 26.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+
+            if (isDir) {
+                Text(
+                    "文件夹",
+                    color = colors.textMain,
+                    fontSize = 8.sp,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(4.dp)
+                        .background(colors.bg.copy(alpha = 0.72f), RoundedCornerShape(3.dp))
+                        .padding(horizontal = 3.dp, vertical = 1.dp),
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            name,
+            color = colors.textMain,
+            fontSize = 10.sp,
+            lineHeight = 13.sp,
+            maxLines = 2,
+        )
+    }
+}

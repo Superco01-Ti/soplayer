@@ -500,6 +500,30 @@ fun CorrectOtherDialog(
                                         )
                                     )
                                 } else {
+                                    /*
+                                     * 单个文件升格：**必须解析文件名拿集号**。
+                                     *
+                                     * ## 之前写死 episode=1（真机 bug）
+                                     *
+                                     * 「悬案」从「其他」拉回来时，17 个文件
+                                     * （`01.mkv`…`17临时.mp4`、
+                                     * `S01E01.mp4`/`S01E02.mp4`）全部被写成
+                                     * `S01E01` —— 文件名里明明有集号。
+                                     *
+                                     * 后果：详情页 17 个文件挤成「第 1 集的 17 个
+                                     * 版本」，选集形同虚设，用户以为识别坏了。
+                                     *
+                                     * ## 解析顺序
+                                     *
+                                     * `hasEpisodeMark` 的（S01E02、第5集）最可靠，
+                                     * 其次纯数字（`07.mkv` → 第 7 集），
+                                     * 都拿不到才退回 1（总得给个值，至少能播）。
+                                     */
+                                    val parsed = NameParser.parseFile(item.name)
+                                    val ep = parsed.episode
+                                        ?: parsed.bareNumber?.takeIf { it in 1..10000 }
+                                        ?: 1
+                                    val sn = parsed.season ?: 1
                                     components.store.saveFile(
                                         ScrapeStore.FileBinding(
                                             fileFid = item.fid,
@@ -507,8 +531,8 @@ fun CorrectOtherDialog(
                                             mediaType = cand.mediaType,
                                             tmdbId = cand.id,
                                             tmdbName = cand.localizedName.ifEmpty { cand.originalName },
-                                            season = 1,
-                                            episode = 1,
+                                            season = sn,
+                                            episode = ep,
                                             confidence = 1f,
                                             manual = true,
                                             updatedAt = System.currentTimeMillis(),

@@ -1071,15 +1071,64 @@ class ScrapeRunner(
         for (src in work.sources.filter { !it.isFile }) {
             val binding = components.store.loadSeries(src.dirFid) ?: continue
             try {
-                val entries = effectiveListDir(src.dirFid)
-                    .filter { it.isMedia || it.isArchive }
-                if (entries.isEmpty()) continue
-                val files = entries.map {
-                    ScrapeService.FileInput(fid = it.fid, name = it.name, dirHint = binding.dirName)
+                /*
+                 * 文件列表优先从**索引**取，而不是重新列目录。
+                 *
+                 * ## 为什么（真机：披荆斩棘列到 0 个文件）
+                 *
+                 * `effectiveListDir` 在 `rescanWork` 里绑的是默认夸克源，
+                 * 而这条绑定的 fid 未必在那个源的可见范围内 ——
+                 * 真机现象是日志「列到 0 个媒体文件」，于是季号、
+                 * 集号全部重算不了，用户点多少次补全都没用。
+                 *
+                 * 索引是网盘的本地镜像（62 个子项都在），直接读它
+                 * 既准确又零请求。
+                 */
+                val indexed = components.driveIndex.children(src.dirFid)
+                    .filter { it.kind == DriveIndex.NodeKind.File && it.isMedia }
+                    .map {
+                        ScrapeService.FileInput(
+                            fid = it.fid,
+                            name = it.name,
+                            dirHint = binding.dirName,
+                        )
+                    }
+                val files = if (indexed.isNotEmpty()) {
+                    indexed
+                } else {
+                    // 索引里没有 → 退回实时列目录
+                    effectiveListDir(src.dirFid)
+                        .filter { it.isMedia || it.isArchive }
+                        .map {
+                            ScrapeService.FileInput(
+                                fid = it.fid,
+                                name = it.name,
+                                dirHint = binding.dirName,
+                            )
+                        }
                 }
-                val eps = components.serviceOrNull()
-                    ?.assignEpisodes(files, binding.season ?: 1)
-                    ?: continue
+                DevLog.i("Scrape", "重算目录 ${binding.dirName}：拿到 ${files.size} 个媒体文件")
+                if (files.isEmpty()) continue
+                /*
+                 * 季号：**先按目录名里的年份重新解析**，再用它当默认季。
+                 *
+                 * ## 为什么不能直接用 binding.season（真机：披荆斩棘2025）
+                 *
+                 * 老的绑定 `season` 是 null（识别时没算季），于是
+                 * `?: 1` 把 2025 那季永远定成第 1 季 —— 用户点了
+                 * 「TMDB 信息补全」也改不过来，因为这里只重算集号、
+                 * 没重算季号。
+                 *
+                 * TMDB 里它是 S5（S1=2021、S5=2025、S6=2026），
+                 * 靠目录名「披荆斩棘2025」的年份匹配才对得上。
+                 */
+                val svc = components.serviceOrNull() ?: continue
+                val seasonNum = svc.resolveSeason(
+                    dirName = binding.dirName,
+                    tvId = binding.tmdbId,
+                    mediaType = binding.mediaType,
+                )
+                val eps = svc.assignEpisodes(files, seasonNum)
                 if (eps.isEmpty()) continue
 
                 /*
@@ -1096,16 +1145,26 @@ class ScrapeRunner(
                         season = it.season,
                         episode = it.episode,
                         dirHint = it.dirHint,
+                        partHint = it.partHint,
                     )
                 }
 
                 val changed = epNumbersDiffer(binding.episodes, stored)
+                val seasonChanged = binding.season != (if (seasonNum != 1) seasonNum else null)
                 components.store.saveSeries(
                     binding.copy(
                         episodes = stored,
+                        // 季号也写回去 —— 否则下次进来又退回第 1 季
+                        season = if (seasonNum != 1) seasonNum else null,
                         updatedAt = System.currentTimeMillis(),
                     )
                 )
+                if (seasonChanged) {
+                    DevLog.i(
+                        "Scrape",
+                        "重算季号：${binding.dirName} 第 $seasonNum 季（按目录年份匹配）",
+                    )
+                }
                 if (changed) {
                     DevLog.i("Scrape", "重算集号：${binding.dirName} ${stored.size} 集（有变化）")
                 }
@@ -1116,27 +1175,58 @@ class ScrapeRunner(
             }
         }
 
-        // ② 文件级：逐个重新解析
+        /*
+         * ② 文件级：**整批**重算，不是逐个解析。
+         *
+         * ## 为什么必须整批（真机：伟大的长征 E0 有 240 个版本）
+         *
+         * 那 336 个文件叫 `12(2).mkv`、`09(2).mkv`、`39.mkv` ——
+         * 全是纯数字带副本后缀。逐个 `NameParser.parseFile` 只能拿到
+         * `bareNumber`，而「这个数字是集号还是分辨率」必须看
+         * **同目录的序列**才能判断。
+         *
+         * 原先这里逐个解析 → 拿不到 episode → 全部保持原值 0 →
+         * 详情页出现「第 0 集 · 240 个版本」。
+         *
+         * `assignEpisodes` 就是干这个的：它按 dirHint 分组判序列。
+         * 把文件级绑定当成一个虚拟目录喂给它，一次算准。
+         */
+        val fileSources = work.sources.filter { it.isFile }
+        if (fileSources.isEmpty()) return
+
+        val bindings = fileSources.mapNotNull { src ->
+            components.store.loadFile(src.dirFid)?.let { it to src }
+        }
+        if (bindings.isEmpty()) return
+
+        // 用文件名当 FileInput，dirHint 用绑定里已有的（区分画质子目录）
+        val inputs = bindings.map { (b, _) ->
+            ScrapeService.FileInput(
+                fid = b.fileFid,
+                name = b.fileName,
+                dirHint = "",
+            )
+        }
+        val assigned = components.serviceOrNull()?.assignEpisodes(inputs, 1) ?: return
+        if (assigned.isEmpty()) return
+
+        val byFid = assigned.associateBy { it.fileFid }
         var fixed = 0
-        for (src in work.sources.filter { it.isFile }) {
-            val b = components.store.loadFile(src.dirFid) ?: continue
-            val parsed = NameParser.parseFile(b.fileName)
-            val ep = parsed.episode
-                ?: parsed.bareNumber?.takeIf { it in 1..10000 }
-                ?: continue
-            val sn = parsed.season ?: b.season
-            if (ep == b.episode && sn == b.season) continue
+        for ((b, _) in bindings) {
+            val a = byFid[b.fileFid] ?: continue
+            // 还是算不出来（episode 没变）就跳过，别无意义写盘
+            if (a.season == b.season && a.episode == b.episode) continue
             components.store.saveFile(
                 b.copy(
-                    season = sn,
-                    episode = ep,
+                    season = a.season,
+                    episode = a.episode,
                     updatedAt = System.currentTimeMillis(),
                 )
             )
             fixed++
         }
         if (fixed > 0) {
-            DevLog.i("Scrape", "重算集号：${work.title} 修正 $fixed 个文件的集号")
+            DevLog.i("Scrape", "重算集号：${work.title} 修正 $fixed 个文件的集号（整批）")
         }
     }
 

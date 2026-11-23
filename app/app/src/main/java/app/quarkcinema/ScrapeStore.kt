@@ -98,6 +98,13 @@ class ScrapeStore(
             val episode: Int,
             /** 文件所在目录名（画质标签常写在这里，详情页要用）。 */
             val dirHint: String = "",
+            /**
+             * 综艺分段标记（上/中/下/纯享版/花絮…）。
+             *
+             * 同一期里的不同片段，内容完全不同。有它时详情页要显示
+             * 成独立条目，不能并成同一集的多个画质版本。
+             */
+            val partHint: String? = null,
         )
     }
 
@@ -290,6 +297,7 @@ class ScrapeStore(
                                     season = e.optInt("season", 1),
                                     episode = e.optInt("episode", 0),
                                     dirHint = e.optString("dirHint"),
+                                    partHint = e.optString("partHint").takeIf { it.isNotBlank() },
                                 )
                             }
                         } ?: emptyList(),
@@ -392,7 +400,8 @@ class ScrapeStore(
                             .put("fileName", e.fileName)
                             .put("season", e.season)
                             .put("episode", e.episode)
-                            .put("dirHint", e.dirHint),
+                            .put("dirHint", e.dirHint)
+                            .put("partHint", e.partHint ?: ""),
                     )
                 }
                 seriesArr.put(

@@ -75,7 +75,24 @@ class ScrapeComponents(context: Context) {
             store = store,
             dir = File(app.filesDir, "scrape"),
             log = { msg -> android.util.Log.w("Scrape", msg) },
-        )
+        ).also { lib ->
+            /*
+             * 注入「查目录下视频」的能力，用于剔除重复资源。
+             *
+             * 真机：复活男网盘里只有 1 个 mp4，却显示「2 版」——
+             * 目录级绑定 + 文件级绑定指向同一个文件，算了两份。
+             *
+             * 查索引而不是再列一次网盘：索引是网盘的本地镜像，
+             * 零网络开销，且 buildCatalog 会被频繁调用。
+             */
+            lib.fileFidsOfDir = { dirFid ->
+                driveIndex.children(dirFid)
+                    .asSequence()
+                    .filter { it.kind == DriveIndex.NodeKind.File && it.isMedia }
+                    .map { it.fid }
+                    .toSet()
+            }
+        }
     }
 
     /**
@@ -150,6 +167,13 @@ class ScrapeComponents(context: Context) {
             store = store,
             // 同名候选消歧用：查详情拿集数
             detailOf = { id, mediaType -> client.detail(id, mediaType) },
+            /*
+             * 综艺按年份匹配季号要用它（真机：披荆斩棘2025 显示成第 1 季）。
+             *
+             * 这里漏注入的话 `resolveSeason` 会打印「seasonsOf 未注入」
+             * 并静默退回 S1 —— 季号永远改不过来。
+             */
+            seasonsOf = { tvId -> client.tvSeasons(tvId) },
         )
     }
 }

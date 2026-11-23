@@ -58,6 +58,26 @@ class MediaLibrary(
      */
     var aliveSourceIds: Set<String>? = null
 
+    /**
+     * 网盘索引：查某个目录下所有视频的 fid。
+     *
+     * ## 为什么在这里（和 [aliveSourceIds] 同样的理由）
+     *
+     * `buildCatalog` 有多个调用点，每个都传一遍去重闭包容易漏。
+     * 用可变属性 + 一次注入，所有调用点自动一致。
+     *
+     * ## 解决什么（真机：复活男显示 2 版，网盘里只有 1 个 mp4）
+     *
+     * 目录级绑定那份 `episodes` 是空的（识别成功但还没算集），
+     * 于是「文件级绑定的 fid 是否已被目录收录」判断不出来 →
+     * 同一个 mp4 被算成 2 份资源。
+     *
+     * 有索引就能直接问：「这个 fid 是某个已绑定目录的子项吗？」
+     *
+     * null = 不做这层去重（单测 / 索引还没加载）。
+     */
+    var fileFidsOfDir: ((dirFid: String) -> Set<String>)? = null
+
     // ============================================================ 数据模型
 
     /** 一部作品的元信息（来自 TMDB，缓存下来的）。 */
@@ -164,6 +184,34 @@ class MediaLibrary(
         val isMovie: Boolean get() = meta.mediaType == 2
         val isTv: Boolean get() = meta.mediaType == 3
 
+        /**
+         * 是不是综艺。
+         *
+         * ## 为什么单独暴露（真机：披荆斩棘显示成「剧集」）
+         *
+         * 综艺在 TMDB 的 mediaType 也是 3（tv），和剧集没法靠
+         * mediaType 区分 —— 必须靠 `meta.isVariety`
+         * （`type=Reality` 或 genre 10764）。
+         *
+         * 早先 `Work` 只有 isMovie/isTv，详情页就只能显示「剧集」。
+         * 综艺分类在**聚合层**是对的（Campaign.variety 单独一块），
+         * 但一进详情页就退回成「剧集」，用户看着矛盾。
+         */
+        val isVariety: Boolean get() = isTv && meta.isVariety
+
+        /**
+         * 展示用的类型文案：综艺 / 电影 / 剧集。
+         *
+         * 详情页和搜索列表都用它，避免两处各写一份 if-else
+         * 导致「搜索里写综艺、详情里写剧集」这种不一致。
+         */
+        val typeLabel: String
+            get() = when {
+                isMovie -> "电影"
+                isVariety -> "综艺"
+                else -> "剧集"
+            }
+
         /** 资源份数。>1 说明有多版本可选。 */
         val sourceCount: Int get() = sources.size
 
@@ -195,12 +243,31 @@ class MediaLibrary(
             }
 
             return byProvider.map { (provider, dirs) ->
-                // season → episode → variants（跨目录合并）
-                val bySeason = LinkedHashMap<Int, LinkedHashMap<Int, MutableList<EpisodeVariant>>>()
+                /*
+                 * season → (episode, partHint) → variants
+                 *
+                 * ## 键里为什么要带 partHint（真机：披荆斩棘）
+                 *
+                 * 综艺一期的名字：`第1期上`、`第1期中`、`第1期（下）`、
+                 * `纯享版第1期`、`独家超长花絮第1期`……全都解析成
+                 * `episode=1`。
+                 *
+                 * 只按 episode 分组的话，第 1 集会有 8 个「版本」，
+                 * 用户点播放根本不知道会播正片还是花絮。
+                 *
+                 * 带上 partHint 后：
+                 * · `第1期上` → (1, "上") 单独一格
+                 * · `第1期中` → (1, "中") 单独一格
+                 * · 两个 `第1期上`（不同画质）→ 仍然合并成「2 版本」
+                 *
+                 * 这样既不丢片段，又保住真正的多版本语义。
+                 */
+                val bySeason =
+                    LinkedHashMap<Int, LinkedHashMap<Pair<Int, String?>, MutableList<EpisodeVariant>>>()
                 for (src in dirs) {
                     for (e in src.episodes) {
                         val eps = bySeason.getOrPut(e.season) { LinkedHashMap() }
-                        eps.getOrPut(e.episode) { ArrayList() }.add(
+                        eps.getOrPut(e.episode to e.partHint) { ArrayList() }.add(
                             EpisodeVariant(
                                 fileFid = e.fileFid,
                                 fileName = e.fileName,
@@ -214,6 +281,7 @@ class MediaLibrary(
                                 // 压缩包要标记出来：播放前先云解压
                                 isArchive = e.fileName.substringAfterLast('.', "")
                                     .lowercase() in ARCHIVE_SUFFIX,
+                                partHint = e.partHint,
                             )
                         )
                     }
@@ -234,7 +302,8 @@ class MediaLibrary(
                     seasons = bySeason.map { (season, eps) ->
                         SeasonEpisodes(
                             season = season,
-                            episodes = eps.map { (num, variants) ->
+                            episodes = eps.map { (key, variants) ->
+                                val (num, part) = key
                                 EpisodeGroup(
                                     season = season,
                                     episode = num,
@@ -242,14 +311,51 @@ class MediaLibrary(
                                         // 同一份文件可能被两个目录重复收录，去重
                                         .distinctBy { it.fileFid }
                                         .sortedByDescending { it.quality.rank },
+                                    partHint = part,
                                 )
-                            }.sortedBy { it.episode },
+                            }
+                                /*
+                                 * 排序：先按集号，同集内正片在前、
+                                 * 分段按「上/中/下 → 其他」排。
+                                 *
+                                 * 用户翻综艺时先看到正片，再看到花絮彩蛋，
+                                 * 顺序符合直觉。
+                                 */
+                                .sortedWith(
+                                    compareBy<EpisodeGroup> { it.episode }
+                                        .thenBy { partRank(it.partHint) }
+                                ),
                         )
                     }.sortedBy { it.season },
                 )
             }
         }
+    /**
+     * 分段的展示顺序。
+     *
+     * 正片（null）最前，然后按播出顺序：上 → 中 → 下 → 纯享版 →
+     * 花絮 → 彩蛋 → 其他。用户翻综艺时先看到正片。
+     */
+
+    private fun partRank(part: String?): Int = when (part) {
+        null -> 0
+        "上" -> 1
+        "中" -> 2
+        "下" -> 3
+        "纯享版" -> 10
+        "舞台纯享" -> 11
+        "抢先看" -> 20
+        "超前营业" -> 21
+        "会员彩蛋" -> 30
+        "彩蛋" -> 31
+        "独家超长花絮", "超长花絮" -> 40
+        "花絮" -> 41
+        "幕后" -> 42
+        "加更" -> 43
+        else -> 50
     }
+    }
+
 
     /**
      * 某一集的可选版本。
@@ -273,6 +379,13 @@ class MediaLibrary(
          * 那样每处调用都要重复一遍逻辑，漏一处就变成「点了没反应」。
          */
         val isArchive: Boolean = false,
+        /**
+         * 综艺分段标记（上/中/下/纯享版/花絮…）。
+         *
+         * 同一期的不同片段，内容完全不同 —— 不是「画质版本」。
+         * 分组时按它拆开，详见 [Work.seasonGroups]。
+         */
+        val partHint: String? = null,
     )
 
     /** 一集的聚合：多个画质版本。 */
@@ -287,6 +400,13 @@ class MediaLibrary(
         val title: String? = null,
         /** TMDB 该集剧照相对路径。同样异步补。 */
         val stillPath: String? = null,
+        /**
+         * 综艺分段标记。null = 正常正片/剧集。
+         *
+         * 非 null 时这一格是「第 N 期的某个片段」（上集/花絮/纯享版），
+         * UI 要在集号旁边标出来，否则用户看到的是一堆重复的 E1。
+         */
+        val partHint: String? = null,
     ) {
         /** 有多个可播版本（UI 上标「N 个版本」）。 */
         val hasVariants: Boolean get() = variants.size > 1
@@ -386,6 +506,26 @@ class MediaLibrary(
      * @param files 单集级绑定（混装目录里每个文件一条）
      * @param dirNameOf 目录 fid → 目录名。用于展示
      */
+    /**
+     * 这个 fid 是真 id 还是「路径」。
+     *
+     * ## 判据
+     *
+     * 夸克/UC 等网盘的 fid 是 32 位十六进制，**不含 `/`**。
+     * WebDAV / SMB 用路径寻址（`夸克/来自：分享/xxx/yyy.mkv`），
+     * 所以含 `/` 的必然是路径型 fid。
+     *
+     * ## 为什么要判这个
+     *
+     * 用户的 WebDAV 源挂的就是同一个夸克网盘 → 同一批文件被扫两遍
+     * → 「2 个真实视频」显示成「4 个版本」。剔除路径型那条即可。
+     *
+     * 但不能无脑剔：只配了 WebDAV 源的用户，所有 fid 都含 `/`。
+     * 所以调用方要先用 `any { isRealFid(...) }` 判断「有没有真 fid 资源」。
+     */
+
+    internal fun isRealFid(fid: String): Boolean = fid.isNotBlank() && !fid.contains('/')
+
     fun buildCatalog(
         bindings: List<ScrapeStore.SeriesBinding>,
         files: List<ScrapeStore.FileBinding> = emptyList(),
@@ -448,10 +588,62 @@ class MediaLibrary(
          * （比如某部剧既有整季目录、又有一个单集散落在收藏夹里），
          * 那时会合并成同一部作品的多个资源，这是对的。
          */
+        /*
+         * 先收集「已被目录级绑定收录的文件 fid」。
+         *
+         * ## 为什么要（真机：复活男显示 2 版，其实只有 1 个 mp4）
+         *
+         * 复活男的目录 `21f83c…` 里有三个文件：
+         * ```
+         * xxx.ass   字幕
+         * xxx.mp4   视频   ← 唯一的视频
+         * xxx.srt   字幕
+         * ```
+         * 同时**这个 mp4 自己还有一条文件级绑定** `3e5a99f9…`。
+         *
+         * 两条绑定指向同一个物理文件 → 算成 2 份资源 → 卡片显示
+         * 「2 版」，用户以为是两个不同版本，其实只有一个视频。
+         *
+         * 野兽之心同理：目录里就 1 个 mkv，却又有一条文件级绑定指向它。
+         *
+         * 判据两条（任一成立就算已被收录）：
+         *
+         * ① 文件级绑定的 fileFid 出现在某个目录的 `episodes` 里
+         * ② 有索引时，这个 fid 是某个已绑定目录的直接子项
+         *
+         * ② 是补 ① 的漏：目录级绑定识别成功但 `episodes` 为空
+         * （还没算集）时，① 判断不出来，仍会重复计一份。
+         */
+        val coveredByDir = HashSet<String>(256)
+        for (s in grouped.values) {
+            for (src in s) {
+                if (src.isFile) continue
+                for (e in src.episodes) coveredByDir.add(e.fileFid)
+                // ① 补漏：用索引查目录下所有视频
+                this@MediaLibrary.fileFidsOfDir?.let { f ->
+                    coveredByDir.addAll(f(src.dirFid))
+                }
+            }
+        }
+
         for (f in files) {
             if (f.tmdbId <= 0) continue
             // 同目录级绑定：源已删除的不显示
             if (aliveSourceIds != null && f.sourceId !in aliveSourceIds) continue
+            /*
+             * 已被目录级绑定收录 → 跳过。
+             *
+             * 只在「同一作品的目录里确实有它」时跳过，所以不会误伤
+             * 「某集散落在别的盘、剧组目录里没有」的情况 ——
+             * 那种 fileFid 不在 coveredByDir 里，照常保留。
+             */
+            if (f.fileFid in coveredByDir) {
+                DevLog.i(
+                    "Library",
+                    "跳过重复资源：${f.fileName}（已被目录级绑定收录）",
+                )
+                continue
+            }
             grouped.getOrPut(f.tmdbId) { ArrayList() }.add(
                 Source(
                     dirFid = f.fileFid,
@@ -491,6 +683,57 @@ class MediaLibrary(
         val tv = ArrayList<Work>()
         val variety = ArrayList<Work>()
         val others = ArrayList<Work>()
+
+        /*
+         * 剔除「伪 fid」资源（真机：偷窥者显示 4 版，其实 2 版）。
+         *
+         * ## 什么是伪 fid
+         *
+         * 用户的 WebDAV 源挂的是同一个夸克网盘。于是同一批文件
+         * 被扫了两遍，第二条的「fid」其实是**路径**：
+         *
+         * ```
+         * quark    fid=eaddd3b9…                          The.Voyeurs.2021.1080p.mp4
+         * webdav:1 fid=夸克/The.Voyeurs.2021.1080p.mp4      The.Voyeurs.2021.1080p.mp4
+         * ```
+         *
+         * 夸克 fid 是 32 位十六进制，不可能含 `/`；
+         * 含 `/` 的一律是外部源用路径寻址。
+         *
+         * ## 为什么按 fid 形态判，而不是按 dirName 去重
+         *
+         * 同名资源可能是**真的多版本**：同一部剧的三个画质目录
+         * 都叫「幻视任务」（`4K SDR` / `HDR` / `SmartWeb` 在目录名
+         * 上不体现在这里），按名字去重会把它们错误合并成一份。
+         *
+         * 按「fid 是不是路径」判就精确：同一份文件只有一条真 fid，
+         * 路径那条纯属重复收录。
+         *
+         * ## 代价
+         *
+         * 如果用户**只**配了 WebDAV 源（没配夸克），所有 fid 都含 `/`，
+         * 那就全都删光了。所以只在「同作品同时存在真 fid 资源」时
+         * 才剔 —— 见下方 hasRealFid 判断。
+         */
+        for ((tmdbId, sources) in grouped.toList()) {
+            /*
+             * 剔除「伪 fid」资源。
+             *
+             * 伪 fid = 含 `/` 的路径（WebDAV/SMB 用路径寻址）。
+             * 夸克 fid 是 32 位十六进制，不含 `/`。
+             *
+             * 只在**同作品同时存在真 fid 资源**时才剔：只配了
+             * WebDAV 源的用户，所有 fid 都含 `/`，无脑剔会全删光。
+             */
+            val hasRealFid = sources.any { isRealFid(it.dirFid) }
+            if (hasRealFid) {
+                val uniq = sources.filterTo(ArrayList(sources.size)) { isRealFid(it.dirFid) }
+                if (uniq.size != sources.size) {
+                    DevLog.i("Library", "去重 tmdb=$tmdbId ${sources.size}→${uniq.size}（伪 fid）")
+                    grouped[tmdbId] = uniq
+                }
+            }
+        }
 
         for ((tmdbId, sources) in grouped) {
             /*

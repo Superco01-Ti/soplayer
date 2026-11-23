@@ -322,7 +322,7 @@ fun CorrectWorkDialog(
                                 fontSize = 13.sp,
                             )
                             Text(
-                                "${if (cand.isTv) "剧集" else "电影"} · ${cand.year ?: "?"} · ${cand.id}",
+                                "${cand.typeLabel} · ${cand.year ?: "?"} · ${cand.id}",
                                 color = colors.textDim,
                                 fontSize = 10.sp,
                             )
@@ -553,7 +553,7 @@ fun CorrectOtherDialog(
                                 fontSize = 13.sp,
                             )
                             Text(
-                                "${if (cand.isTv) "剧集" else "电影"} · ${cand.year ?: "?"} · ${cand.id}",
+                                "${cand.typeLabel} · ${cand.year ?: "?"} · ${cand.id}",
                                 color = colors.textDim,
                                 fontSize = 10.sp,
                             )

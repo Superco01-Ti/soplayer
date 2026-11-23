@@ -237,8 +237,40 @@ class TmdbClient(
         val year: Int?,
         /** 热度。多个候选分数接近时用来打破平局。 */
         val popularity: Double,
+        /**
+         * 类型 id 列表。来自搜索响应的 `genre_ids`。
+         *
+         * ## 为什么搜索也要它（Master 要的「类型精确到综艺」）
+         *
+         * 搜索结果里综艺和剧集的 mediaType 都是 3，光看 mediaType
+         * 分不出来 —— 「披荆斩棘」在搜索列表里会显示成「剧集」。
+         *
+         * 实测 TMDB 搜索响应带 `genre_ids`：
+         * ```
+         * 披荆斩棘   genre_ids=[10764]        ← 真人秀
+         * 凡人修仙传 genre_ids=[16, 10759]    ← 动画
+         * ```
+         * 所以不额外发请求就能标对。
+         */
+        val genreIds: List<Int> = emptyList(),
     ) {
         val isTv: Boolean get() = mediaType == 3
+
+        /**
+         * 是不是综艺（真人秀）。
+         *
+         * 判据和 [Detail.isVariety] 一致：genre 含 10764。
+         * 搜索响应没有 `type` 字段，只有 genre —— 够用了。
+         */
+        val isVariety: Boolean get() = isTv && GENRE_REALITY in genreIds
+
+        /** 展示用的类型文案：综艺 / 电影 / 剧集。 */
+        val typeLabel: String
+            get() = when {
+                !isTv -> "电影"
+                isVariety -> "综艺"
+                else -> "剧集"
+            }
     }
 
     /**
@@ -420,6 +452,21 @@ class TmdbClient(
                     mediaType = mediaType,
                     year = parseYear(dateStr),
                     popularity = o.optDouble("popularity", 0.0),
+                    /*
+                     * genre_ids 用来区分综艺和剧集。
+                     *
+                     * 两者 mediaType 都是 3，只看它就分不出来 ——
+                     * 「披荆斩棘」会显示成「剧集」。实测搜索响应
+                     * 带 genre_ids=[10764]，不额外发请求就能标对。
+                     */
+                    genreIds = buildList {
+                        o.optJSONArray("genre_ids")?.let { g ->
+                            for (j in 0 until g.length()) {
+                                val v = g.optInt(j, 0)
+                                if (v > 0) add(v)
+                            }
+                        }
+                    },
                 )
             )
         }
@@ -528,8 +575,51 @@ class TmdbClient(
             onBody = { body -> parseSeasons(body) },
         ) ?: emptyList()
 
-    data class SeasonInfo(val number: Int, val episodeCount: Int, val name: String)
+    /**
+     * 一季的概要。
+     *
+     * @param airDate 首播日期（`yyyy-MM-dd`）。按年份匹配季号要用它 ——
+     *        综艺的季名常是「2025」而不是「第 5 季」，但 air_date 一定对。
+     */
+    data class SeasonInfo(
+        val number: Int,
+        val episodeCount: Int,
+        val name: String,
+        val airDate: String? = null,
+    )
 
+    /**
+     * 按年份找季号。
+     *
+     * ## 为什么需要（真机：披荆斩棘2025 显示成第 1 季）
+     *
+     * 综艺的季在 TMDB 里是这样：
+     *
+     * ```
+     * S1  第 1 季   2021-08-12
+     * S5  2025     2025-08-08     ← 用户手里这个
+     * S6  2026     2026-08-15
+     * ```
+     *
+     * 目录名「披荆斩棘2025」里的年份是 2025，但原代码一律当第 1 季，
+     * 结果 2025 那季被标成第 1 季 —— 用户看到的季号是错的。
+     *
+     * 判据优先级：
+     * 1. 季名里含年份（`2025` 季名就叫 2025）
+     * 2. 首播日期年份
+     *
+     * @return 匹配到的季号；找不到返回 null（调用方退回默认季）
+     */
+    fun seasonOfYear(seasons: List<SeasonInfo>, year: Int): Int? {
+        if (year <= 0) return null
+        // ① 季名就是年份（综艺最常见）
+        seasons.firstOrNull { it.name.trim() == year.toString() }?.let { return it.number }
+        // ② 季名含年份
+        seasons.firstOrNull { it.name.contains(year.toString()) }?.let { return it.number }
+        // ③ 首播日期年份
+        seasons.firstOrNull { it.airDate?.startsWith(year.toString()) == true }?.let { return it.number }
+        return null
+    }
     // ============================================================ 单季集列表
 
     /**
@@ -627,6 +717,8 @@ class TmdbClient(
                     number = n,
                     episodeCount = o.optInt("episode_count", 0),
                     name = o.optString("name"),
+                    // 按年份匹配季号要用它（综艺季名是「2025」不是「第5季」）
+                    airDate = o.optString("air_date").takeIf { it.isNotBlank() },
                 )
             )
         }
@@ -862,7 +954,13 @@ class TmdbClient(
 
     companion object {
         /** TMDB genre id：真人秀/综艺。 */
-        private const val GENRE_REALITY = 10764
+        /**
+         * TMDB genre id：真人秀/综艺。
+         *
+         * internal 而不是 private：`Candidate.isVariety` 也要用它 ——
+         * 搜索结果的类型标签得靠它区分综艺和剧集。
+         */
+        internal const val GENRE_REALITY = 10764
 
         /** 详情页头图轮换张数。 */
         private const val GALLERY_SIZE = 3

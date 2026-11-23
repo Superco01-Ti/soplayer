@@ -82,6 +82,36 @@ object NameParser {
          * 分开返回，互不干扰。我们做不到那么细，但至少要分清形态。
          */
         val shape: Shape = Shape.Unknown,
+        /**
+         * 综艺的「分段」标记 —— 同一期里的不同片段。
+         *
+         * ## 为什么需要它（真机：披荆斩棘 62 个文件）
+         *
+         * 综艺一期的名字长这样：
+         *
+         * ```
+         * 2025.08.08-第1期上.mp4
+         * 2025.08.08-第1期中.mp4
+         * 2025.08.09-第1期（下）.mp4
+         * 2025.08.08-纯享版第1期.mp4
+         * 2025.08.11-独家超长花絮第1期.mp4
+         * 2025.08.12-会员彩蛋第1期.mp4
+         * 2025.08.13-漂流计划第1期.mp4
+         * 2025.08.14-超前营业第1期.mp4
+         * ```
+         *
+         * 它们**全是第 1 期**（`episode=1`），但内容完全不同 ——
+         * 上是上半集、下是下半集、纯享版是只留舞台、花絮是幕后。
+         *
+         * 不区分的话，第 1 集会有 8 个「版本」，用户点播放根本不知道
+         * 会播哪个。所以要把这个片段标记单独拎出来：
+         *
+         * · 有 partHint → 同一集的**不同片段**，标题要带上它
+         * · 无 partHint → 真正的多版本（不同画质/编码）
+         *
+         * 值形如「上」「中」「下」「纯享版」「花絮」「彩蛋」「抢先看」。
+         */
+        val partHint: String? = null,
     ) {
         /** 最优先的候选名。 */
         val primary: String? get() = candidates.firstOrNull()
@@ -128,7 +158,23 @@ object NameParser {
      *
      * 文件名的特点是有集号，且季集标记之后往往跟着**单集标题**要丢弃。
      */
-    fun parseFile(name: String): Parsed = parse(name, allowBareSeason = true)
+    /**
+     * 解析一个文件名。
+     *
+     * ## 分段标记在这里统一补（而不是散在 parse 的每个 return）
+     *
+     * `parse()` 内部有 4 个返回分支（正常、纯数字、只有标签…）。
+     * 早先只在最后一个分支算 `partHint`，结果「第1期上.2160p」这种
+     * 走到别的分支的文件拿不到分段 —— 界面上又变回一堆重复的 E1。
+     *
+     * 包一层统一补：只要认出了季集标记，就一定有分段判定。
+     */
+    fun parseFile(name: String): Parsed {
+        val r = parse(name, allowBareSeason = true)
+        if (!r.hasEpisodeMark || r.partHint != null) return r
+        val hint = parsePartHint(name) ?: return r
+        return r.copy(partHint = hint)
+    }
 
     // ================================================================ 主流程
 
@@ -337,6 +383,53 @@ object NameParser {
             hasEpisodeMark = hasMark,
             shape = if (cands.isEmpty()) Parsed.Shape.OnlyTags else Parsed.Shape.Titled,
         )
+    }
+
+    /**
+     * 认综艺的「分段」标记。
+     *
+     * ## 为什么需要（真机：披荆斩棘）
+     *
+     * 一期的名字：
+     * ```
+     * 2025.08.08-第1期上.mp4           → 上
+     * 2025.08.08-纯享版第1期.mp4        → 纯享版
+     * 2025.08.11-独家超长花絮第1期.mp4   → 花絮
+     * ```
+     * 全是 `episode=1`，但内容不同。不区分的话第 1 集会显示
+     * 8 个「版本」，用户点播放不知道播哪个。
+     *
+     * ## 判据
+     *
+     * 只认**明确的分段词**，不做模糊匹配 —— 认错比不认更糟
+     * （会把正片标成花絮）。按优先级返回第一个命中的。
+     *
+     * 顺序有讲究：先长词后短词（「纯享版」要先于「纯享」，
+     * 「超前营业」要先于「超前」）。
+     */
+    internal fun parsePartHint(rawName: String): String? {
+        val s = rawName.substringBeforeLast('.', rawName)
+
+        /*
+         * 上/中/下 单独判：它们常写成「第1期上」「第1期（下）」
+         * 「第1期中」，需要看「期/集」后面紧跟的那个字。
+         */
+        Regex("""第\s*\d{1,4}\s*[集话話期]\s*[（(]?\s*([上中下])\s*[)）]?""")
+            .find(s)?.let { return it.groupValues[1] }
+
+        /*
+         * 其他分段词：出现在任意位置都算。
+         * 长词在前，避免「纯享版」被「纯享」截断。
+         */
+        val parts = listOf(
+            "纯享版", "舞台纯享", "超前营业", "抢先看", "会员彩蛋",
+            "独家超长花絮", "超长花絮", "花絮", "彩蛋", "幕后",
+            "加更", "plus版", "PLUS版", "精华版", "未播",
+        )
+        for (p in parts) {
+            if (s.contains(p, ignoreCase = true)) return p
+        }
+        return null
     }
 
     // ================================================================ 季集标记

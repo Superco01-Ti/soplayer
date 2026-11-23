@@ -294,6 +294,7 @@ class LibraryScanner(
                                                         season = it.season,
                                                         episode = it.episode,
                                                         dirHint = it.dirHint,
+                                                        partHint = it.partHint,
                                                     )
                                                 },
                                             )

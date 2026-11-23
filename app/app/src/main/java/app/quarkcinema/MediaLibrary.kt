@@ -460,6 +460,29 @@ class MediaLibrary(
                     episodeCount = 1,
                     confidence = f.confidence,
                     isFile = true,
+                    /*
+                     * 文件级绑定也要有一条 episode 记录（真机「悬案」）。
+                     *
+                     * ## 不传会怎样
+                     *
+                     * `seasonGroups()` 全靠 `sources[].episodes` 聚合。
+                     * 文件级绑定这里传空的话，整部剧算不出任何季集 →
+                     * 详情页降级成「影片关系列表」，一个播放按钮一个文件，
+                     * 选集功能完全失效。
+                     *
+                     * 「悬案」17 个散装文件手动升格成影视，绑定表里的
+                     * season/episode 明明是对的，界面却看不到选集 ——
+                     * 就是卡在这一步。
+                     */
+                    episodes = listOf(
+                        ScrapeStore.SeriesBinding.EpisodeAssignment(
+                            fileFid = f.fileFid,
+                            fileName = f.fileName,
+                            season = f.season,
+                            episode = f.episode,
+                            dirHint = "",
+                        )
+                    ),
                 )
             )
         }

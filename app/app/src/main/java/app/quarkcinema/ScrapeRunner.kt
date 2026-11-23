@@ -275,11 +275,39 @@ class ScrapeRunner(
                     scanned += n
                 }
 
+                /*
+                 * ③ TMDB 信息补全（「重新识别」的真正语义）。
+                 *
+                 * 资源重搜只解决「这部片是谁」；补全解决「这部片
+                 * 的信息全不全」—— 海报/演职员/集数/每集标题剧照。
+                 *
+                 * 必须用**重搜后**的 work 信息吗？不用：tmdbId 没变
+                 * 的话 work 里的就是对的；变了的话下面重新取一次。
+                 */
+                val fresh = components.library.buildCatalog(
+                    bindings = components.store.allSeries(),
+                    files = components.store.allFiles(),
+                ).let { cat ->
+                    (cat.movies + cat.tvShows + cat.variety)
+                        .firstOrNull { it.tmdbId == work.tmdbId } ?: work
+                }
+                DevLog.i(
+                    "Scrape",
+                    "补全目标：${fresh.title} isTv=${fresh.isTv} 资源=${fresh.sources.size}",
+                )
+                enrichTmdbInfo(fresh) { stage, d, t ->
+                    _state.value = State.Scanning(
+                        LibraryScanner.Progress(
+                            d, t, "重新识别「${work.title}」· $stage", 0,
+                        )
+                    )
+                }
+
                 _state.value = State.Done(
                     mode = ScrapeMode.NATIVE,
                     dirs = scanned,
                     works = countWorks(),
-                    message = "已重新识别「${work.title}」：$scanned 个资源",
+                    message = "「${work.title}」TMDB 信息已补全",
                 )
                 onDone(true)
             } catch (e: CancellationException) {
@@ -832,6 +860,298 @@ class ScrapeRunner(
                 }
             }.awaitAll()
         }
+    }
+
+    /**
+     * TMDB 信息补全（「重新识别」的真正语义）。
+     *
+     * ## 三件事（Master 2026-11-24 明确）
+     *
+     * ```
+     * 重新识别 = TMDB 信息补全，包括：
+     *   ① 元信息（海报/简介/演职员/多图）
+     *   ② 集数（这部剧到底几季几集）
+     *   ③ 集数信息（每集的标题和剧照）
+     * ```
+     *
+     * 早先这里只做「重搜资源匹配」，Meta 只在**缺失时**才补
+     * （`fillMissingMeta` 里 `missingMeta` 会跳过已有的），
+     * 于是用户明明点了「重新识别」，海报还是旧的 —— 语义不符。
+     *
+     * ## 为什么强制重拉而不是只补缺
+     *
+     * 用户主动点这个菜单项 = 「我怀疑现在的不对」。只补缺的话，
+     * TMDB 那边改了海报/演职员，本地永远看不到。
+     *
+     * 代价：一次只处理这一部作品，1~2 个请求，可忽略。
+     *
+     * @param work 目标作品
+     * @param onProgress 进度回调（阶段名, 已完成, 总数）
+     */
+    private suspend fun enrichTmdbInfo(
+        work: MediaLibrary.Work,
+        onProgress: suspend (stage: String, done: Int, total: Int) -> Unit = { _, _, _ -> },
+    ) {
+        val tmdb = components.tmdb ?: run {
+            DevLog.w("Scrape", "补全跳过：没配 TMDB 凭证")
+            return
+        }
+        if (work.tmdbId <= 0) {
+            DevLog.w("Scrape", "补全跳过：tmdbId=${work.tmdbId}")
+            return
+        }
+
+        val isTv = work.isTv
+
+        // ① 元信息：强制重拉，不查缓存
+        onProgress("补全海报与演职员", 0, 1)
+        try {
+            val detail = tmdb.detail(work.tmdbId, if (isTv) 3 else 2)
+            if (detail != null) {
+                components.library.putMeta(MediaLibrary.metaOf(detail))
+                DevLog.i(
+                    "Scrape",
+                    "TMDB 补全：${work.title} 图${detail.galleryPaths.size} 演职员${detail.cast.size}",
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("Scrape", "补全元信息失败：${e.message}")
+        }
+        onProgress("补全海报与演职员", 1, 1)
+
+        if (!isTv) return
+
+        /*
+         * ② 集数 + ③ 集数信息：按季拉 TMDB 的集列表。
+         *
+         * ## 为什么按季而不是整部
+         *
+         * `seasonEpisodes` 一次只给一季。60 集的剧通常 1~2 季，
+         * 也就是 1~2 个请求。整部剧几百集全拉没有对应接口。
+         *
+         * ## 存哪
+         *
+         * 存 `EpisodeInfoStore`（按 tvId:season 索引），不碰绑定表 ——
+         * 那是刮削产物，这是 TMDB 补全数据，生命周期不同。
+         *
+         * 详情页读它来显示集名和剧照，命中缓存就不走网络。
+         */
+        /*
+         * 要补哪几季。
+         *
+         * ## 两条路都要（真机「悬案」踩的）
+         *
+         * · 目录级绑定：`seasonGroups()` 有季集结构 → 从它取
+         * · 文件级绑定：sources 里没有 episodes → `seasonGroups()` 返回空，
+         *   于是 `if (seasons.isEmpty()) return` 把后面**全部**跳过 ——
+         *   集数补全和重算集号都不执行。
+         *
+         * 「悬案」就是文件级绑定（17 个散装文件手动升格），
+         * 结果它一点都补不上。所以文件级要按各绑定自己的 season 取。
+         */
+        val seasons = run {
+            val fromDirs = work.seasonGroups()
+                .flatMap { it.seasons.asSequence() }
+                .map { it.season }
+            val fromFiles = work.sources
+                .asSequence()
+                .filter { it.isFile }
+                .mapNotNull { components.store.loadFile(it.dirFid)?.season }
+            (fromDirs + fromFiles).distinct().sorted().toList()
+        }
+        if (seasons.isEmpty()) {
+            DevLog.i("Scrape", "集数补全跳过：${work.title} 没有可用的季信息")
+            return
+        }
+
+        onProgress("补全集数信息", 0, seasons.size)
+        var done = 0
+        var tmdbTotal = 0
+        for (s in seasons) {
+            try {
+                val infos = tmdb.seasonEpisodes(work.tmdbId, s)
+                if (infos.isNotEmpty()) {
+                    tmdbTotal += infos.size
+                    components.episodeInfos.put(
+                        work.tmdbId,
+                        s,
+                        infos.map { Triple(it.number, it.name, it.stillPath) },
+                    )
+                    DevLog.i(
+                        "Scrape",
+                        "TMDB 集数补全：${work.title} 第 $s 季 ${infos.size} 集",
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("Scrape", "补全集数 S$s 失败：${e.message}")
+            }
+            done++
+            onProgress("补全集数信息", done, seasons.size)
+        }
+
+        /*
+         * 集数校验：TMDB 说几集 vs 本地解析出几集。
+         *
+         * ## 为什么要校验（真机痛点）
+         *
+         * 集分配完全靠**文件名**解析（`assignEpisodes`）。文件名不规整时
+         * 会解析失败，表现为详情页选集是空的 —— 但用户看不出为什么。
+         *
+         * 有了 TMDB 的集数就能给出判据：
+         *
+         * | 本地 | TMDB | 结论 |
+         * |---|---|---|
+         * | 0 | 24 | 文件命名解析不出来，需要改文件名 |
+         * | 24 | 24 | 正常 |
+         * | 26 | 24 | 多了 2 集（花絮/特别篇），正常 |
+         * | 8 | 24 | 只解析出 1/3，多半是命名不统一 |
+         *
+         * 只记日志不改数据 —— 自动「补齐」集号需要猜，
+         * 猜错比空着更糟（用户点第 5 集会播错文件）。
+         */
+        val localTotal = work.sources.sumOf { it.episodes.size }
+        if (tmdbTotal > 0) {
+            val diff = localTotal - tmdbTotal
+            val hint = when {
+                localTotal == 0 ->
+                    "本地一集都没解析出来，多半是文件名没有集号"
+                diff < -2 * (tmdbTotal / 10).coerceAtLeast(1) ->
+                    "本地比 TMDB 少很多，文件名可能不统一"
+                else -> "正常"
+            }
+            DevLog.i(
+                "Scrape",
+                "集数校验：${work.title} 本地 $localTotal 集 / TMDB $tmdbTotal 集 —— $hint",
+            )
+        }
+
+        /*
+         * ④ 重算集号（修已存在的错绑定）。
+         *
+         * ## 为什么必须有这一步（Master 报的「悬案」）
+         *
+         * 「悬案」是从「其他视频」手动升格成影视的。升格代码当时写死了
+         * `episode = 1`，于是 17 个文件（`01.mkv`…`17临时.mp4`、
+         * `S01E01.mp4`/`S01E02.mp4`）全变成「第 1 集的 17 个版本」——
+         * 文件名里明明有集号。
+         *
+         * 光修升格代码不够：**已经写错的数据还躺在绑定表里**。
+         * 用户点「TMDB 信息补全」就该把它修正，这也是这个功能的语义。
+         *
+         * ## 修什么、不修什么
+         *
+         * 只重算 season/episode，**不动 tmdbId 和 manual 标记** ——
+         * 用户手动选的片是对的，错的只是集号。
+         */
+        onProgress("重算集号", 0, 1)
+        rebuildEpisodeNumbers(work)
+        onProgress("重算集号", 1, 1)
+    }
+
+    /**
+     * 重算一部作品的集号（只改 season/episode，不动 tmdbId/manual）。
+     *
+     * 两条路分开走：
+     *
+     * | 绑定类型 | 怎么重算 |
+     * |---|---|
+     * | 目录级（series） | 重新列目录 → `assignEpisodes` 全套分配 |
+     * | 文件级（files） | 逐个重新解析文件名 |
+     *
+     * 目录级不能只按单个文件名解析：一部剧的集常常在多层画质子目录里
+     * （`剧名/4K SDR/01.mkv`），`assignEpisodes` 会按目录分组判序列，
+     * 单文件解析会漏掉这个上下文。
+     */
+    private suspend fun rebuildEpisodeNumbers(work: MediaLibrary.Work) {
+        // ① 目录级
+        for (src in work.sources.filter { !it.isFile }) {
+            val binding = components.store.loadSeries(src.dirFid) ?: continue
+            try {
+                val entries = effectiveListDir(src.dirFid)
+                    .filter { it.isMedia || it.isArchive }
+                if (entries.isEmpty()) continue
+                val files = entries.map {
+                    ScrapeService.FileInput(fid = it.fid, name = it.name, dirHint = binding.dirName)
+                }
+                val eps = components.serviceOrNull()
+                    ?.assignEpisodes(files, binding.season ?: 1)
+                    ?: continue
+                if (eps.isEmpty()) continue
+
+                /*
+                 * 换类型：ScrapeService.EpisodeAssignment → 绑定表那个。
+                 *
+                 * 两个类字段完全一样，历史原因各留了一份（一个在网络层
+                 * 一个在存储层，都不该反向依赖对方）。这里显式转换，
+                 * 让两边保持独立。
+                 */
+                val stored = eps.map {
+                    ScrapeStore.SeriesBinding.EpisodeAssignment(
+                        fileFid = it.fileFid,
+                        fileName = it.fileName,
+                        season = it.season,
+                        episode = it.episode,
+                        dirHint = it.dirHint,
+                    )
+                }
+
+                val changed = epNumbersDiffer(binding.episodes, stored)
+                components.store.saveSeries(
+                    binding.copy(
+                        episodes = stored,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                )
+                if (changed) {
+                    DevLog.i("Scrape", "重算集号：${binding.dirName} ${stored.size} 集（有变化）")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("Scrape", "重算集号失败 ${binding.dirName}：${e.message}")
+            }
+        }
+
+        // ② 文件级：逐个重新解析
+        var fixed = 0
+        for (src in work.sources.filter { it.isFile }) {
+            val b = components.store.loadFile(src.dirFid) ?: continue
+            val parsed = NameParser.parseFile(b.fileName)
+            val ep = parsed.episode
+                ?: parsed.bareNumber?.takeIf { it in 1..10000 }
+                ?: continue
+            val sn = parsed.season ?: b.season
+            if (ep == b.episode && sn == b.season) continue
+            components.store.saveFile(
+                b.copy(
+                    season = sn,
+                    episode = ep,
+                    updatedAt = System.currentTimeMillis(),
+                )
+            )
+            fixed++
+        }
+        if (fixed > 0) {
+            DevLog.i("Scrape", "重算集号：${work.title} 修正 $fixed 个文件的集号")
+        }
+    }
+
+    /** 集分配有没有实质变化（避免无意义的写盘）。 */
+    private fun epNumbersDiffer(
+        old: List<ScrapeStore.SeriesBinding.EpisodeAssignment>,
+        fresh: List<ScrapeStore.SeriesBinding.EpisodeAssignment>,
+    ): Boolean {
+        if (old.size != fresh.size) return true
+        val byFid = old.associateBy { it.fileFid }
+        for (n in fresh) {
+            val o = byFid[n.fileFid] ?: return true
+            if (o.season != n.season || o.episode != n.episode) return true
+        }
+        return false
     }
 
     private companion object {

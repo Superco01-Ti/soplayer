@@ -883,9 +883,9 @@ private fun WorkActionsDialog(
             Text("🔄", fontSize = 18.sp)
             Spacer(Modifier.width(12.dp))
             Column {
-                Text("重新识别", color = colors.textMain, fontSize = 13.sp)
+                Text("TMDB 信息补全", color = colors.textMain, fontSize = 13.sp)
                 Text(
-                    "忽略旧结果，重新搜索 TMDB（同名作品会按集数判断）",
+                    "重搜匹配 + 重拉海报演职员 + 补全集数与每集信息",
                     color = colors.textDim,
                     fontSize = 10.sp,
                 )

@@ -296,8 +296,7 @@ fun WorkDetailPage(
          * 所以季标签完全来自数据（`currentSeason`），
          * 不拿 TMDB 的 seasonCount 硬凑。
          */
-        if (work.isTv && currentSeason != null) {
-            item {
+        if (work.isTv && currentSeason != null) {            item {
                 Spacer(Modifier.height(18.dp))
                 SeasonTabs(
                     seasons = selected!!.seasons.map { it.season },
@@ -368,6 +367,24 @@ fun WorkDetailPage(
                         fontSize = 11.sp,
                     )
                 }
+                Spacer(Modifier.height(8.dp))
+                /*
+                 * 说清为什么没有选集。
+                 *
+                 * 集号完全靠文件名解析（`assignEpisodes`）。命名不规整
+                 * 就解析不出来，用户只看到「影片版本」会以为功能坏了。
+                 *
+                 * 给一句判据 + 可操作的建议，比空着强。
+                 */
+                Text(
+                    "没能从文件名解析出集号，所以按整目录播放。" +
+                        "把文件改成「剧名 S01E01」这类命名后，" +
+                        "长按海报选「TMDB 信息补全」即可重建选集。",
+                    color = colors.textDim,
+                    fontSize = 10.sp,
+                    lineHeight = 15.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
                 Spacer(Modifier.height(8.dp))
             }
             items(work.sources, key = { it.dirFid }) { source ->

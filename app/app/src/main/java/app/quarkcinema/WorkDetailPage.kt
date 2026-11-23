@@ -3,6 +3,9 @@ package app.quarkcinema
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,12 +14,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -25,10 +30,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,6 +75,15 @@ fun WorkDetailPage(
     /** 电影：播选中源；剧集：播某一集的某个画质版本。 */
     onPlaySource: (MediaLibrary.Source) -> Unit,
     onPlayVariant: (MediaLibrary.EpisodeVariant) -> Unit = {},
+    /**
+     * 拉某一季的 TMDB 集信息（集名 + 剧照）。
+     *
+     * 注入而不是直接建 TmdbClient：页面不认识网络层，单测也能塞假实现。
+     * null = 没有这个能力，选集格子只显示集号（优雅降级）。
+     *
+     * 按季调用，不是按集 —— 一部剧几百集，逐集请求会炸 TMDB 配额。
+     */
+    episodeInfoOf: (suspend (tvId: Int, season: Int) -> List<TmdbClient.EpisodeInfo>)? = null,
 ) {
     val colors = LocalAppColors.current
 
@@ -91,6 +108,29 @@ fun WorkDetailPage(
         ss.firstOrNull { it.season == selectedSeason } ?: ss.firstOrNull()
     }
 
+    /*
+     * 当前季的 TMDB 集信息（集名 + 剧照）。
+     *
+     * ## 为什么只拉当前季、且不落盘
+     *
+     * 用户一次只看一季，按季拉一次就够；几百集全拉会炸配额。
+     * 也不写进绑定表 —— 那是刮削的数据，不该被详情页的网络请求污染。
+     *
+     * 失败就留空：选集格子回退成只显示集号，不影响播放。
+     */
+    var episodeInfos by remember { mutableStateOf<Map<Int, TmdbClient.EpisodeInfo>>(emptyMap()) }
+    LaunchedEffect(work.tmdbId, currentSeason?.season) {
+        val seasonNum = currentSeason?.season ?: return@LaunchedEffect
+        val fetch = episodeInfoOf ?: return@LaunchedEffect
+        if (!work.isTv) return@LaunchedEffect
+        try {
+            episodeInfos = fetch(work.tmdbId, seasonNum).associateBy { it.number }
+        } catch (e: Exception) {
+            // 拉不到就保持集号视图，不打断用户
+            episodeInfos = emptyMap()
+        }
+    }
+
     /** 正在挑画质的那一集（null = 未弹窗）。 */
     var pickingEpisode by remember(work.tmdbId) {
         mutableStateOf<MediaLibrary.EpisodeGroup?>(null)
@@ -104,47 +144,23 @@ fun WorkDetailPage(
     ) {
         // ---------------------------------------------- 头图 + 标题
         item {
-            Box(modifier = Modifier.fillMaxWidth().height(240.dp)) {
-                val backdrop = work.meta.backdropUrl ?: work.meta.posterUrl
-                if (backdrop != null) {
-                    AsyncImage(
-                        model = backdrop,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    Box(Modifier.fillMaxSize().background(colors.surfaceHigh))
-                }
-
-                /*
-                 * 从透明到背景色的渐变。
-                 *
-                 * 没有它，图片下沿会「硬切」到页面背景，像图没加载完。
-                 * 有了它，标题像是从画面里浮出来的。
-                 */
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                0.45f to Color.Transparent,
-                                1f to colors.bg,
-                            )
-                        )
-                )
-
-                IconButton(
-                    onClick = onBack,
-                    modifier = Modifier.statusBarsPadding().padding(4.dp),
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "返回",
-                        tint = Color.White,
-                    )
-                }
+            /*
+             * 头图：最多 3 张轮换，比例放大到 320dp。
+             *
+             * 用一个 HorizontalPager 而不是三张叠着淡入淡出 ——
+             * Pager 天然支持手动滑动，用户想多看两张自己划就行。
+             * 自动轮播只是"没动手时的引导"，用户一划就停手。
+             */
+            val gallery = remember(work.tmdbId) {
+                val imgs = work.meta.galleryUrls
+                val fallback = listOfNotNull(work.meta.backdropUrl, work.meta.posterUrl)
+                (if (imgs.isNotEmpty()) imgs else fallback).distinct().take(3)
             }
+            GalleryHeader(
+                images = gallery,
+                colors = colors,
+                onBack = onBack,
+            )
         }
 
         // ---------------------------------------------- 标题区
@@ -265,7 +281,22 @@ fun WorkDetailPage(
             item {
                 Spacer(Modifier.height(12.dp))
                 EpisodeGrid(
-                    episodes = currentSeason.episodes,
+                    /*
+                     * 把 TMDB 的集名/剧照并进网盘集列表。
+                     *
+                     * 以网盘的集为准（用户手里有哪些集就显示哪些），
+                     * TMDB 只是补充信息 —— 它那边多出来的集不该显示，
+                     * 圣女那种"TMDB 有 211 集但网盘只有 26 集"的情况
+                     * 必须只显示 26 集。
+                     */
+                    episodes = currentSeason.episodes.map { ep ->
+                        episodeInfos[ep.episode]?.let { info ->
+                            ep.copy(
+                                title = info.name.takeIf { it.isNotBlank() },
+                                stillPath = info.stillPath,
+                            )
+                        } ?: ep
+                    },
                     onPick = { group ->
                         /*
                          * 单版本直接播，多版本弹画质选择。
@@ -313,6 +344,14 @@ fun WorkDetailPage(
             }
             items(work.sources, key = { it.dirFid }) { source ->
                 SourceRow(source, onPlay = { onPlaySource(source) })
+            }
+        }
+
+        // ---------------------------------------------- 演职员
+        if (work.meta.cast.isNotEmpty()) {
+            item {
+                Spacer(Modifier.height(20.dp))
+                CastRow(work.meta.cast, colors = colors)
             }
         }
 
@@ -371,6 +410,179 @@ fun WorkDetailPage(
             },
             onDismiss = { pickingEpisode = null },
         )
+    }
+}
+
+/**
+ * 详情页头图：最多 3 张横滑 + 自动轮播。
+ *
+ * ## 为什么用 HorizontalPager 而不是自己叠动画
+ *
+ * Pager 原生支持手动滑动和吸附，用户想多看两张自己划就行。
+ * 自动轮播只是"没动手时的引导"：一旦用户划过，就停在当前页，
+ * 不再自作主张跳走 —— 否则用户正看着第一张，画面突然变了很烦。
+ *
+ * 渐变从 0.5f 起（原来是 0.45f）：头图放大后，标题区需要更长的
+ * 过渡才不会有硬切感。
+ */
+@Composable
+private fun GalleryHeader(
+    images: List<String>,
+    colors: AppColors,
+    onBack: () -> Unit,
+) {
+    val pagerState = rememberPagerState(pageCount = { images.size })
+    val scope = rememberCoroutineScope()
+
+    // 自动轮播：只在没交互过时跑；用户划过就停
+    var userTouched by remember { mutableStateOf(false) }
+    LaunchedEffect(images.size) {
+        if (images.size < 2 || userTouched) return@LaunchedEffect
+        while (true) {
+            delay(4500)
+            val next = (pagerState.currentPage + 1) % images.size
+            pagerState.animateScrollToPage(next)
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxWidth().height(320.dp)) {
+        if (images.isEmpty()) {
+            Box(Modifier.fillMaxSize().background(colors.surfaceHigh))
+        } else {
+            HorizontalPager(state = pagerState) { page ->
+                AsyncImage(
+                    model = images[page],
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+
+            // 底部指示点：告诉用户有几张、现在第几张
+            if (images.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 58.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    repeat(images.size) { i ->
+                        Box(
+                            modifier = Modifier
+                                .size(if (pagerState.currentPage == i) 8.dp else 5.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (pagerState.currentPage == i) {
+                                        Color.White
+                                    } else Color.White.copy(alpha = 0.45f),
+                                )
+                        )
+                    }
+                }
+            }
+
+            /*
+             * 透明遮罩拦住 pager 的点击，只让"划"生效。
+             * 放在图片之上、指示点之下。
+             */
+            Box(modifier = Modifier.fillMaxSize().clickable { userTouched = true })
+        }
+
+        /*
+         * 从透明到背景色的渐变。
+         *
+         * 没有它，图片下沿会「硬切」到页面背景，像图没加载完。
+         */
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        0.5f to Color.Transparent,
+                        1f to colors.bg,
+                    )
+                )
+        )
+
+        IconButton(
+            onClick = onBack,
+            modifier = Modifier.statusBarsPadding().padding(4.dp),
+        ) {
+            Icon(
+                Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = "返回",
+                tint = Color.White,
+            )
+        }
+    }
+}
+
+/**
+ * 演职员头像横滑列表。
+ *
+ * ## 为什么头像缺失也要画圆圈
+ *
+ * TMDB 不少人没上传头像（profile_path 为 null）。不画的话那一格
+ * 直接消失，用户看到的是一串断档。画一个带首字的圆圈，
+ * 至少知道"这里有个人"。
+ */
+@Composable
+private fun CastRow(cast: List<TmdbClient.CastInfo>, colors: AppColors) {
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        Text(
+            "演职员",
+            color = colors.textMain,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        Spacer(Modifier.height(10.dp))
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            items(cast, key = { it.id }) { c ->
+                Column(
+                    modifier = Modifier.width(64.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(CircleShape)
+                            .background(colors.surfaceHigh),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        val avatar = c.avatarUrl
+                        if (avatar != null) {
+                            AsyncImage(
+                                model = avatar,
+                                contentDescription = c.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Text(
+                                text = c.name.take(1),
+                                color = colors.textDim,
+                                fontSize = 20.sp,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(5.dp))
+                    Text(
+                        text = c.name,
+                        color = colors.textMain,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = c.character,
+                        color = colors.textDim,
+                        fontSize = 9.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -589,8 +801,14 @@ private fun EpisodeGrid(
     if (episodes.isEmpty()) return
     val colors = LocalAppColors.current
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        // 每行 4 个
-        episodes.chunked(4).forEach { row ->
+        /*
+         * 每行 3 个（原来是 4 个）。
+         *
+         * 加了剧照后格子是 16:9 的图，一行 4 个在手机上每张只有
+         * 70dp 宽，剧照看不清、集名也挤成两行。3 个刚好能看清画面，
+         * 集名一行放得下。
+         */
+        episodes.chunked(3).forEach { row ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -603,8 +821,7 @@ private fun EpisodeGrid(
                         onPick = onPick,
                     )
                 }
-                // 补齐空位，保持网格对齐
-                repeat(4 - row.size) {
+                repeat(3 - row.size) {
                     Spacer(modifier = Modifier.weight(1f))
                 }
             }
@@ -621,62 +838,87 @@ private fun EpisodeCell(
     onPick: (MediaLibrary.EpisodeGroup) -> Unit,
 ) {
     /*
-     * ## 固定高度是必须的（低级但致命的错）
+     * 剧照 + 集号 + 集名。
      *
-     * `Row` 默认按每个子项**自己的内容高度**排，不做等高。
-     * 于是有「N 版本」角标的格子两行文字、没角标的一行 ——
-     * 同一行里高矮参差，网格看着像没对齐的补丁。
+     * ## 为什么集名/剧照的缺失也必须占位
      *
-     * 所以这里写死一个高度，并且**角标位置始终占位**
-     * （没角标时用透明的空文本占一行），保证：
-     *   · 所有格子等高
-     *   · 集号永远在同一条基线上
+     * TMDB 不一定每集都有剧照和名字，而 LazyColumn 里同一行的格子
+     * 必须等高 —— 有剧照的格子高、没剧照的矮，网格会参差得像补丁。
+     * 所以图片框**始终存在**，没剧照时画首字占位；
+     * 集名也是**始终占一行**，没名字时画透明文本。
      */
     Column(
         modifier = modifier
-            .height(CELL_HEIGHT)
             .clip(RoundedCornerShape(8.dp))
             .background(colors.surface)
-            .clickable { onPick(ep) }
-            .padding(vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+            .clickable { onPick(ep) },
     ) {
-        Text(
-            text = "${ep.episode}",
-            color = colors.textMain,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Medium,
-        )
-        Spacer(Modifier.height(2.dp))
-        /*
-         * 角标位始终存在。
-         *
-         * 没有多版本时画一条**透明**的同尺寸文字 ——
-         * 用 `if` 完全省掉的话，那一格就少一行高度，
-         * 又回到高矮参差的老问题。
-         */
-        Text(
-            text = if (ep.hasVariants) "${ep.variants.size} 版本" else "",
-            color = if (ep.hasVariants) colors.accent else Color.Transparent,
-            fontSize = 8.sp,
+        Box(
             modifier = Modifier
-                .background(
-                    if (ep.hasVariants) colors.accent.copy(alpha = 0.12f) else Color.Transparent,
-                    RoundedCornerShape(3.dp),
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(8.dp))
+                .background(colors.surfaceHigh),
+            contentAlignment = Alignment.Center,
+        ) {
+            val still = ep.stillUrl
+            if (still != null) {
+                AsyncImage(
+                    model = still,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
                 )
-                .padding(horizontal = 3.dp, vertical = 1.dp),
+            } else {
+                Text(
+                    text = "${ep.episode}",
+                    color = colors.textDim.copy(alpha = 0.5f),
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+
+            // 集号角标：始终在左下角，有剧照时压在图上
+            Text(
+                text = "E${ep.episode}",
+                color = Color.White,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(5.dp)
+                    .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(3.dp))
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+            )
+
+            // 多版本角标：右上角
+            if (ep.hasVariants) {
+                Text(
+                    text = "${ep.variants.size}版",
+                    color = Color.White,
+                    fontSize = 8.sp,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(5.dp)
+                        .background(colors.accent.copy(alpha = 0.85f), RoundedCornerShape(3.dp))
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+        }
+
+        Spacer(Modifier.height(5.dp))
+        // 集名固定一行；没有名字时透明占位，保证等高
+        Text(
+            text = ep.title ?: "",
+            color = colors.textMain,
+            fontSize = 10.sp,
+            lineHeight = 13.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 2.dp),
         )
     }
 }
-
-/**
- * 集格子高度。
- *
- * 按「集号 15sp + 间隙 + 角标 8sp 及其内边距」的实测内容高度取，
- * 留一点余量适配不同字号缩放。
- */
-private val CELL_HEIGHT = 54.dp
 
 /**
  * 画质选择弹窗。

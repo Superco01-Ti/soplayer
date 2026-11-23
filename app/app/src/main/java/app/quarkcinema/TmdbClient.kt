@@ -543,7 +543,11 @@ class TmdbClient(
         val overview: String,
         val airDate: String?,
         val runtime: Int?,
-    )
+        /** 该集剧照的相对路径。选集格子上用。 */
+        val stillPath: String? = null,
+    ) {
+        val stillUrl: String? get() = stillPath?.let { "$IMAGE_BASE$it" }
+    }
 
     /**
      * 某一季的全部集。
@@ -599,6 +603,7 @@ class TmdbClient(
                     overview = o.optString("overview"),
                     airDate = o.optString("air_date").takeIf { it.isNotBlank() },
                     runtime = o.optInt("runtime", 0).takeIf { it > 0 },
+                    stillPath = o.optString("still_path").takeIf { it.isNotBlank() },
                 )
             )
         }
@@ -665,20 +670,61 @@ class TmdbClient(
          * 国产综艺 TMDB 未必标 type=Reality，但 genre 通常有 10764。
          */
         val genreIds: List<Int> = emptyList(),
+        /**
+         * 头图候选（海报 + 横版大图），详情页顶部 3 张轮换用。
+         *
+         * 来自 `append_to_response=images`。TMDB 一部片常有上百张，
+         * 这里只留投票最高的前几张（见 parseDetail），控制体积。
+         *
+         * 顺序：backdrop 优先（横图铺头图不变形），海报兜底。
+         */
+        val galleryPaths: List<String> = emptyList(),
+        /**
+         * 演职员（取前若干）。来自 `append_to_response=credits`。
+         *
+         * 只存头像路径 + 名字 + 角色 —— 详情页要的就是这些，
+         * 存整个 credits 响应会把几百 KB 塞进绑定缓存。
+         */
+        val cast: List<CastInfo> = emptyList(),
     ) {
         val posterUrl: String? get() = posterPath?.let { "$IMAGE_BASE$it" }
         val backdropUrl: String? get() = backdropPath?.let { "$IMAGE_BASE$it" }
+
+        /** 头图完整 URL（已经带 base）。 */
+        val galleryUrls: List<String> get() = galleryPaths.mapNotNull { path ->
+            path.takeIf { it.isNotBlank() }?.let { "$IMAGE_BASE$it" }
+        }
 
         /** 是不是综艺（真人秀）。 */
         val isVariety: Boolean
             get() = showType.equals("Reality", true) || GENRE_REALITY in genreIds
     }
 
+    /** 演职员摘要（头像 + 名字 + 角色）。 */
+    data class CastInfo(
+        val id: Int,
+        val name: String,
+        val character: String,
+        /** TMDB 头像相对路径。 */
+        val profilePath: String?,
+    ) {
+        val avatarUrl: String? get() = profilePath?.let { "$IMAGE_BASE$it" }
+        val profileUrl: String get() = "https://www.themoviedb.org/person/$id"
+    }
+
     /**
      * 请求一条详情。
      *
-     * 剧集的集数在 `/tv/{id}` 主响应里（搜索结果里没有），
-     * 所以不需要 `append_to_response`。
+     * 剧集的集数在 `/tv/{id}` 主响应里（搜索结果里没有）。
+     *
+     * ## 为什么一次 append 两样（而不是详情页再发请求）
+     *
+     * `images` 和 `credits` 详情页都要用。分开请求 = 每部片多两次
+     * 往返，而 append 只是让主响应大一点 —— 一次拿全，零额外请求。
+     *
+     * `include_image_language` 必须显式带上：TMDB 默认只回英文和
+     * 无语言图，国产片的中文海报会被漏掉（实测凡人修仙传 150 张
+     * 海报里最好的几张都是 zh）。
      */
     suspend fun detail(
         id: Int,
@@ -693,6 +739,8 @@ class TmdbClient(
                 .addPathSegment(if (mediaType == 3) "tv" else "movie")
                 .addPathSegment(id.toString())
                 .addQueryParameter("language", language)
+                .addQueryParameter("append_to_response", "images,credits")
+                .addQueryParameter("include_image_language", "zh,en,null")
         },
         onBody = { body -> parseDetail(body, mediaType) },
     )
@@ -758,7 +806,55 @@ class TmdbClient(
                     }
                 }
             },
+            // 头图候选 + 演职员：主响应里 append 带回来的，零额外请求
+            galleryPaths = parseGallery(o.optJSONObject("images")),
+            cast = parseCast(o.optJSONObject("credits")),
         )
+    }
+
+    /**
+     * 从 images 里挑头图候选。
+     *
+     * ## 为什么最多 3 张（不是全部 150 张）
+     *
+     * TMDB 一部片常有上百张海报/横图，全存进 Meta 会让缓存膨胀几十倍，
+     * 而详情页只需要 3 张轮换。按社区投票降序取，横图优先（铺头图
+     * 不变形），横图不够再用海报补，最后加主 poster/backdrop 保底。
+     */
+    private fun parseGallery(images: JSONObject?): List<String> {
+        if (images == null) return emptyList()
+        fun pathsOf(key: String): List<String> {
+            val arr = images.optJSONArray(key) ?: return emptyList()
+            return (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.let { o ->
+                    val path = o.optString("file_path")
+                    val votes = o.optInt("vote_count", 0)
+                    path.takeIf { it.isNotBlank() }?.let { votes to it }
+                }
+            }.sortedByDescending { it.first }.map { it.second }
+        }
+
+        val backdrops = pathsOf("backdrops")
+        val posters = pathsOf("posters")
+        return (backdrops + posters).distinct().take(GALLERY_SIZE)
+    }
+
+    /** 演职员：按 TMDB 给的顺序（主角在前），取前若干。 */
+    private fun parseCast(credits: JSONObject?): List<CastInfo> {
+        val arr = credits?.optJSONArray("cast") ?: return emptyList()
+        return (0 until minOf(arr.length(), CAST_SIZE)).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val name = o.optString("name")
+            if (name.isBlank()) return@mapNotNull null
+            CastInfo(
+                id = o.optInt("id", 0),
+                name = name,
+                character = o.optString("character").ifBlank {
+                    o.optString("known_for_department")
+                },
+                profilePath = o.optString("profile_path").takeIf { it.isNotBlank() },
+            )
+        }
     }
 
     // ============================================================ 公司
@@ -766,6 +862,12 @@ class TmdbClient(
     companion object {
         /** TMDB genre id：真人秀/综艺。 */
         private const val GENRE_REALITY = 10764
+
+        /** 详情页头图轮换张数。 */
+        private const val GALLERY_SIZE = 3
+
+        /** 演职员头像列表最多显示几个。 */
+        private const val CAST_SIZE = 12
 
         /**
          * 默认 API 主机，按优先级排列。

@@ -96,9 +96,22 @@ class MediaLibrary(
          * 手动纠错「分类→其他/综艺/电影/剧集」写这里。
          */
         val manualCategory: String? = null,
+        /**
+         * 头图候选路径（最多 3 张）。详情页顶部轮换。
+         * 来自 TMDB `/images`，按社区投票取前几张。
+         */
+        val galleryPaths: List<String> = emptyList(),
+        /**
+         * 演职员（头像 + 名字 + 角色）。详情页横滑列表。
+         * 存摘要而不是整个 credits —— 避免几万条演员数据撑爆缓存。
+         */
+        val cast: List<TmdbClient.CastInfo> = emptyList(),
     ) {
         val posterUrl: String? get() = posterPath?.let { "$IMAGE_BASE$it" }
         val backdropUrl: String? get() = backdropPath?.let { "$IMAGE_BASE$it" }
+        val galleryUrls: List<String> get() = galleryPaths.mapNotNull { p ->
+            p.takeIf { it.isNotBlank() }?.let { "$IMAGE_BASE$it" }
+        }
     }
 
     /**
@@ -263,11 +276,19 @@ class MediaLibrary(
         val season: Int,
         val episode: Int,
         val variants: List<EpisodeVariant>,
+        /**
+         * TMDB 集名。异步补（详情页打开时按季拉），不落绑定表 ——
+         * 几百集 × 标题会让 scrape_bindings.json 膨胀到几 MB。
+         */
+        val title: String? = null,
+        /** TMDB 该集剧照相对路径。同样异步补。 */
+        val stillPath: String? = null,
     ) {
         /** 有多个可播版本（UI 上标「N 个版本」）。 */
         val hasVariants: Boolean get() = variants.size > 1
         /** 默认播最好的那个。 */
         val best: EpisodeVariant get() = variants.first()
+        val stillUrl: String? get() = stillPath?.let { "$IMAGE_BASE$it" }
     }
 
     /** 一季的集列表。 */
@@ -614,6 +635,8 @@ class MediaLibrary(
                     cachedAt = o.optLong("cachedAt", 0L),
                     isVariety = o.optBoolean("isVariety", false),
                     manualCategory = o.optString("manualCategory").takeIf { it.isNotBlank() },
+                    galleryPaths = parseStringArray(o.optJSONArray("galleryPaths")),
+                    cast = parseCastArray(o.optJSONArray("cast")),
                 )
             }
         } catch (e: Exception) {
@@ -641,7 +664,21 @@ class MediaLibrary(
                         .put("seasonCount", m.seasonCount ?: 0)
                         .put("cachedAt", m.cachedAt)
                         .put("isVariety", m.isVariety)
-                        .put("manualCategory", m.manualCategory ?: ""),
+                        .put("manualCategory", m.manualCategory ?: "")
+                        .put("galleryPaths", JSONArray().apply {
+                            m.galleryPaths.forEach { put(it) }
+                        })
+                        .put("cast", JSONArray().apply {
+                            m.cast.forEach { c ->
+                                put(
+                                    JSONObject()
+                                        .put("id", c.id)
+                                        .put("name", c.name)
+                                        .put("character", c.character)
+                                        .put("profilePath", c.profilePath ?: ""),
+                                )
+                            }
+                        }),
                 )
             }
             File(dir, "media_meta.json").writeText(
@@ -654,6 +691,30 @@ class MediaLibrary(
 
     companion object {
         private const val IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
+
+        /** JSON 字符串数组 → List。读缓存时用。 */
+        private fun parseStringArray(arr: org.json.JSONArray?): List<String> {
+            if (arr == null) return emptyList()
+            return (0 until arr.length()).mapNotNull { i ->
+                arr.optString(i).takeIf { it.isNotBlank() }
+            }
+        }
+
+        /** JSON 对象数组 → 演职员列表。读缓存时用。 */
+        private fun parseCastArray(arr: org.json.JSONArray?): List<TmdbClient.CastInfo> {
+            if (arr == null) return emptyList()
+            return (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val name = o.optString("name")
+                if (name.isBlank()) return@mapNotNull null
+                TmdbClient.CastInfo(
+                    id = o.optInt("id", 0),
+                    name = name,
+                    character = o.optString("character"),
+                    profilePath = o.optString("profilePath").takeIf { it.isNotBlank() },
+                )
+            }
+        }
 
         /**
          * 压缩包后缀。
@@ -684,6 +745,8 @@ class MediaLibrary(
             seasonCount = d.seasonCount,
             cachedAt = System.currentTimeMillis(),
             isVariety = d.isVariety,
+            galleryPaths = d.galleryPaths,
+            cast = d.cast,
         )
     }
 }

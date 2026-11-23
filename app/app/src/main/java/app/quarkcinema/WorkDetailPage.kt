@@ -228,7 +228,8 @@ fun WorkDetailPage(
                         Spacer(Modifier.width(12.dp))
                     }
                     Text(
-                        text = if (work.isTv) "剧集" else "电影",
+                        // 综艺 / 电影 / 剧集 —— 别再一律写「剧集」
+                        text = work.typeLabel,
                         color = colors.textDim,
                         fontSize = 12.sp,
                     )
@@ -925,7 +926,16 @@ private fun EpisodeCell(
 
             // 集号角标：始终在左下角，有剧照时压在图上
             Text(
-                text = "E${ep.episode}",
+                /*
+                 * 综艺要带分段：`E1 上` / `E1 纯享版`。
+                 *
+                 * 不带的话「第1期上」和「纯享版第1期」都显示成 E1，
+                 * 用户分不出哪个是正片（真机：披荆斩棘 62 个文件）。
+                 */
+                text = buildString {
+                    append("E").append(ep.episode)
+                    ep.partHint?.let { append(" ").append(it) }
+                },
                 color = Color.White,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
@@ -952,9 +962,15 @@ private fun EpisodeCell(
         }
 
         Spacer(Modifier.height(5.dp))
-        // 集名固定一行；没有名字时透明占位，保证等高
+        /*
+         * 集名固定一行；没有 TMDB 集名时用分段标记兜底。
+         *
+         * 综艺的分段比 TMDB 集名更可信 —— TMDB 那边一期是一集，
+         * 本地一期可能拆成上/中/下好几个文件。没名字至少让人知道
+         * 这一格是「上」还是「花絮」。
+         */
         Text(
-            text = ep.title ?: "",
+            text = ep.title ?: ep.partHint ?: "",
             color = colors.textMain,
             fontSize = 10.sp,
             lineHeight = 13.sp,

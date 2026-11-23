@@ -52,9 +52,27 @@ class ScrapeService(
      * null = 没有详情能力 → 消歧退回热度判断。
      */
     private val detailOf: (suspend (id: Int, mediaType: Int) -> TmdbClient.Detail?)? = null,
+    /**
+     * 拉某部剧的季列表。用来按年份匹配季号（综艺）。
+     *
+     * null = 没有这个能力 → 一律当第 1 季（老行为）。
+     */
+    private val seasonsOf: (suspend (tvId: Int) -> List<TmdbClient.SeasonInfo>)? = null,
 ) {
 
     companion object {
+        /**
+         * 目录名里的 4 位年份。
+         *
+         * 用来判断「这属于第几季」（综艺按年份排季）：
+         * `披荆斩棘2025` → 2025 → TMDB 的 S5。
+         *
+         * 边界用 `(?<!\d)` / `(?!\d)` 而不是 `\b`：中文紧邻数字时
+         * `\b` 不成立（`披荆斩棘2025` 里「棘」和「2」之间没有词边界），
+         * 用 \b 会漏掉最常见的中文命名。
+         */
+        private val YEAR_IN_NAME = Regex("""(?<!\d)(19\d{2}|20\d{2})(?!\d)""")
+
         /**
          * 逐集识别时探测几个文件。
          *
@@ -117,6 +135,7 @@ class ScrapeService(
                 },
                 store = ScrapeStore(storeDir, log),
                 detailOf = { id, mediaType -> tmdb.detail(id, mediaType) },
+                seasonsOf = { tvId -> tmdb.tvSeasons(tvId) },
             )
         }
     }
@@ -168,6 +187,14 @@ class ScrapeService(
         val episode: Int,
         /** 文件所在目录名（画质标签常写在这里）。 */
         val dirHint: String = "",
+        /**
+         * 综艺分段标记（上/中/下/纯享版/花絮…）。
+         *
+         * 同一期里的不同片段。有它时 UI 要显示成独立条目，
+         * 不能并成同一集的多个画质版本 —— 否则用户点播放
+         * 不知道会播正片还是花絮。
+         */
+        val partHint: String? = null,
     )
 
     /** 刮削结果。 */
@@ -271,8 +298,24 @@ class ScrapeService(
         val byDir = matchDirectoryName(input)
         if (byDir != null) {
             val (cand, conf) = byDir
-            // 先算集分配，再随绑定一起落盘（详情页按集展示要用）
-            val eps = assignEpisodes(input.files, 1)
+            /*
+             * 先定「这属于第几季」，再算集分配。
+             *
+             * ## 为什么不能一律第 1 季（真机：披荆斩棘2025）
+             *
+             * 综艺的季在 TMDB 里按年份排：
+             * ```
+             * S1 第 1 季 2021 / S5 2025 / S6 2026
+             * ```
+             * 目录名「披荆斩棘2025」里的年份是 2025，原代码把
+             * `defaultSeason` 写死成 1，于是 2025 那季被标成第 1 季 ——
+             * 用户看到的季号是错的，选季标签也点不对。
+             *
+             * 用目录名里的年份去 TMDB 季列表里找对应季号。
+             * 找不到（普通剧集没有年份季名）就退回 1，行为不变。
+             */
+            val seasonNum = resolveSeason(input.name, cand.id, cand.mediaType)
+            val eps = assignEpisodes(input.files, seasonNum)
             store.saveSeries(
                 ScrapeStore.SeriesBinding(
                     dirFid = input.fid,
@@ -280,7 +323,7 @@ class ScrapeService(
                     mediaType = cand.mediaType,
                     tmdbId = cand.id,
                     tmdbName = cand.localizedName.ifEmpty { cand.originalName },
-                    season = null,
+                    season = if (seasonNum != 1) seasonNum else null,
                     confidence = when (conf) {
                         Confidence.HIGH -> 1f
                         Confidence.MEDIUM -> 0.6f
@@ -296,6 +339,7 @@ class ScrapeService(
                             season = it.season,
                             episode = it.episode,
                             dirHint = it.dirHint,
+                            partHint = it.partHint,
                         )
                     },
                 )
@@ -321,7 +365,8 @@ class ScrapeService(
              * 这样下次进来直接命中缓存，不用再逐集搜一遍。
              * 相当于「第 2 级补出了第 1 级缺的信息」。
              */
-            val eps = assignEpisodes(input.files, 1)
+            val seasonNum = resolveSeason(input.name, cand.id, cand.mediaType)
+            val eps = assignEpisodes(input.files, seasonNum)
             store.saveSeries(
                 ScrapeStore.SeriesBinding(
                     dirFid = input.fid,
@@ -329,7 +374,7 @@ class ScrapeService(
                     mediaType = cand.mediaType,
                     tmdbId = cand.id,
                     tmdbName = cand.localizedName.ifEmpty { cand.originalName },
-                    season = null,
+                    season = if (seasonNum != 1) seasonNum else null,
                     confidence = 0.5f,
                     manual = false,
                     updatedAt = System.currentTimeMillis(),
@@ -341,6 +386,7 @@ class ScrapeService(
                             season = it.season,
                             episode = it.episode,
                             dirHint = it.dirHint,
+                            partHint = it.partHint,
                         )
                     },
                 )
@@ -907,19 +953,98 @@ class ScrapeService(
              */
             val d = direct[f.fid]
             if (d != null) {
-                out.add(EpisodeAssignment(f.fid, f.name, d.first, d.second, f.dirHint))
+                out.add(
+                    EpisodeAssignment(
+                        fileFid = f.fid,
+                        fileName = f.name,
+                        season = d.first,
+                        episode = d.second,
+                        dirHint = f.dirHint,
+                        /*
+                         * 综艺分段（真机：披荆斩棘 62 个文件）。
+                         *
+                         * 「第1期上/中/下、纯享版、花絮、彩蛋」全都是
+                         * episode=1，但内容不同。带上标记后 UI 才能
+                         * 把它们显示成独立条目，而不是「第1集的 8 个版本」。
+                         */
+                        partHint = NameParser.parsePartHint(f.name),
+                    )
+                )
             } else if (bareIsEpisodesByDir[f.dirHint] == true) {
                 val idx = bare.indexOfFirst { it.first.fid == f.fid }
                 if (idx >= 0) {
                     out.add(
                         EpisodeAssignment(
-                            f.fid, f.name, defaultSeason, bare[idx].second, f.dirHint,
+                            fileFid = f.fid,
+                            fileName = f.name,
+                            season = defaultSeason,
+                            episode = bare[idx].second,
+                            dirHint = f.dirHint,
+                            // 纯数字文件不会有分段词，但保持一致性
+                            partHint = NameParser.parsePartHint(f.name),
                         )
                     )
                 }
             }
         }
         return out
+    }
+
+    /**
+     * 从目录名里的年份推断「这是第几季」。
+     *
+     * ## 为什么要这个（真机：披荆斩棘2025）
+     *
+     * 综艺的季号不能靠「目录里有几个季」数出来 —— 用户手里可能
+     * 只有 2025 那一季，而它在 TMDB 是 S5。一律当第 1 季会让
+     * 季标签、集号全错位。
+     *
+     * ## 判据
+     *
+     * 目录名里的 4 位年份（`披荆斩棘2025` → 2025），拿去和 TMDB
+     * 的季列表匹配（季名 `2025` 或首播日期 2025-xx-xx）。
+     *
+     * 匹配不到就返回 1 —— 普通剧集没有年份季名，行为保持不变。
+     *
+     * ## 成本
+     *
+     * 一次 `tvSeasons` 请求。只在**目录名含 4 位年份且是剧集**时才发，
+     * 其余情况直接返回 1，不增加常规刮削的请求量。
+     */
+    internal suspend fun resolveSeason(dirName: String, tvId: Int, mediaType: Int): Int {
+        if (mediaType != 3) return 1
+        val year = YEAR_IN_NAME.find(dirName)?.groupValues?.get(1)?.toIntOrNull() ?: return 1
+        // 年份得像个影视年份（1950~2100），避免把「1080」当年份
+        if (year !in 1950..2100) return 1
+        val fetch = seasonsOf ?: return 1
+        return try {
+            val seasons = fetch(tvId)
+            val hit = seasonByYear(seasons, year) ?: return 1
+            DevLog.i("Scrape", "季号：${dirName} → S$hit（按年份 $year 匹配）")
+            hit
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            1
+        }
+    }
+
+    /**
+     * 按年份找季号。
+     *
+     * 判据优先级：
+     * 1. 季名就是年份（综艺最常见：`S5` 名字就叫 `2025`）
+     * 2. 季名含年份
+     * 3. 首播日期年份
+     *
+     * 找不到返回 null，调用方退回默认季。
+     */
+    internal fun seasonByYear(seasons: List<TmdbClient.SeasonInfo>, year: Int): Int? {
+        if (year <= 0 || seasons.isEmpty()) return null
+        seasons.firstOrNull { it.name.trim() == year.toString() }?.let { return it.number }
+        seasons.firstOrNull { it.name.contains(year.toString()) }?.let { return it.number }
+        seasons.firstOrNull { it.airDate?.startsWith(year.toString()) == true }?.let { return it.number }
+        return null
     }
 
     /**

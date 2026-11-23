@@ -605,6 +605,8 @@ class ScrapeRunner(
             rootFid = effectiveRootFid,
             rootName = effectiveRootName,
             otherMedia = components.otherMedia,
+            /* 索引只对夸克有效；外部源跳过 DriveSync，里面是别的源的数据 */
+            driveIndex = if (isQuarkSource()) components.driveIndex else null,
         )
 
         val result = scanner.scanAll(onlyFids = onlyFids, ignoreCache = ignoreCache) { p ->
@@ -663,6 +665,8 @@ class ScrapeRunner(
             rootFid = effectiveRootFid,
             rootName = effectiveRootName,
             otherMedia = components.otherMedia,
+            /* 索引只对夸克有效；外部源跳过 DriveSync，里面是别的源的数据 */
+            driveIndex = if (isQuarkSource()) components.driveIndex else null,
         )
         scanner.scanAll(onlyFids = onlyFids) { p ->
             _state.value = State.Scanning(p.copy(currentName = prefix + p.currentName))

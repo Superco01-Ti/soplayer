@@ -113,27 +113,4 @@ object VideoGuard {
      */
     fun looksLikeVideoFile(name: String): Boolean = isVideoName(name)
 
-    /**
-     * 已有的「其他」条目还合不合法（按名字粗判）。
-     *
-     * 用于历史数据清理 —— 早期版本没有校验，脏数据已经落盘了。
-     *
-     * 目录型条目这里只能按名字粗判（拿不到内容），所以调用方
-     * **还会额外 listDir 复核一次**（见 [isVideoDirByName] 的注释）。
-     * 单靠名字必然有漏网的，这里只是先砍掉最明显的那批。
-     */
-    fun isPlausible(item: OtherMediaStore.Item): Boolean =
-        if (item.isDir) {
-            /*
-             * 目录名里带「安装包」/「软件」这类词的，几乎一定是
-             * 软件资源目录 —— 真机里 PR/AI 两条都带「安装包」。
-             *
-             * 不用「安装教程」这种词：用户自己拍的教程视频是
-             * 合法的「其他视频」，误杀比漏杀更糟。
-             */
-            val n = item.name
-            !(n.contains("安装包") || n.contains("软件资源") || n.contains("刷机"))
-        } else {
-            isVideoName(item.name)
-        }
 }

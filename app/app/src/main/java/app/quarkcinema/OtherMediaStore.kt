@@ -120,6 +120,35 @@ class OtherMediaStore(private val dir: File) {
         return items.values.sortedByDescending { it.addedAt }
     }
 
+    /**
+     * 整表替换（差集重建用）。
+     *
+     * ## 和 put/putAll 的区别
+     *
+     * `put` 是增量：加一条、保留其他。
+     * 这个是**全量重建**：索引算出来什么就是什么，不在结果里的删掉。
+     *
+     * 「其他视频」的定义是差集（所有视频 − 已收纳），差集必须**精确**
+     * 反映当前状态 —— 留着上一轮的死条目会让用户看到已经删掉的视频。
+     *
+     * ## addedAt 尽量保留
+     *
+     * 重建时传进来的 addedAt 都是 now，但已经在库里的条目应该
+     * 沿用原时间 —— 否则每次刮削都刷新，列表顺序乱跳（真机 bug）。
+     */
+    fun replaceAll(list: List<Item>): Int {
+        ensureLoaded()
+        val old = HashMap<String, Long>(items.size)
+        for ((k, v) in items) old[k] = v.addedAt
+        items.clear()
+        for (it in list) {
+            val keep = old[it.fid] ?: 0L
+            items[it.fid] = if (keep > 0) it.copy(addedAt = keep) else it
+        }
+        persist()
+        return items.size
+    }
+
     fun count(): Int {
         ensureLoaded()
         return items.size
@@ -206,48 +235,4 @@ class OtherMediaStore(private val dir: File) {
         persist()
     }
 
-    /**
-     * 清理历史脏数据（早期版本没校验就写进来的）。
-     *
-     * ## 为什么需要它
-     *
-     * 判据是后来才加的。在那之前已经落盘的条目（安装包目录、
-     * 压缩包）不会因为代码改了而消失 —— 用户打开「其他视频」
-     * 依然看到一堆播不了的东西。
-     *
-     * ## 判据
-     *
-     * 用 [VideoGuard]。文件按扩展名；目录按名字粗筛
-     * （拿不到内容时只能这样，调用方还可以用 [pruneBy] 复核）。
-     *
-     * @return 删掉几条
-     */
-    fun pruneInvalid(): Int {
-        ensureLoaded()
-        val bad = items.values.filter { !VideoGuard.isPlausible(it) }
-        if (bad.isEmpty()) return 0
-        for (b in bad) {
-            items.remove(b.fid)
-            Log.i("Scrape", "清理无效「其他」条目：${b.name}")
-        }
-        persist()
-        return bad.size
-    }
-
-    /**
-     * 用外部判据再筛一遍。
-     *
-     * 目录型条目光看名字会漏（`某某合集` 里其实全是安装包），
-     * 调用方能 listDir 时用它复核。
-     *
-     * @param keep 返回 true 表示保留
-     */
-    fun pruneBy(keep: (Item) -> Boolean): Int {
-        ensureLoaded()
-        val bad = items.values.filter { !keep(it) }
-        if (bad.isEmpty()) return 0
-        for (b in bad) items.remove(b.fid)
-        persist()
-        return bad.size
-    }
 }

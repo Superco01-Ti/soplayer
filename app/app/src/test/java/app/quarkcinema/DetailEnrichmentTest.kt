@@ -69,25 +69,32 @@ class DetailEnrichmentTest {
         assertEquals("韩立", d.cast[0].character)
         assertEquals(
             "头像完整 URL 用 TMDB base 拼",
-            "https://image.tmdb.org/t/p/w500/a.jpg",
+            "https://image.tmdb.org/t/p/w185/a.jpg",
             d.cast[0].avatarUrl,
         )
         assertTrue("没头像时为 null", d.cast[1].avatarUrl == null)
     }
 
     @Test
-    fun `老缓存没有新字段时优雅读成空`() {
+    fun `老缓存缺新字段时判为未命中以便重拉`() {
         val dir = temp.newFolder()
         java.io.File(dir, "media_meta.json").writeText(
             """{"items":[{"tmdbId":1,"mediaType":3,"title":"老片",
                "originalTitle":"Old","overview":"","posterPath":"",
                "backdropPath":"","year":2020,"voteAverage":7.0,
-               "cachedAt":1,"isVariety":false}]}""",
+               "cachedAt":${System.currentTimeMillis()},"isVariety":false}]}""",
         )
         val lib = MediaLibrary(ScrapeStore(dir), dir)
-        val m = lib.metaStale(1)!!
-        assertTrue("老条目的多图应为空，不是崩", m.galleryPaths.isEmpty())
-        assertTrue("老条目的演职员应为空", m.cast.isEmpty())
+        /*
+         * 老策略是"读进来、字段留空"—— 结果头图永远 1 张、
+         * 演职员永远空，而缓存看似有效，180 天内不会重拉。
+         *
+         * 新策略：缺字段就当没命中，让刮削重拉填上。
+         */
+        assertTrue(
+            "缺 galleryPaths/cast 的老缓存必须判为未命中",
+            lib.metaStale(1) == null,
+        )
     }
 
     @Test
@@ -122,7 +129,7 @@ class DetailEnrichmentTest {
         assertEquals(2, eps.size)
         assertEquals("/still1.jpg", eps[0].stillPath)
         assertEquals(
-            "https://image.tmdb.org/t/p/w500/still1.jpg",
+            "https://image.tmdb.org/t/p/w780/still1.jpg",
             eps[0].stillUrl,
         )
         assertTrue("没剧照时为 null", eps[1].stillUrl == null)

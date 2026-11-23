@@ -546,7 +546,7 @@ class TmdbClient(
         /** 该集剧照的相对路径。选集格子上用。 */
         val stillPath: String? = null,
     ) {
-        val stillUrl: String? get() = stillPath?.let { "$IMAGE_BASE$it" }
+        val stillUrl: String? get() = stillPath?.let { "$IMG_STILL$it" }
     }
 
     /**
@@ -687,12 +687,13 @@ class TmdbClient(
          */
         val cast: List<CastInfo> = emptyList(),
     ) {
-        val posterUrl: String? get() = posterPath?.let { "$IMAGE_BASE$it" }
-        val backdropUrl: String? get() = backdropPath?.let { "$IMAGE_BASE$it" }
+        // 海报墙格子小，w500 够；头图铺满屏宽，必须 w1280
+        val posterUrl: String? get() = posterPath?.let { "$IMG_POSTER$it" }
+        val backdropUrl: String? get() = backdropPath?.let { "$IMG_BACKDROP$it" }
 
-        /** 头图完整 URL（已经带 base）。 */
+        /** 头图完整 URL（w1280，匹配详情页 320dp 高的显示区域）。 */
         val galleryUrls: List<String> get() = galleryPaths.mapNotNull { path ->
-            path.takeIf { it.isNotBlank() }?.let { "$IMAGE_BASE$it" }
+            path.takeIf { it.isNotBlank() }?.let { "$IMG_BACKDROP$it" }
         }
 
         /** 是不是综艺（真人秀）。 */
@@ -708,7 +709,7 @@ class TmdbClient(
         /** TMDB 头像相对路径。 */
         val profilePath: String?,
     ) {
-        val avatarUrl: String? get() = profilePath?.let { "$IMAGE_BASE$it" }
+        val avatarUrl: String? get() = profilePath?.let { "$IMG_AVATAR$it" }
         val profileUrl: String get() = "https://www.themoviedb.org/person/$id"
     }
 
@@ -866,8 +867,15 @@ class TmdbClient(
         /** 详情页头图轮换张数。 */
         private const val GALLERY_SIZE = 3
 
-        /** 演职员头像列表最多显示几个。 */
-        private const val CAST_SIZE = 12
+        /**
+         * 演职员头像列表最多存几个。
+         *
+         * 从 12 放宽到 20：真机实测凡人修仙传 TMDB 有 34 人，
+         * 12 个截断得太多；而横滑列表本来就该让人多划几个。
+         * 20 是「够看又不撑爆缓存」的折中 —— 每条只存 id/名字/
+         * 角色/头像路径四个字段，20 条也就几 KB。
+         */
+        private const val CAST_SIZE = 20
 
         /**
          * 默认 API 主机，按优先级排列。
@@ -898,8 +906,25 @@ class TmdbClient(
             "api.themoviedb.org",
         )
 
-        /** TMDB 图片 CDN 前缀。`w500` 够海报墙用，原图太大。 */
-        private const val IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
+        /*
+         * TMDB 图片尺寸按用途分级。
+         *
+         * 之前所有图一律 w500，结果详情页 320dp 高的头图拿到的是
+         * 500x281 —— 铺在 1280px 宽的屏幕上放大近 3 倍，糊得明显。
+         *
+         * 真机实测「流氓读书会」头图各档位字节数：
+         *   w500     46 KB   500x281   ← 原来用的，糊
+         *   w780     98 KB   780x439
+         *   w1280   206 KB  1280x720   ← 头图用它，正好匹配屏宽
+         *   original 557 KB  2000x1125 ← 太大，不值
+         *
+         * 选_sizes 的原则：显示区域需要多大就拿多大，不多拿一字节。
+         */
+        private const val IMAGE_CDN = "https://image.tmdb.org/t/p/"
+        const val IMG_POSTER = IMAGE_CDN + "w500"     // 海报墙格子
+        const val IMG_BACKDROP = IMAGE_CDN + "w1280"  // 详情页头图
+        const val IMG_STILL = IMAGE_CDN + "w780"      // 选集剧照
+        const val IMG_AVATAR = IMAGE_CDN + "w185"     // 演职员头像
 
         /**
          * 必须显示在 UI 上的署名声明。

@@ -2,6 +2,7 @@ package app.quarkcinema
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -73,6 +74,13 @@ fun MediaLibraryPage(
     registry: SourceRegistry,
     onBack: () -> Unit,
     onOpenWork: (MediaLibrary.Work) -> Unit,
+    /** 打开「其他视频」分页。 */
+    onOpenOther: () -> Unit = {},
+    /**
+     * 列目录。纠错降级到「其他」前要复核目录内容
+     * （安装包目录里没有视频，不该进「其他视频」）。
+     */
+    listDir: (suspend (String) -> List<DriveEntry>)? = null,
 ) {
     val colors = LocalAppColors.current
     val appContext = androidx.compose.ui.platform.LocalContext.current
@@ -125,6 +133,27 @@ fun MediaLibraryPage(
      * 分源扫会拿到不同步的增量快照，集数对不上（真机踩过）。
      */
     val sources = remember(refreshTick) { registry.all() }
+
+    /*
+     * 长按海报选中的作品 —— 用于弹「重新识别 / 手动纠错」菜单。
+     *
+     * 为什么放在这里而不是 PosterCard 内部：重扫要调 runner、
+     * 完成后要刷新 catalog，这些都是页面级的依赖。
+     */
+    var longPressedWork by remember { mutableStateOf<MediaLibrary.Work?>(null) }
+
+    /** 手动纠错对话框选中的作品。 */
+    var correctingWork by remember { mutableStateOf<MediaLibrary.Work?>(null) }
+
+    /*
+     * 「其他视频」的数量。
+     *
+     * 跟着 catalog 一起刷新 —— 刮削完它可能变多，
+     * 入口上的数字要跟上。
+     */
+    val otherCount = remember(catalog, refreshTick) {
+        scrape.otherMedia.count()
+    }
 
     /**
      * 从 ScrapeRunner 的状态推导出 UI 需要的几个布尔/数值。
@@ -729,15 +758,32 @@ fun MediaLibraryPage(
 
                 if (c.movies.isNotEmpty()) {
                     item { SectionHeader("电影", c.movies.size) }
-                    item { WorkRow(c.movies, onOpenWork) }
+                    item { WorkRow(c.movies, onOpenWork) { longPressedWork = it } }
                 }
                 if (c.tvShows.isNotEmpty()) {
                     item { SectionHeader("剧集", c.tvShows.size) }
-                    item { WorkRow(c.tvShows, onOpenWork) }
+                    item { WorkRow(c.tvShows, onOpenWork) { longPressedWork = it } }
                 }
-                if (c.others.isNotEmpty()) {
-                    item { SectionHeader("其他", c.others.size) }
-                    item { WorkRow(c.others, onOpenWork) }
+                if (c.variety.isNotEmpty()) {
+                    item { SectionHeader("综艺", c.variety.size) }
+                    item { WorkRow(c.variety, onOpenWork) { longPressedWork = it } }
+                }
+
+                /*
+                 * 「其他」不在首页铺海报。
+                 *
+                 * Master 的规则：非影视视频（录屏、教程、私人视频）
+                 * 没有 TMDB 元信息，混在电影海报里视觉割裂，
+                 * 而且用户翻海报是找片看的，被录屏打断很烦。
+                 *
+                 * 只给一个入口，点进去是缩略图网格。
+                 */
+                item {
+                    OtherMediaEntry(
+                        count = otherCount,
+                        colors = colors,
+                        onClick = onOpenOther,
+                    )
                 }
 
                 // 署名 —— TMDB 条款硬要求
@@ -752,6 +798,133 @@ fun MediaLibraryPage(
                 }
             }
         }
+
+        /*
+         * 长按海报弹出的操作菜单。
+         *
+         * 放在 Column 内、内容之后 —— Dialog 是独立窗口，
+         * 位置无所谓，但需要页面级的状态（longPressedWork）。
+         */
+        val cw = correctingWork
+        if (cw != null) {
+            CorrectWorkDialog(
+                work = cw,
+                components = viewModel.scrape,
+                colors = colors,
+                listDir = listDir,
+                onDismiss = { correctingWork = null },
+                onCorrected = { rebuild() },
+            )
+        }
+
+        val lw = longPressedWork
+        if (lw != null) {
+            androidx.compose.ui.window.Dialog(onDismissRequest = { longPressedWork = null }) {
+                WorkActionsDialog(
+                    work = lw,
+                    colors = colors,
+                    onRescan = {
+                        longPressedWork = null
+                        viewModel.scrapeRunner.rescanWork(lw) {
+                            // 完成后重聚合海报墙
+                            rebuild()
+                        }
+                    },
+                    onCorrect = {
+                        longPressedWork = null
+                        correctingWork = lw
+                    },
+                    onDismiss = { longPressedWork = null },
+                )
+            }
+        }
+    }
+}
+
+/** 长按海报后的操作菜单。 */
+@Composable
+private fun WorkActionsDialog(
+    work: MediaLibrary.Work,
+    colors: AppColors,
+    onRescan: () -> Unit,
+    onCorrect: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.surface)
+            .padding(20.dp),
+    ) {
+        Text(
+            work.title,
+            color = colors.textMain,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "当前识别：${work.meta.tmdbId} · ${work.sources.size} 个资源",
+            color = colors.textDim,
+            fontSize = 11.sp,
+        )
+        Spacer(Modifier.height(16.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.surfaceHigh)
+                .clickable { onRescan() }
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("🔄", fontSize = 18.sp)
+            Spacer(Modifier.width(12.dp))
+            Column {
+                Text("重新识别", color = colors.textMain, fontSize = 13.sp)
+                Text(
+                    "忽略旧结果，重新搜索 TMDB（同名作品会按集数判断）",
+                    color = colors.textDim,
+                    fontSize = 10.sp,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.surfaceHigh)
+                .clickable { onCorrect() }
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("✏️", fontSize = 18.sp)
+            Spacer(Modifier.width(12.dp))
+            Column {
+                Text("手动纠错", color = colors.textMain, fontSize = 13.sp)
+                Text(
+                    "从搜索结果里自己选正确的作品",
+                    color = colors.textDim,
+                    fontSize = 10.sp,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Text(
+            "取消",
+            color = colors.textDim,
+            fontSize = 12.sp,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { onDismiss() }
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+        )
     }
 }
 
@@ -795,18 +968,73 @@ private fun SectionHeader(title: String, count: Int) {
     }
 }
 
+/**
+ * 「其他视频」入口卡片。
+ *
+ * 首页只给这一个入口，不铺海报 —— 那些是非影视内容，
+ * 混进电影海报里视觉割裂，也打断用户翻片。
+ */
+@Composable
+private fun OtherMediaEntry(
+    count: Int,
+    colors: AppColors,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.surface)
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("📁", fontSize = 18.sp)
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                "其他视频",
+                color = colors.textMain,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                if (count > 0) {
+                    "$count 个 · 非影视内容（录屏、教程、私人视频）"
+                } else {
+                    "识别不出的视频会收在这里"
+                },
+                color = colors.textDim,
+                fontSize = 10.sp,
+            )
+        }
+        if (count > 0) {
+            Text(
+                "$count",
+                color = colors.accent,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Spacer(Modifier.width(6.dp))
+        }
+        Text("›", color = colors.textDim, fontSize = 16.sp)
+    }
+}
+
 /** 一行横向滑动的海报。 */
 @Composable
 private fun WorkRow(
     works: List<MediaLibrary.Work>,
     onOpen: (MediaLibrary.Work) -> Unit,
+    onLongPress: (MediaLibrary.Work) -> Unit,
 ) {
     LazyRow(
         contentPadding = PaddingValues(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         items(works, key = { it.tmdbId }) { work ->
-            PosterCard(work, onOpen)
+            PosterCard(work, onOpen, onLongPress)
         }
     }
 }
@@ -816,15 +1044,23 @@ private fun WorkRow(
  *
  * 宽高比 2:3 是电影海报的标准比例 —— 用别的比例裁出来的人脸会变形。
  */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun PosterCard(work: MediaLibrary.Work, onOpen: (MediaLibrary.Work) -> Unit) {
+private fun PosterCard(
+    work: MediaLibrary.Work,
+    onOpen: (MediaLibrary.Work) -> Unit,
+    onLongPress: (MediaLibrary.Work) -> Unit,
+) {
     val colors = LocalAppColors.current
 
     Column(
         modifier = Modifier
             .width(110.dp)
             .clip(RoundedCornerShape(8.dp))
-            .clickable { onOpen(work) },
+            .combinedClickable(
+                onClick = { onOpen(work) },
+                onLongClick = { onLongPress(work) },
+            ),
     ) {
         Box(
             modifier = Modifier

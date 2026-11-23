@@ -55,6 +55,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val driveCrumbs = mutableStateListOf<Pair<String, String>>()
 
     /**
+     * 「其他视频」里的目录层级（fid to 名字）。
+     *
+     * ## 为什么放在 ViewModel 而不是页面内部（真机 bug）
+     *
+     * 之前这里是 `OtherMediaPage` 的 `remember { emptyList() }`。
+     * 在目录里点开一个视频 → 进播放器 → 返回，`Screen.OtherMedia`
+     * 会被重建，`remember` 归零 —— 用户直接掉回顶层，得重新
+     * 一层层点进去找刚才看到第几个。
+     *
+     * 层级是**导航状态**，不是页面的临时 UI 状态。和 [driveCrumbs]
+     * 一样交给 ViewModel 持有，页面只读它 —— 播放器来回一趟，
+     * 层级原样还在。
+     */
+    val otherCrumbs = mutableStateListOf<Pair<String, String>>()
+
+    /**
      * 我的网盘是否展开「非媒体资源」。
      *
      * ## 为什么放在 ViewModel 而不是 DrivePage 里 `remember`
@@ -104,6 +120,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         when (current) {
             is Screen.Files -> shareCrumbs
             is Screen.Drive -> driveCrumbs
+            is Screen.OtherMedia -> otherCrumbs
             else -> null
         }
 
@@ -134,6 +151,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun goDevMode() {
         screen = Screen.DevMode
+        persistRoute()
+    }
+
+    /**
+     * 进「其他」视频分页。
+     *
+     * 从媒体库入口进来时**清空层级** —— 用户是在重新开始浏览，
+     * 该从顶层看。
+     *
+     * 从播放器返回**不走这里**（那边直接 `screen = Screen.OtherMedia`），
+     * 所以层级保留，用户回到刚才所在的那层目录。
+     */
+    fun goOtherMedia() {
+        otherCrumbs.clear()
+        screen = Screen.OtherMedia
         persistRoute()
     }
 
@@ -211,6 +243,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun clearCrumbs() {
         shareCrumbs.clear()
         driveCrumbs.clear()
+        otherCrumbs.clear()
     }
 
     /**
@@ -372,6 +405,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             is Screen.WorkDetail -> { goLibrary(); true }
             /* 开发者模式从设置页进，退回设置页。 */
             is Screen.DevMode -> { goSettings(); true }
+            is Screen.OtherMedia -> { goLibrary(); true }
             is Screen.Play -> {
                 screen = when (val origin = current.origin) {
                     is PlayOrigin.FromShare -> Screen.Files(origin.hit)
@@ -382,6 +416,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                      */
                     is PlayOrigin.FromLibrary ->
                         origin.work?.let { Screen.WorkDetail(it) } ?: Screen.Library
+                    // 从「其他视频」进的：退回那个分页继续翻
+                    is PlayOrigin.FromOther -> Screen.OtherMedia
                 }
                 persistRoute()
                 true
@@ -416,7 +452,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return when (current) {
             is Screen.Search, is Screen.Accounts, is Screen.Settings -> false
             is Screen.Files, is Screen.Drive, is Screen.Play,
-            is Screen.Library, is Screen.WorkDetail, is Screen.DevMode -> true
+            is Screen.Library, is Screen.WorkDetail, is Screen.DevMode, is Screen.OtherMedia -> true
         }
     }
 
@@ -544,6 +580,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             is Screen.WorkDetail -> ""
             // 开发者模式是临时诊断页，重启没必要回来
             is Screen.DevMode -> ""
+            is Screen.OtherMedia -> ""
             is Screen.Play -> when (val origin = current.origin) {
                 is PlayOrigin.FromShare -> origin.hit.shareUrl
                 is PlayOrigin.FromDrive -> if (origin.sourceId == SourceRegistry.QUARK_ID) {
@@ -551,6 +588,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 } else "$ROUTE_DRIVE_PREFIX${origin.sourceId}"
                 // 媒体库同样不持久化，重启回搜索页即可
                 is PlayOrigin.FromLibrary -> ""
+                is PlayOrigin.FromOther -> ""
             }
         }
         NavSnapshot.save(getApplication(), route)

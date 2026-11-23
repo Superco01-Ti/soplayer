@@ -187,6 +187,115 @@ class ScrapeRunner(
         job?.cancel()
     }
 
+    /**
+     * 重新识别指定作品（长按海报 → 重新识别）。
+     *
+     * ## 和普通刮削的区别
+     *
+     * | | 普通刮削 | 重扫单部 |
+     * |---|---|---|
+     * | 范围 | 全部（或增量变动） | 只这几个绑定目录 |
+     * | 索引同步 | 要（全量/增量） | **不要** —— 目录已经知道，不用再列结构 |
+     * | 缓存 | 命中绑定直接用 | **忽略** —— 用户明确要重新问 TMDB |
+     *
+     * @param work 作品；用它所有绑定的 dirFid 作为扫描范围
+     * @param onDone 完成回调（成功与否），UI 据此收起 dialog 并刷新
+     */
+    fun rescanWork(
+        work: MediaLibrary.Work,
+        onDone: (success: Boolean) -> Unit = {},
+    ) {
+        if (isRunning) {
+            onDone(false)
+            return
+        }
+        /*
+         * 按绑定类型分流（真机必需）：
+         *
+         * · 目录级绑定（isFile=false）：dirFid 是目录，走 scanAll
+         * · 文件级绑定（isFile=true）：dirFid 其实是 fileFid，
+         *   没有目录可列 —— 必须直接重搜文件名
+         *
+         * 真机场景：ANIMAL 是两堆散装 mp4（文件级绑定），
+         * 只走目录扫描会显示「0 个目录」，等于没扫。
+         */
+        val dirFids = work.sources.filter { !it.isFile }.map { it.dirFid }.toSet()
+        val fileSources = work.sources.filter { it.isFile }
+        if (dirFids.isEmpty() && fileSources.isEmpty()) {
+            onDone(false)
+            return
+        }
+
+        /*
+         * 重扫统一走当前绑定的 listDir（夸克）。
+         *
+         * 作品可能来自多个源，但 dirFid 是网盘 fid —— 只有夸克的
+         * listDir 认这种 fid。外部源（WebDAV/SMB）用的是路径，
+         * 那是另一套寻址，重扫它们需要单独支持，这里先限夸克。
+         */
+        currentSource = null
+
+        job = scope.launch {
+            try {
+                var scanned = 0
+                val svc = components.serviceOrNull()
+
+                /*
+                 * ① 目录级：走 scanAll，忽略缓存。
+                 */
+                if (dirFids.isNotEmpty() && svc != null) {
+                    val r = runNative(
+                        prefix = "重新识别「${work.title}」· ",
+                        onlyFids = dirFids,
+                        ignoreCache = true,
+                    )
+                    scanned += r.dirs
+                }
+
+                /*
+                 * ② 文件级：直接重搜文件名。
+                 *
+                 * 用 scrapeFlatEach —— 它逐文件问 TMDB、没有缓存命中，
+                 * 正是「散装文件重新识别」需要的。
+                 */
+                if (fileSources.isNotEmpty() && svc != null) {
+                    val inputs = fileSources.map { s ->
+                        ScrapeService.FileInput(
+                            fid = s.dirFid,
+                            name = s.dirName,
+                            dirHint = "",
+                        )
+                    }
+                    _state.value = State.Scanning(
+                        LibraryScanner.Progress(
+                            0, inputs.size, "重新识别「${work.title}」· 文件", 0,
+                        )
+                    )
+                    val n = svc.scrapeFlatEach(inputs, sourceId = effectiveSourceId)
+                    scanned += n
+                }
+
+                _state.value = State.Done(
+                    mode = ScrapeMode.NATIVE,
+                    dirs = scanned,
+                    works = countWorks(),
+                    message = "已重新识别「${work.title}」：$scanned 个资源",
+                )
+                onDone(true)
+            } catch (e: CancellationException) {
+                _state.value = State.Cancelled
+                onDone(false)
+            } catch (e: Exception) {
+                android.util.Log.w("Scrape", "重扫「${work.title}」失败：${e.message}")
+                _state.value = State.Failed(e.message ?: "重扫失败")
+                onDone(false)
+            } finally {
+                currentSource = null
+                job = null
+            }
+        }
+    }
+
     /** 用户确认提议后调用 —— 清掉 Proposing 状态。 */
     fun clearProposals() {
         val s = _state.value
@@ -474,7 +583,11 @@ class ScrapeRunner(
         }
     }
 
-    private suspend fun runNative(prefix: String = "", onlyFids: Set<String>? = null): OneResult {
+    private suspend fun runNative(
+        prefix: String = "",
+        onlyFids: Set<String>? = null,
+        ignoreCache: Boolean = false,
+    ): OneResult {
         val svc = components.serviceOrNull() ?: run {
             _state.value = State.Failed("还没配置 TMDB 凭证")
             return OneResult(0, false)
@@ -491,9 +604,10 @@ class ScrapeRunner(
             sourceId = effectiveSourceId,
             rootFid = effectiveRootFid,
             rootName = effectiveRootName,
+            otherMedia = components.otherMedia,
         )
 
-        val result = scanner.scanAll(onlyFids = onlyFids) { p ->
+        val result = scanner.scanAll(onlyFids = onlyFids, ignoreCache = ignoreCache) { p ->
             _state.value = State.Scanning(
                 p.copy(currentName = prefix + p.currentName)
             )
@@ -548,6 +662,7 @@ class ScrapeRunner(
             sourceId = effectiveSourceId,
             rootFid = effectiveRootFid,
             rootName = effectiveRootName,
+            otherMedia = components.otherMedia,
         )
         scanner.scanAll(onlyFids = onlyFids) { p ->
             _state.value = State.Scanning(p.copy(currentName = prefix + p.currentName))

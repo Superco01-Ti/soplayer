@@ -108,6 +108,26 @@ class ScrapeComponents(context: Context) {
     }
 
     /**
+     * 「其他」视频（非影视）。
+     *
+     * 和 [store] 分开：那张表的主键是 tmdbId，这张根本没有 tmdbId。
+     */
+    val otherMedia: OtherMediaStore by lazy {
+        OtherMediaStore(File(app.filesDir, "scrape"))
+    }
+
+    /**
+     * 缩略图本地缓存。
+     *
+     * 落在 App 私有目录（不进相册），按 fid 存 WebP。
+     * 为什么不存 CDN 地址：那个地址带 auth_key，约 3 小时过期，
+     * 存下来三小时后就是一片裂图。见 [ThumbStore] 类注释。
+     */
+    val thumbs: ThumbStore by lazy {
+        ThumbStore.underFiles(app.filesDir)
+    }
+
+    /**
      * 造一个刮削服务；没凭证或没客户端时返回 null。
      *
      * 每次调用都新建 Service 是刻意的 —— 它本身无状态
@@ -118,6 +138,8 @@ class ScrapeComponents(context: Context) {
         return ScrapeService(
             search = { query, tv, year -> client.searchBothLanguages(query, tv, year) },
             store = store,
+            // 同名候选消歧用：查详情拿集数
+            detailOf = { id, mediaType -> client.detail(id, mediaType) },
         )
     }
 }

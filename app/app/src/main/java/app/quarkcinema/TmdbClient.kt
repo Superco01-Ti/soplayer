@@ -653,9 +653,25 @@ class TmdbClient(
         val runtime: Int?,
         val episodeCount: Int?,
         val seasonCount: Int?,
+        /**
+         * TMDB 的 `type` 字段。综艺是 `Reality`（强标记）。
+         * 电影没有这个字段，剧集才有。
+         */
+        val showType: String? = null,
+        /**
+         * 类型 id。10764 = 真人秀/综艺。
+         *
+         * 和 [showType] 一起判断综艺：任一命中即算。
+         * 国产综艺 TMDB 未必标 type=Reality，但 genre 通常有 10764。
+         */
+        val genreIds: List<Int> = emptyList(),
     ) {
         val posterUrl: String? get() = posterPath?.let { "$IMAGE_BASE$it" }
         val backdropUrl: String? get() = backdropPath?.let { "$IMAGE_BASE$it" }
+
+        /** 是不是综艺（真人秀）。 */
+        val isVariety: Boolean
+            get() = showType.equals("Reality", true) || GENRE_REALITY in genreIds
     }
 
     /**
@@ -733,12 +749,24 @@ class TmdbClient(
             } else {
                 null
             },
+            // 综艺识别：type=Reality 或 genre 含 10764
+            showType = o.optString("type").takeIf { it.isNotBlank() },
+            genreIds = buildList {
+                o.optJSONArray("genres")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.optInt("id", 0)?.let { if (it > 0) add(it) }
+                    }
+                }
+            },
         )
     }
 
     // ============================================================ 公司
 
     companion object {
+        /** TMDB genre id：真人秀/综艺。 */
+        private const val GENRE_REALITY = 10764
+
         /**
          * 默认 API 主机，按优先级排列。
          *

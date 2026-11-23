@@ -682,6 +682,43 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     onBack = { viewModel.onBackPressed() },
                 )
 
+                is Screen.OtherMedia -> OtherMediaPage(
+                    viewModel = viewModel,
+                    components = viewModel.scrape,
+                    /*
+                     * 列出某个目录的内容。
+                     *
+                     * 目录型「其他」条目点进去要看到里面的视频让用户选，
+                     * 不是直接播第一个 —— 他不知道里面有啥。
+                     */
+                    listDir = { fid -> quark.listDrive(store.cookie, fid) },
+                    /*
+                     * 取缩略图：走夸克的 thumbnail 接口（302 到 CDN 拿 WebP）。
+                     *
+                     * 这里只负责拿字节，存本地由页面调 ThumbStore.save。
+                     * 缓存命中根本不会调到这里 —— 所以这个 lambda
+                     * 可以无脑发网络请求，不用自己判重。
+                     */
+                    fetchThumb = { fid -> quark.fetchThumbnail(store.cookie, fid) },
+                    onBack = { viewModel.onBackPressed() },
+                    onPlay = { fid, name, sourceId ->
+                        scope.launch {
+                            try {
+                                playVideo(
+                                    fid = fid,
+                                    siblings = null,
+                                    displayName = name,
+                                    sourceId = sourceId,
+                                    origin = PlayOrigin.FromOther,
+                                )
+                            } catch (e: Exception) {
+                                busyText = null
+                                transientError = "打开失败：${e.message}"
+                            }
+                        }
+                    },
+                )
+
                 is Screen.Files -> FilesPage(
                     hit = current.hit,
                     quark = quark,
@@ -718,6 +755,8 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     registry = registry,
                     onBack = { viewModel.onBackPressed() },
                     onOpenWork = { viewModel.goWorkDetail(it) },
+                    onOpenOther = { viewModel.goOtherMedia() },
+                    listDir = { fid -> quark.listDrive(store.cookie, fid) },
                 )
 
                 is Screen.WorkDetail -> {

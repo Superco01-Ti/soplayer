@@ -161,6 +161,72 @@ class ScrapeStore(
         persist()
     }
 
+    /**
+     * 手动纠错：只改 tmdb 归属，保留其它所有信息。
+     *
+     * ## 为什么要单独一个方法而不是 saveSeries(binding.copy(...))
+     *
+     * 纠错只该动「这部作品是哪部 TMDB 条目」。 episodes/sourceId/
+     * confidence 这些是刮削或用户其它操作的结果，不该被覆盖 ——
+     * 调用方一个 copy 漏了字段就会把它们带丢。
+     *
+     * @param manual true 表示用户手工指定，后续缓存命中会尊重它
+     */
+    fun correctSeries(
+        dirFid: String,
+        tmdbId: Int,
+        tmdbName: String,
+        mediaType: Int,
+    ): Boolean {
+        val old = series[dirFid] ?: return false
+        series[dirFid] = old.copy(
+            tmdbId = tmdbId,
+            tmdbName = tmdbName,
+            mediaType = mediaType,
+            manual = true,
+            confidence = 1f,
+            updatedAt = System.currentTimeMillis(),
+        )
+        persist()
+        return true
+    }
+
+    /**
+     * 手动纠错：改**文件级**绑定的 tmdb 归属。
+     *
+     * ## 为什么必须和 [correctSeries] 分开（真机 bug）
+     *
+     * 「伟大的秀」在网盘里是几百个散装 `01.mkv`/`02.mkv`，
+     * 刮削后落的是 **files 表**（每条一个文件），series 表里没有它。
+     *
+     * 用户纠错点「伟大的长征」时，旧代码只调 `correctSeries` ——
+     * 查 series 查不到，返回 false，界面**毫无反应**。
+     *
+     * ## 改完之后为什么就自动合并了
+     *
+     * `buildCatalog` 是按 tmdbId 分组的。几百条 files 的 tmdbId
+     * 一改成 297253，就和「伟大的长征」的两个目录级绑定同组，
+     * 集数自然并到一起 —— 不需要额外的合并动作。
+     */
+    fun correctFile(
+        fileFid: String,
+        tmdbId: Int,
+        tmdbName: String,
+        mediaType: Int,
+    ): Boolean {
+        val old = files[fileFid] ?: return false
+        files[fileFid] = old.copy(
+            tmdbId = tmdbId,
+            tmdbName = tmdbName,
+            mediaType = mediaType,
+            manual = true,
+            confidence = 1f,
+            updatedAt = System.currentTimeMillis(),
+        )
+        persist()
+        return true
+    }
+
     fun saveFile(binding: FileBinding) {
         files[binding.fileFid] = binding
         persist()
@@ -263,7 +329,56 @@ class ScrapeStore(
         }
     }
 
+    /*
+     * 批量提交：把连续的写操作攒成一次落盘。
+     *
+     * ## 为什么必须有（真机 ANR）
+     *
+     * 纠错「伟大的秀」时要把 336 条 files 绑定全改成同一个 tmdbId。
+     * 早先每个 `correctFile` 内部都调 persist() —— 也就是 336 次
+     * 完整序列化（每次要约 750 条记录）+ 336 次写盘，全在主线程：
+     *
+     * ```
+     * ANR in app.quarkcinema
+     *   ScrapeStore.persist -> JSONObject.put -> HashMap.putVal
+     *   Input dispatching timed out (Waited XXms for MotionEvent)
+     * ```
+     *
+     * 用户看到的是「点一下卡住然后闪退」，而数据其实已经写进去了。
+     */
+    private var batchDepth = 0
+    private var batchDirty = false
+
+    /**
+     * 在这个块里做的所有修改只落盘一次。
+     *
+     * ```kotlin
+     * store.batch {
+     *     for (src in work.sources) store.correctFile(...)   // 336 次改内存
+     * }                                                       // 1 次写盘
+     * ```
+     *
+     * 嵌套调用安全：只有最外层结束时才写。
+     */
+    fun <T> batch(block: () -> T): T {
+        batchDepth++
+        try {
+            return block()
+        } finally {
+            batchDepth--
+            if (batchDepth == 0 && batchDirty) {
+                batchDirty = false
+                persist()
+            }
+        }
+    }
+
     private fun persist() {
+        // 批次内先攒着，由 batch() 收尾时统一写
+        if (batchDepth > 0) {
+            batchDirty = true
+            return
+        }
         try {
             if (!dir.exists()) dir.mkdirs()
 

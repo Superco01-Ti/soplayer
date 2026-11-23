@@ -64,6 +64,15 @@ class LibraryScanner(
     private val rootFid: String = "0",
     /** 根目录显示名。 */
     private val rootName: String = "我的网盘",
+    /**
+     * 「其他」视频的存放。
+     *
+     * 识别失败（NeedsRename / 无匹配）的媒体写进这里，
+     * 不进影视库但也不丢 —— 用户能在「其他」分页里找到并手动纠错。
+     *
+     * null = 不收集（单测 / 只要识别结果的场景）。
+     */
+    private val otherMedia: OtherMediaStore? = null,
 ) {
 
     /** 扫描进度。 */
@@ -105,6 +114,13 @@ class LibraryScanner(
          * 传空集 = 结构没变，一个都不用重搜。
          */
         onlyFids: Set<String>? = null,
+        /**
+         * 忽略缓存、强制重新问 TMDB（长按海报→重新识别）。
+         *
+         * 普通扫描命中绑定直接用，不走这里；只有用户明确要重扫时
+         * 才置 true —— 否则「重扫」会命中旧绑定，等于没扫。
+         */
+        ignoreCache: Boolean = false,
         onProgress: suspend (Progress) -> Unit = {},
     ): Result = withContext(Dispatchers.IO) {
         var scanned = 0
@@ -118,12 +134,37 @@ class LibraryScanner(
             cand.dirs
         } else {
             /*
-             * 增量：只保留变动集合里的目录。
+             * 只扫指定目录（增量 / 重扫单部）。
              *
-             * 这是省掉 TMDB 请求的地方 —— 196 个目录里可能只有 25 个
-             * 真的变了，其余直接复用已有绑定，不再问一次 TMDB。
+             * ## 为什么不能只 filter BFS 结果（真机 bug）
+             *
+             * 「长按海报→重新识别」传入的是**绑定的 dirFid**，
+             * 但它不一定出现在本次 BFS 候选里：
+             * · 绑定来自已删除的源
+             * · 目录深度超过 BFS 预算
+             * · 增量模式下 BFS 只走了部分路径
+             *
+             * 只 filter 的话这些目录会全部漏掉（真机：重扫显示 0 个目录）。
+             *
+             * 正确做法：BFS 结果优先，缺的从绑定表按 fid 补 ——
+             * 绑定里存着 dirName，正好是扫描需要的名字。
              */
-            cand.dirs.filter { it.first in onlyFids }
+            val fromBfs = cand.dirs.filter { it.first in onlyFids }.toMutableList()
+            val found = fromBfs.map { it.first }.toSet()
+            for (fid in onlyFids) {
+                if (fid in found) continue
+                val b = store.loadSeries(fid)
+                if (b != null) {
+                    fromBfs.add(fid to b.dirName)
+                } else {
+                    /*
+                     * 连绑定都没有：确实无从下手。记下来，
+                     * 别静默跳过（否则用户以为扫了，其实没有）。
+                     */
+                    DevLog.w("Scan", "重扫：找不到目录 $fid 的绑定，跳过")
+                }
+            }
+            fromBfs
         }
         val total = candidates.size
 
@@ -308,6 +349,7 @@ class LibraryScanner(
                                 fid = fid, name = name, files = deduped,
                                 sourceId = sourceId,
                             ),
+                            ignoreCache = ignoreCache,
                         )
                     } catch (e: CancellationException) {
                         throw e
@@ -351,7 +393,19 @@ class LibraryScanner(
                              */
                             if (files.isNotEmpty() && files.size <= MAX_FLAT_FILES) {
                                 val each = scrape.scrapeFlatEach(files, sourceId = sourceId)
-                                if (each > 0) hit.incrementAndGet() else skip.incrementAndGet()
+                                if (each > 0) {
+                                    hit.incrementAndGet()
+                                } else {
+                                    skip.incrementAndGet()
+                                    /*
+                                     * 一个都没认出来 → 整批进「其他」。
+                                     *
+                                     * 这些是真实视频（不是影视），用户
+                                     * 至少在「其他」分页能看到、能播放、
+                                     * 能手动纠错成影视。
+                                     */
+                                    collectAsOther(fid, name, files)
+                                }
                             } else {
                                 if (files.size > MAX_FLAT_FILES) {
                                     DevLog.w(
@@ -359,11 +413,28 @@ class LibraryScanner(
                                         "「$name」有 ${files.size} 个文件，超过逐文件兜底上限" +
                                             "（$MAX_FLAT_FILES），跳过 —— 更像剧集目录而非散装合集",
                                     )
+                                    // 大目录也不认 → 收进「其他」，别让它彻底消失
+                                    collectAsOther(fid, name, files)
                                 }
+                                /*
+                                 * 本层没文件（files 为空）→ **不收**。
+                                 *
+                                 * 那是容器目录（`来自：分享`、`文件`、`整合包`），
+                                 * 里面的东西属于子目录，子目录会被单独处理。
+                                 * 收容器只会让「其他」里冒出一堆文件柜。
+                                 */
                                 skip.incrementAndGet()
                             }
                         }
-                        else -> skip.incrementAndGet()
+                        else -> {
+                            skip.incrementAndGet()
+                            /*
+                             * 无匹配（Outcome.NoMatch 等）：只在本层有文件时收。
+                             *
+                             * 同样排除容器目录 —— 用 files 而不是 deduped 判断。
+                             */
+                            if (files.isNotEmpty()) collectAsOther(fid, name, files)
+                        }
                     }
                 }
             }
@@ -380,6 +451,34 @@ class LibraryScanner(
              */
             jobs.forEach { it.cancel() }
             cancelled = true
+        }
+
+        /*
+         * 收尾：「其他」里剔掉「该归影视管」的条目。
+         *
+         * ## 为什么必须等扫描结束后再做（并发时序）
+         *
+         * 剧集的画质子目录（`伟大的长征/4K SDR/`）会先被当成普通候选
+         * 扫一遍。它自己识别失败 → 收进「其他」。但它的父目录
+         * `伟大的长征` 随后可能识别成功 —— 那条「其他」就是错的。
+         *
+         * 收集时判断不了（父子是并发处理的，顺序不定）。所以扫完
+         * 统一清理一遍：父链上有任何目录已识别成影视 → 删掉这条。
+         */
+        if (!cancelled) {
+            /*
+             * 先清历史脏数据，再按父链剔除误收。
+             *
+             * 顺序有讲究：先按判据砍掉「安装包目录」这类明显非视频的
+             * 条目，再处理「属于影视的子目录」。反过来的话，一个既
+             * 是安装包、父目录又已识别的条目会被算进后者的统计里，
+             * 日志数字对不上。
+             */
+            otherMedia?.pruneInvalid()?.let { n ->
+                if (n > 0) DevLog.i("Scan", "「其他」清理：移除 $n 条无效条目（非视频）")
+            }
+            pruneOtherMediaByContent()
+            pruneOtherMedia(cand.parentOf)
         }
 
         Result(
@@ -399,7 +498,191 @@ class LibraryScanner(
      */
     private data class Candidates(
         val dirs: List<Pair<String, String>>,
+        /**
+         * fid → 父目录 fid。
+         *
+         * 「其他」收集时要判断「这个目录的内容是不是归它爹管」——
+         * 剧集的画质子目录不该单独成为「其他」条目。
+         */
+        val parentOf: Map<String, String> = emptyMap(),
     )
+
+    /**
+     * 把识别不出来的**视频**收进「其他」。
+     *
+     * ## 为什么只收视频（真机踩坑）
+     *
+     * 第一版把所有「有内容」的目录/文件都收 —— 结果 88 条里
+     * 只有 2 个真视频，剩下是 52 个 `.rar`/`.zip` 安装包和
+     * 34 个容器目录（`来自：分享`、`文件`）。
+     *
+     * 那些不是「非影视视频」，是文件柜。收进来只会让「其他」
+     * 变成一个垃圾桶，用户根本找不到想找的录屏。
+     *
+     * ## 判据
+     *
+     * 只看**视频扩展名**。压缩包排除 —— 它们的价值是云解压后
+     * 得到视频，但那是影视识别的路径，不是「其他」。
+     *
+     * @param dirFid 目录 fid
+     * @param dirName 目录名
+     * @param files 这个目录里的媒体文件（可能含压缩包）
+     */
+    private fun collectAsOther(
+        dirFid: String,
+        dirName: String,
+        files: List<ScrapeService.FileInput>,
+    ) {
+        val store = otherMedia ?: return
+
+        // 只留视频，滤掉压缩包和非媒体。判据统一在 VideoGuard。
+        val videos = files.filter { VideoGuard.isVideoName(it.name) }
+        if (videos.isEmpty()) return
+
+        val now = System.currentTimeMillis()
+
+        /*
+         * 视频多 → 打包成目录条目；视频少 → 逐个列出来。
+         *
+         * ## 为什么分两种（真机场景）
+         *
+         * `来自：云收藏` 有 112 个视频 → 按目录收，用户点进去翻。
+         * `来自：分享` 有 2 个视频 + 67 个压缩包 → 按目录收的话，
+         * 用户点进去要在一堆东西里找那 2 个；而且这种目录的
+         * 视频占比低，内容校验时很容易被整体否决，视频就失踪了。
+         *
+         * 做法：视频数超过 [BUNDLE_AS_DIR] 才打包，否则逐个记。
+         * 这样「少数视频混在大文件堆里」也能被单独捞出来。
+         */
+        if (videos.size >= BUNDLE_AS_DIR) {
+            store.put(
+                OtherMediaStore.Item(
+                    fid = dirFid,
+                    name = dirName,
+                    parentFid = rootFid,
+                    sourceId = sourceId,
+                    isDir = true,
+                    addedAt = now,
+                )
+            )
+        } else {
+            store.putAll(
+                videos.map { f ->
+                    OtherMediaStore.Item(
+                        fid = f.fid,
+                        name = f.name,
+                        parentFid = dirFid,
+                        sourceId = sourceId,
+                        isDir = false,
+                        addedAt = now,
+                    )
+                }
+            )
+        }
+    }
+
+    /**
+     * 按**真实内容**校验目录型「其他」条目。
+     *
+     * ## 为什么光看名字不够（真机）
+     *
+     * `PR 2026 (使用手机转存再下载，可获得不限速下载）` —— 名字里
+     * 没有「安装包」三个字，靠关键词粗筛漏掉了。但列一次目录就
+     * 清楚：里面是 1 个子目录 + 1 个 zip，**一个视频都没有**。
+     *
+     * ## 成本
+     *
+     * 只对目录型条目多列一次目录，数量很少（个位数），可接受。
+     * 列失败就保留 —— 宁可留着让用户手动删，不能因为网络抖一下
+     * 就误删他的东西。
+     */
+    private suspend fun pruneOtherMediaByContent() {
+        val store = otherMedia ?: return
+        // 只查目录型；文件型 put 时已经校验过扩展名
+        val dirs = store.all().filter { it.isDir }
+        if (dirs.isEmpty()) return
+
+        val toRemove = ArrayList<String>()
+        for (item in dirs) {
+            val entries = try {
+                listDir(item.fid)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 列不出来 → 保留，不动用户数据
+                continue
+            }
+            if (!VideoGuard.looksLikeVideoDir(entries)) {
+                toRemove.add(item.fid)
+                val vc = VideoGuard.videoCount(entries)
+                DevLog.i(
+                    "Scan",
+                    "「其他」内容校验：移除「${item.name}」" +
+                        "（${entries.size} 项，视频 $vc 个，" +
+                        "含安装包=${VideoGuard.hasBlocker(entries)}）" +
+                        if (vc > 0) " —— 视频已按文件单独收录，不再整目录展示" else "",
+                )
+            }
+        }
+        if (toRemove.isNotEmpty()) {
+            store.pruneBy { it.fid !in toRemove }
+        }
+    }
+
+    /**
+     * 清理「其他」里不该存在的条目。
+     *
+     * ## 判据
+     *
+     * 沿父链往上走，只要有任何一个祖先目录**已经识别成影视**
+     * （在 [ScrapeStore] 里有绑定），这个「其他」条目就该删 ——
+     * 它的内容属于那部剧，不是独立的非影视视频。
+     *
+     * 真机场景：`伟大的长征/4K SDR/` 有 148 个视频，识别失败被收进
+     * 「其他」；但它的父目录 `伟大的长征` 识别成功了，所以是误收。
+     *
+     * ## 边界
+     *
+     * 走到根（parent 为空）还没找到影视祖先 → 留着。
+     * 那才是真正的「用户网盘里的非影视视频」。
+     */
+    private fun pruneOtherMedia(parentOf: Map<String, String>) {
+        val store = otherMedia ?: return
+        val items = store.all()
+        DevLog.i(
+            "Scan",
+            "「其他」清理开始：${items.size} 条，父链 ${parentOf.size} 项",
+        )
+        if (items.isEmpty()) return
+
+        var removed = 0
+        for (item in items) {
+            // 沿父链上溯，找有没有已识别的影视目录
+            var cur = item.fid
+            var guard = 0
+            var belongsToMedia = false
+            while (guard++ < 64) {
+                val parent = parentOf[cur] ?: break
+                if (parent.isEmpty()) break
+                if (store0HasSeries(parent)) {
+                    belongsToMedia = true
+                    break
+                }
+                cur = parent
+            }
+            if (belongsToMedia) {
+                store.remove(item.fid)
+                removed++
+            }
+        }
+        if (removed > 0) {
+            DevLog.i("Scan", "「其他」清理：移除 $removed 条属于影视子目录的误收")
+        }
+    }
+
+    /** 父目录是否已被识别成影视。 */
+    private fun store0HasSeries(dirFid: String): Boolean =
+        store.loadSeries(dirFid)?.tmdbId?.let { it > 0 } == true
 
     /**
      * 找出候选目录。
@@ -430,6 +713,20 @@ class LibraryScanner(
          */
         val nameOf = HashMap<String, String>()
         nameOf[rootFid] = rootName
+
+        /*
+         * fid → 父目录 fid。
+         *
+         * ## 为什么要记这个（「其他」分类必需）
+         *
+         * 剧集的画质子目录（`伟大的长征/4K SDR/`）本层有上百个视频，
+         * 会被当成候选。如果它自己识别失败，就会落进「其他」——
+         * 但它根本不是「非影视视频」，是已识别剧的内部结构。
+         *
+         * 有了父 fid，就能判断「这个目录的内容其实归它爹管」。
+         */
+        val parentOf = HashMap<String, String>()
+        parentOf[rootFid] = ""
 
         while (level.isNotEmpty() && depth <= MAX_DEPTH && budget > 0) {
             val batch = level.take(budget)
@@ -482,6 +779,9 @@ class LibraryScanner(
                 for (c in children) {
                     if (!c.isDir) continue
 
+                    // 记父链，供「其他」收集时判断归属
+                    parentOf[c.fid] = fid
+
                     /*
                      * 名字预筛。
                      *
@@ -520,7 +820,10 @@ class LibraryScanner(
          *
          * 用 fid 去重（同一个 fid 不可能对应两个目录）。
          */
-        return Candidates(dirs = out.distinctBy { it.first })
+        return Candidates(
+            dirs = out.distinctBy { it.first },
+            parentOf = parentOf,
+        )
     }
 
     companion object {
@@ -545,6 +848,16 @@ class LibraryScanner(
          * 又不会把剧集目录拖死。
          */
         private const val MAX_FLAT_FILES = 12
+
+        /**
+         * 「其他视频」里，一个目录要装多少个视频才打包成目录条目。
+         *
+         * 少于这个数就逐个文件列出来 —— 用户找的是「那个视频」，
+         * 不是「那个文件夹」，而且少量视频混在大文件堆里时，
+         * 按目录收很容易在内容校验阶段被整体否决，视频就失踪了。
+         */
+        private const val BUNDLE_AS_DIR = 3
+
 
         /**
          * 扫描并发度。

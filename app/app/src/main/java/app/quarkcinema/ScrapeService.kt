@@ -40,6 +40,18 @@ class ScrapeService(
      */
     private val search: suspend (query: String, tv: Boolean, year: Int?) -> List<TmdbClient.Candidate>,
     private val store: ScrapeStore,
+    /**
+     * 查详情（用于同名候选消歧）。
+     *
+     * ## 为什么是可选闭包
+     *
+     * 大多数匹配用不到它，只有「多个同名候选分不出来」时才调。
+     * 注入而不是直接 new TmdbClient：Service 不认识网络层，
+     * 单测也能塞假实现。
+     *
+     * null = 没有详情能力 → 消歧退回热度判断。
+     */
+    private val detailOf: (suspend (id: Int, mediaType: Int) -> TmdbClient.Detail?)? = null,
 ) {
 
     companion object {
@@ -50,6 +62,15 @@ class ScrapeService(
          * 24 集全探是 24 次请求，完全没必要。
          */
         private const val PROBE_COUNT = 3
+
+        /**
+         * 集数消歧的容差。
+         *
+         * TMDB 的集数偶尔落后于实际（连载中、特别篇、分集重剪），
+         * 差几集不该否决。177 集的文件对 210 集的动画版，
+         * 余量充足；对 30 集的真人剧则差得远，不会误选。
+         */
+        private const val EPISODE_TOLERANCE = 10
 
         /**
          * 按配置造一个 Service；**没配 key 时返回 null**。
@@ -95,6 +116,7 @@ class ScrapeService(
                     raw
                 },
                 store = ScrapeStore(storeDir, log),
+                detailOf = { id, mediaType -> tmdb.detail(id, mediaType) },
             )
         }
     }
@@ -191,10 +213,14 @@ class ScrapeService(
      *   ③ 逐集识别
      *   ④ 让用户改名
      */
-    suspend fun scrapeDirectory(input: DirInput): Outcome {
+    suspend fun scrapeDirectory(input: DirInput, ignoreCache: Boolean = false): Outcome {
         // ① 缓存命中且名字没变
-        store.loadSeries(input.fid)?.let { cached ->
-            if (cached.dirName == input.name || cached.manual) {
+        //
+        // ignoreCache=true 用于「长按海报→重新识别」：用户明确要求重扫，
+        // 这时必须重新问 TMDB，不能拿旧绑定敷衍。
+        if (!ignoreCache) {
+            store.loadSeries(input.fid)?.let { cached ->
+                if (cached.dirName == input.name || cached.manual) {
                 return Outcome.Matched(
                     tmdbId = cached.tmdbId,
                     tmdbName = cached.tmdbName,
@@ -234,6 +260,7 @@ class ScrapeService(
              * 删掉旧记录，继续往下走完整流程。
              */
             store.removeSeries(input.fid)
+        }
         }
 
         if (input.files.isEmpty()) {
@@ -642,9 +669,101 @@ class ScrapeService(
 
             val ranked = rankCandidates(query, parsed.year, found)
             val best = ranked.firstOrNull() ?: continue
-            val conf = decideConfidence(query, parsed.year, ranked)
+            var conf = decideConfidence(query, parsed.year, ranked)
+
+            /*
+             * 同名分歧兜底。
+             *
+             * 判 LOW 多半是「多个候选名字一样、分差太小」。这时别急着丢，
+             * 用集数看看谁装得下这些文件 —— 这是产品层面真正该用的信号。
+             * 消歧不出来就维持 LOW（绝不为了「认出来」而随便猜一个）。
+             */
+            if (conf == Confidence.LOW && ranked.size >= 2) {
+                val picked = disambiguateByEpisodeCount(ranked, input.files)
+                if (picked != null) {
+                    return picked to Confidence.MEDIUM
+                }
+            }
+
             if (conf == Confidence.LOW) continue
             return best to conf
+        }
+        return null
+    }
+
+    /**
+     * 同名候选的集数消歧。
+     *
+     * ## 解决什么问题
+     *
+     * TMDB 里常有多部同名作品，名字分一样、分差 < 15，
+     * [decideConfidence] 会判 LOW 直接丢弃 ——
+     * 真机：《凡人修仙传》既有动画版（210 集，id=106449），
+     * 又有真人剧（30 集，id=243224），两条名字完全相同，
+     * 结果整部剧刮不出来。
+     *
+     * ## 判据：文件里的最大集号落在哪个候选的集数范围内
+     *
+     * 用户下了一堆 `S01E177.mkv` 这样的文件 → 他要的是 210 集的动画版，
+     * 不是 30 集的真人剧。这比「热度谁高选谁」更硬：
+     * 热度会变，但「177 集放不进 30 集的版本」是确定的。
+     *
+     * ## 成本
+     *
+     * 只对前 [PROBE_COUNT] 个候选查详情，且只在同名分歧时触发 ——
+     * 绝大多数刮削完全不会走到这里。
+     *
+     * @return 选出的候选；判不出来返回 null（调用方退回原逻辑）
+     */
+    private suspend fun disambiguateByEpisodeCount(
+        ranked: List<TmdbClient.Candidate>,
+        files: List<FileInput>,
+    ): TmdbClient.Candidate? {
+        val detail = detailOf ?: return null
+        if (ranked.size < 2) return null
+
+        /*
+         * 从文件名解析最大集号。
+         *
+         * 只看有 SxxEyy 标记的（有明确集号），
+         * 纯数字文件名也认（bareNumber），但要求它们确实像集号序列。
+         */
+        val episodes = files.mapNotNull { f ->
+            val p = NameParser.parseFile(f.name)
+            p.episode ?: p.bareNumber
+        }.filter { it in 1..10000 }
+        if (episodes.isEmpty()) return null
+        val maxEpisode = episodes.maxOrNull() ?: return null
+
+        /*
+         * 查前几个候选的集数，找能覆盖最大集号的。
+         *
+         * 只查 tv（剧集）；电影的 episodeCount 是 null，跳过。
+         */
+        for (cand in ranked.take(PROBE_COUNT)) {
+            if (!cand.isTv) continue
+            val d = try {
+                detail(cand.id, cand.mediaType)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+            val total = d?.episodeCount ?: continue
+            if (total <= 0) continue
+            /*
+             * 能覆盖 → 选它。
+             *
+             * 留一点余量（total + 10）：有些剧集号会超过 TMDB 的记录
+             * （连载中、特别篇），差个几集不该因此否决。
+             */
+            if (maxEpisode <= total + EPISODE_TOLERANCE) {
+                DevLog.i(
+                    "Scrape",
+                    "集数消歧：${cand.localizedName}(${cand.id}) $total 集覆盖第 $maxEpisode 集 → 选中",
+                )
+                return cand
+            }
         }
         return null
     }

@@ -123,11 +123,17 @@ object DevLog {
             if (lines.size >= MAX) lines.removeFirst()
             lines.addLast(line)
         }
-        // 同时打到 logcat，保持 adb 可用
-        when (level) {
-            "E" -> android.util.Log.e(tag, msg)
-            "W" -> android.util.Log.w(tag, msg)
-            else -> android.util.Log.i(tag, msg)
+        // 同时打到 logcat，保持 adb 可用。
+        //
+        // 包 runCatching：JVM 单测里 android.util.Log 是空桩，
+        // 调它会抛 "not mocked"。开发者日志不该让调用方崩溃 ——
+        // 内存缓冲和落盘已经在上面做了，logcat 只是附加通道。
+        runCatching {
+            when (level) {
+                "E" -> android.util.Log.e(tag, msg)
+                "W" -> android.util.Log.w(tag, msg)
+                else -> android.util.Log.i(tag, msg)
+            }
         }
         persistFile?.let { f ->
             runCatching { f.appendText(line + "\n") }

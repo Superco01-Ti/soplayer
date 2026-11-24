@@ -1,0 +1,8 @@
+# 设计稿目录的忽略规则
+# _shots：本地预览截图，随时可重新生成，不进库
+_shots/
+# drafts：被替代的旧草稿，历史归 git，不重复保存
+drafts/
+# handoff：生成的 Web 交接包
+handoff/
+*.ps1

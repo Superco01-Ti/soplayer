@@ -383,6 +383,21 @@ sealed interface Screen {
 
     data object Settings : Screen
 
+    /**
+     * 媒体库：刮削结果的聚合海报墙（海报墙 Tab 的根页）。
+     *
+     * ## 为什么从「网盘子页」提成根 Tab（2026-11-25）
+     *
+     * 原先是藏在网盘管理页里的一张子页，理由是「依赖刮削结果，没内容时是空页」。
+     * 但真机实测下来这个理由站不住：海报墙是**看片的主入口**，
+     * 每天都要点；网盘管理是**配置**，装好一次就不动了。
+     * 把高频入口折进低频页里，等于每次看片都要多跳两层。
+     *
+     * 设计稿也是四 Tab（搜索 / 媒体库 / 网盘 / 设置），这里对齐。
+     * 空态由页面自己处理（`MediaLibraryPage` 已有引导态），不需要靠藏入口规避。
+     */
+    data object Library : Screen
+
     // ---------------------------------------------------- 子页
 
     data class Files(val hit: SearchHit) : Screen
@@ -394,14 +409,6 @@ sealed interface Screen {
      *   带 id 才能区分夸克/WebDAV/SMB，返回时回到正确的源。
      */
     data class Drive(val sourceId: String = "quark") : Screen
-
-    /**
-     * 媒体库：刮削结果的聚合海报墙。
-     *
-     * 入口在网盘管理页（[Accounts]）顶部。是子页而不是 Tab ——
-     * 它依赖刮削结果，没有内容时是一张空页，不适合占一个常驻 Tab。
-     */
-    data object Library : Screen
 
     /**
      * 一部作品的详情。
@@ -436,12 +443,40 @@ sealed interface Screen {
 }
 
 /**
- * 是不是底部导航的三个根页。
+ * 是不是底部导航的根页。
  *
  * 根页才显示导航栏；进到子页（目录、文件、播放器）时让内容占满。
+ * 四个 Tab 对齐设计稿：搜索 / 媒体库 / 网盘 / 设置。
  */
 val Screen.isTabRoot: Boolean
-    get() = this is Screen.Search || this is Screen.Accounts || this is Screen.Settings
+    get() = this is Screen.Search ||
+        this is Screen.Library ||
+        this is Screen.Accounts ||
+        this is Screen.Settings
+
+/**
+ * 这个 Screen 对应设计稿里的哪个 HTML。
+ *
+ * ## 为什么要显式映射
+ *
+ * WebView 的起始页由 `Screen` 决定（深链、进程恢复、从播放页退回来都要落对页）。
+ * 枚举名和文件名不是一一对得上（`Accounts` ↔ `drive.html`、
+ * `Library` ↔ `home.html`），靠猜会在改名时静默失配，所以写死在一处。
+ *
+ * 播放页不在这里 —— 它是原生的，不走 WebView。
+ */
+fun Screen.webPageName(): String = when (this) {
+    is Screen.Search -> "index.html"
+    is Screen.Library -> "home.html"
+    is Screen.Accounts -> "drive.html"
+    is Screen.Settings -> "settings.html"
+    is Screen.Drive -> "drive-files.html"
+    is Screen.Files -> "search.html"
+    is Screen.WorkDetail -> "detail.html"
+    is Screen.OtherMedia -> "other.html"
+    is Screen.DevMode -> "dev.html"
+    is Screen.Play -> "home.html" // 兜底；播放页不走 WebView
+}
 
 /** 播放页的来源，用于决定返回目标。 */
 sealed interface PlayOrigin {

@@ -73,6 +73,13 @@ fun MediaLibraryPage(
     cookie: String,
     registry: SourceRegistry,
     onBack: () -> Unit,
+    /**
+     * 是否画左上角返回箭头。
+     *
+     * 媒体库是底部根 Tab 时不画（`false`）；如果将来从这个页面
+     * 再往下推一层（比如未来的「筛选结果」子页复用本页），可以传 `true`。
+     */
+    showBack: Boolean = false,
     onOpenWork: (MediaLibrary.Work) -> Unit,
     /** 打开「其他视频」分页。 */
     onOpenOther: () -> Unit = {},
@@ -339,12 +346,23 @@ fun MediaLibraryPage(
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onBack) {
-                Icon(
-                    Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "返回",
-                    tint = colors.textMain,
-                )
+            /*
+             * 返回箭头只在「作为子页进来」时才画。
+             *
+             * 2026-11-25 起媒体库是底部第四个 Tab（根页），根页画返回箭头
+             * 是错的 —— 底部已有常驻导航，左上角再给一个「返回」，
+             * 用户会以为能退回某个上级，实际只能退出 App。
+             */
+            if (showBack) {
+                IconButton(onClick = onBack) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "返回",
+                        tint = colors.textMain,
+                    )
+                }
+            } else {
+                Spacer(Modifier.width(14.dp))
             }
             Text(
                 "媒体库",
@@ -419,23 +437,16 @@ fun MediaLibraryPage(
 
         // ------------------------------------------------ 方式说明
         /*
-         * 扫描图标下方的小字。
+         * 「选择你刮削的方式」这行小字已移除（2026-11-25）。
          *
-         * ## 为什么改成「选择你刮削的方式」
+         * 它本意是给右上角刮削图标做提示，但它被渲染在顶栏**下方**
+         * （海报墙区域的第一行），看起来像整页的副标题 ——
+         * 一个根 Tab 页顶着「选择你刮削的方式」很莫名，
+         * 用户会以为整页都在等他选点什么。
          *
-         * 图标已经表达「刮削/扫描」这个动作了，小字再说一遍
-         * 「原生刮削 按文件名识别」是重复 —— 用户还没点，
-         * 不需要知道当前是哪种。
-         *
-         * 小字现在的职责是**引导点击**：告诉他点上面那个图标
-         * 可以选择方式。点开抽屉后自然能看到两种方式的说明。
+         * 图标的含义由它自己的 contentDescription("刮削") 和
+         * 点开后的 ScrapeModeSheet 承担，不需要额外一行说明。
          */
-        Text(
-            text = "选择你刮削的方式",
-            color = colors.textDim,
-            fontSize = 10.sp,
-            modifier = Modifier.padding(horizontal = 16.dp),
-        )
 
         // ------------------------------------------------ 方式选择
         if (showModeSheet) {
@@ -1129,7 +1140,7 @@ private fun PosterCard(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(5.dp)
-                        .background(colors.accent, RoundedCornerShape(4.dp))
+                        .background(colors.accentSolid, RoundedCornerShape(4.dp))
                         .padding(horizontal = 5.dp, vertical = 2.dp),
                 ) {
                     Text(
@@ -1343,7 +1354,7 @@ private fun ScrapeModeSheet(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier
                         .weight(1f)
-                        .background(colors.accent, RoundedCornerShape(10.dp))
+                        .background(colors.accentSolid, RoundedCornerShape(10.dp))
                         .clickable { onStart() }
                         .padding(vertical = 12.dp),
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -1450,7 +1461,7 @@ private fun AiProposalPanel(
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
-                    .background(colors.accent, RoundedCornerShape(8.dp))
+                    .background(colors.accentSolid, RoundedCornerShape(8.dp))
                     .clickable { onApply() }
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             )

@@ -113,8 +113,6 @@ fun AccountsPage(
     onLogin: () -> Unit,
     onLogout: () -> Unit,
     onOpenDrive: () -> Unit,
-    /** 打开媒体库（刮削聚合）。没识别过内容时进去是空页。 */
-    onOpenLibrary: () -> Unit = {},
     onUnsupported: (DriveProvider) -> Unit,
     /** 打开某个自建资源源（WebDAV/SMB）的目录页。 */
     onOpenSource: (String) -> Unit = {},
@@ -161,49 +159,16 @@ fun AccountsPage(
         }
 
         /*
-         * 媒体库入口。
+         * 媒体库入口已移除（2026-11-25）。
          *
-         * ## 为什么放在账号列表上面
+         * 它现在是底部第四个 Tab（搜索 / 媒体库 / 网盘 / 设置），
+         * 常驻可见 —— 再在网盘页放一个卡片入口，就是同一目标两条路径，
+         * 用户会疑惑「这两个进去一样吗」。
          *
-         * 这是「看片」的入口，账号卡是「配置」的入口。用户打开网盘页
-         * 十次有九次是想看片，不是想管账号 —— 重要的放上面。
-         *
-         * ## 为什么不是底部第四个 Tab
-         *
-         * 媒体库依赖刮削结果，没配凭证 / 没识别过任何东西时它是一张
-         * 空页。给它一个常驻 Tab 会让「点了什么都没」变成高频体验。
-         * 做成入口，用户看到它有内容才点。
+         * 原先不做 Tab 的理由是「没内容时是空页，点了什么都没会很挫」。
+         * 这个担心由 [MediaLibraryPage] 自己的引导空态解决：
+         * 没刮削过时显示「去网盘页开始刮削」而不是白屏。
          */
-        if (quarkState is AccountState.LoggedIn) {
-            Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(colors.surface)
-                        .clickable(onClick = onOpenLibrary)
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "媒体库",
-                            color = colors.textMain,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Spacer(Modifier.height(3.dp))
-                        Text(
-                            "已识别的影视聚合成海报墙",
-                            color = colors.textDim,
-                            fontSize = 11.sp,
-                        )
-                    }
-                    Text("›", color = colors.textDim, fontSize = 20.sp)
-                }
-                Spacer(Modifier.height(14.dp))
-            }
-        }
 
         Column(
             modifier = Modifier

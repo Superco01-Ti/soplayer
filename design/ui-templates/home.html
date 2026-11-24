@@ -1,0 +1,794 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="teal" data-hero="immersive" data-edge="gutter" data-state="idle">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="dsh-design" content="app">
+<meta name="dsh-states" content="idle:常态, setup:选模式, running:刮削中, done:完成">
+<title>媒体库 · SoPlayer</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+  /* ============================================================
+     混合方案：Hero 用焦点式（沉浸），分类用分组式（好逛）
+
+     ## 对齐基准：由 .scroll 的内边距统一提供
+
+     早先 Hero 靠 `margin` 管左右、海报轨道靠 `padding` 管左右 ——
+     两处各写一遍，任何一条被改动就错位，Master 两次指出不齐
+     都是这个结构造成的。
+
+     现在所有内容的左右位置**只由 .scroll 的 padding 决定**：
+     · .hero      → 不再自己管左右
+     · .rail-head → 不再自己管左右
+     · .rail-track→ 不再自己管左右
+
+     想调整留白只改一个地方（--gutter），三处自然一起动。
+     ============================================================ */
+
+
+  /* ---------- Hero：继续观看 ---------- */
+  .hero {
+    position: relative;
+    margin: 0 0 var(--sp-6);   /* 左右交给 .scroll */
+    /*
+     * 圆角与下方小海报**同一档**（--radius-md，12px）。
+     *
+     * 早先用 --radius-lg（18px），大圆角会把边缘「吃」进去，
+     * 视觉上比实际位置更靠内，于是左边缘看着对不上。
+     */
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    aspect-ratio: 16 / 11;
+    box-shadow: var(--shadow-md);
+    display: block;
+    text-decoration: none;
+    color: inherit;
+    transition: transform var(--dur-base) var(--ease);
+  }
+  .hero:active { transform: scale(.985); }
+
+  /* 头图比例（设计台滑块可切换） */
+  [data-hero="immersive"] .hero { aspect-ratio: 16 / 11; }
+  [data-hero="wide"]      .hero { aspect-ratio: 16 / 9; }
+  [data-hero="square"]    .hero { aspect-ratio: 1 / 1; }
+
+  /* ---------- 边距模式 ----------
+     留白：.scroll 统一提供左右内边距，Hero 与海报天然同一条基准线
+     贴边：.scroll 去掉内边距，所有内容顶到屏幕边缘，Hero 去圆角做满幅 */
+  [data-edge="gutter"] .scroll {
+    padding-left: var(--gutter);
+    padding-right: var(--gutter);
+  }
+  [data-edge="gutter"] .hero {
+    border-radius: var(--radius-md);
+  }
+
+  [data-edge="bleed"] .scroll {
+    padding-left: 0;
+    padding-right: 0;
+  }
+  [data-edge="bleed"] .hero {
+    border-radius: 0;
+  }
+
+  /* 占位图：上线换成真实剧照 */
+  .hero-img {
+    position: absolute;
+    inset: 0;
+    background-color: #131C18;
+    background-image:
+      radial-gradient(120% 90% at 22% 12%, #55705F 0%, transparent 52%),
+      radial-gradient(100% 80% at 82% 88%, #7A3A2A 0%, transparent 58%),
+      linear-gradient(158deg, #22322B 0%, #131C18 100%);
+  }
+  .hero-img::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: var(--media-mask);
+  }
+
+  .hero-body {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    padding: var(--sp-4);
+    z-index: 2;
+  }
+  .hero-kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-semibold);
+    color: rgba(255,255,255,.86);
+    margin-bottom: var(--sp-2);
+  }
+  .hero-kicker .dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: #4ADE80;
+    box-shadow: 0 0 0 3px rgba(74,222,128,.24);
+  }
+  .hero h2 {
+    font-size: var(--fs-display);
+    font-weight: var(--fw-bold);
+    letter-spacing: -.025em;
+    line-height: var(--lh-tight);
+    color: var(--on-media);
+    margin-bottom: var(--sp-1);
+  }
+  .hero-meta {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    font-size: var(--fs-label);
+    color: rgba(255,255,255,.76);
+    margin-bottom: var(--sp-3);
+  }
+  .hero-meta .sep { opacity: .45; }
+
+  /* 进度条：Hero 里的信息主角 */
+  .hero-progress {
+    height: 4px;
+    background: rgba(255,255,255,.26);
+    border-radius: var(--radius-pill);
+    overflow: hidden;
+    margin-bottom: var(--sp-3);
+  }
+  .hero-progress i {
+    display: block;
+    height: 100%;
+    background: #fff;
+    border-radius: var(--radius-pill);
+  }
+
+  .hero-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    background: #fff;
+    color: #14201F;
+    font-size: var(--fs-label);
+    font-weight: var(--fw-bold);
+    padding: 0 18px;
+    height: 44px;
+    border-radius: var(--radius-pill);
+    text-decoration: none;
+  }
+  .hero-cta .tri {
+    width: 0; height: 0;
+    border-left: 9px solid currentColor;
+    border-top: 5.5px solid transparent;
+    border-bottom: 5.5px solid transparent;
+  }
+
+  .hero-badge {
+    top: var(--sp-3);
+    right: var(--sp-3);
+    background: rgba(0,0,0,.58);
+    backdrop-filter: blur(10px);
+    color: #fff;
+  }
+
+  /* ---------- 分组横滑 ---------- */
+  .rail { margin-bottom: var(--sp-6); }
+  .rail-head {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: 0;              /* 左右交给 .scroll */
+    margin-bottom: var(--sp-3);
+  }
+  .rail-head h3 {
+    font-size: var(--fs-title-s);
+    font-weight: var(--fw-bold);
+    letter-spacing: -.01em;
+    line-height: var(--lh-tight);
+  }
+  .rail-head .n {
+    font-size: var(--fs-label);
+    color: var(--text-dim);
+    font-weight: var(--fw-medium);
+  }
+  .rail-head .more {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 2px;
+    font-size: var(--fs-label);
+    font-weight: var(--fw-semibold);
+    color: var(--accent);
+    text-decoration: none;
+    min-width: 44px;
+    min-height: 44px;
+    padding-left: var(--sp-3);
+  }
+
+  /*
+   * 横滑轨道 + 右缘渐隐。
+   *
+   * 渐隐盖在**内容上层**（::after 覆盖层），不是背景层 ——
+   * 画在背景里的渐变会被不透明的海报完全挡住，等于没做。
+   *
+   * 内容不满一屏时，渐隐落在空处（本来就是底色），看不出痕迹；
+   * 内容溢出时，卡片右缘溶进背景，暗示「还有，往左滑」。
+   */
+  .rail-wrap {
+    position: relative;
+  }
+  .rail-wrap::after {
+    content: '';
+    position: absolute;
+    top: 0; right: 0; bottom: 0;
+    width: 24px;
+    background: linear-gradient(to left, var(--bg), transparent);
+    pointer-events: none;   /* 不挡滑动 */
+  }
+
+  .rail-track {
+    display: flex;
+    gap: var(--sp-3);
+    padding: 0;              /* 左右交给 .scroll，首张海报与 Hero 左边缘严格对齐 */
+    overflow-x: auto;
+    scrollbar-width: none;
+    scroll-snap-type: x proximity;
+  }
+  .rail-track::-webkit-scrollbar { display: none; }
+  .rail-track > * { scroll-snap-align: start; }
+
+  /* 竖版卡 */
+  .mini {
+    flex: 0 0 118px;
+    /*
+     * min-width: 0 不能省。
+     *
+     * flex item 默认 min-width: auto —— 卡片里的长文件名
+     * （「屏幕录制 2026-11-20」）会把它撑到 128px，
+     * 同一排卡片一个宽一个窄，圆角和高度全对不上。
+     */
+    min-width: 0;
+    width: 118px;
+    text-decoration: none;
+    color: inherit;
+  }
+  .mini .poster {
+    position: relative;
+    aspect-ratio: 2 / 3;
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    box-shadow: var(--shadow-sm);
+    transition: transform var(--dur-fast) var(--ease);
+  }
+  .mini:active .poster { transform: scale(.965); }
+  .mini .poster .badge-score { bottom: 5px; right: 5px; }
+  .mini .poster .badge-accent { top: 5px; left: 5px; }
+
+  /* 在追的剧：海报底部一条进度 */
+  .mini .prog {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 3px;
+    background: rgba(0,0,0,.38);
+  }
+  .mini .prog i { display: block; height: 100%; background: var(--accent); }
+
+  .mini .t {
+    max-width: 100%;
+    margin-top: 6px;
+    font-size: var(--fs-label);
+    font-weight: var(--fw-medium);
+    line-height: var(--lh-normal);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .mini .s {
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+  }
+
+  /* ---------- 其他分栏的占位卡 ----------
+     没有海报，用一个中性色块 + 播放图标代替。
+     颜色刻意压得比真海报淡，扫一眼就知道「这组不是片」。 */
+  .poster.placeholder {
+    background: var(--surface-high);
+    color: var(--text-dim);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: none;
+  }
+  .poster.placeholder svg { opacity: .55; }
+
+  /* ---------- TMDB 署名 ---------- */
+  .attribution {
+    margin: 0 var(--gutter) var(--sp-5);
+    font-size: 10px;
+    line-height: 1.6;
+    color: var(--text-dim);
+    opacity: .8;
+  }
+
+  /* tabbar 的 margin-top:auto 在本页让位：
+     .scroll 的 flex:1 已经把内容推上去了，
+     再和进度条抢 auto 会把两者互相压扁。 */
+  .tabbar { margin-top: 0; }
+
+  /* ============================================================
+     刮削 —— 媒体库的生产工具，不是独立页面
+
+     入口：标题栏右侧的图标按钮（常驻）
+     交互：
+       setup    点入口 → 底部面板选模式
+       running  开始后收成贴底进度条 —— 不遮海报墙，可继续浏览
+       done     完成提示条，点进去看新作品
+
+     后端依据 ScrapeRunner.State：
+       Syncing → Scanning → Thinking → Proposing → Done
+     ============================================================ */
+
+  /* 标题栏右侧的刮削入口（布局对齐复用 tokens.css .page-head） */
+  .scrape-entry {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 12px;
+    border-radius: var(--radius-pill);
+    background: var(--surface);
+    border: 1px solid var(--divider);
+    color: var(--accent);
+    font-size: var(--fs-label);
+    font-weight: var(--fw-semibold);
+    text-decoration: none;
+    margin-right: -10px;
+  }
+
+  /* 遮罩 + 底部面板 */
+  /*
+   * 遮罩 + 面板。
+   *
+   * 定位属性写在 setup 态的规则里，而不是基础规则：
+   * 基础规则若带 position:absolute，非 setup 态时它们虽然 display:none
+   * 不参与渲染，但检查器会把 absolute 元素当固定栏，误报内容被压住。
+   * 挪到条件规则后，非 setup 态它们就是普通 div，不会被误判。
+   */
+  .scrape-mask {
+    background: rgba(10,16,14,.40);
+    backdrop-filter: blur(2px);
+    display: none;
+  }
+  .scrape-sheet {
+    background: var(--bg);
+    border-radius: 22px 22px 0 0;
+    padding-bottom: 34px;
+    box-shadow: 0 -12px 40px rgba(0,0,0,.18);
+    display: none;
+  }
+  /* 只有 setup 态显示，同时加上定位 */
+  [data-state="setup"] .scrape-mask {
+    position: absolute;
+    inset: 0;
+    z-index: 8;
+    display: block;
+  }
+  [data-state="setup"] .scrape-sheet {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    z-index: 9;
+    display: block;
+  }
+
+
+  .sheet-title { padding: 0 var(--gutter); }
+  .sheet-title h2 { font-size: var(--fs-title-s); font-weight: var(--fw-bold); }
+  .sheet-title p {
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    line-height: var(--lh-relaxed);
+    margin-top: 4px;
+  }
+
+  /* 模式卡 */
+  .mode-list { padding: var(--sp-3) var(--gutter) 0; }
+  .mode-inp { position: absolute; opacity: 0; pointer-events: none; }
+  .mode {
+    display: flex;
+    gap: var(--sp-3);
+    padding: var(--sp-3) 12px;
+    background: var(--surface);
+    border-radius: var(--radius-md);
+    border: 1.5px solid transparent;
+    text-decoration: none;
+    color: inherit;
+    margin-bottom: var(--sp-2);
+    cursor: pointer;
+    min-height: 44px;
+  }
+  .mode-inp:checked + .mode,
+  .mode.on { border-color: var(--accent); background: var(--accent-soft); }
+  .mode .radio {
+    flex: 0 0 20px; height: 20px;
+    border-radius: 50%;
+    border: 1.5px solid var(--divider);
+    margin-top: 1px;
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+  }
+  .mode-inp:checked + .mode .radio,
+  .mode.on .radio { border-color: var(--accent); }
+  .mode-inp:checked + .mode .radio::after,
+  .mode.on .radio::after {
+    content: ''; width: 10px; height: 10px;
+    border-radius: 50%; background: var(--accent);
+  }
+  .mode .body { flex: 1; min-width: 0; }
+  .mode .t { font-size: var(--fs-label); font-weight: var(--fw-semibold); }
+  .mode .hint { font-size: var(--fs-caption); color: var(--text-dim); margin-top: 2px; }
+  .mode .cost {
+    font-size: 10px; font-weight: var(--fw-semibold);
+    padding: 1px 6px; border-radius: 4px;
+    background: var(--surface-high); color: var(--text-dim);
+    margin-left: 6px;
+  }
+  .sheet-actions { padding: var(--sp-3) var(--gutter) 0; }
+
+  /* 贴底进度条：刮削中不遮内容 */
+  /*
+   * 正常文档流，排在 tabbar 上方。
+   *
+   * 早先写成 absolute bottom:0 —— 直接盖住了底部导航，
+   * 刮削中用户切不了页。刮削是后台任务，不该锁住导航。
+   */
+  .scrape-bar {
+    flex-shrink: 0;
+    background: var(--surface);
+    border-top: 1px solid var(--divider);
+    padding: var(--sp-2) var(--gutter) var(--sp-3);
+    display: none;
+  }
+  [data-state="running"] .scrape-bar,
+  [data-state="done"] .scrape-bar { display: block; }
+
+  .scrape-bar .row {
+    display: flex; align-items: center; gap: var(--sp-3);
+  }
+  .scrape-bar .dot-spin {
+    flex: 0 0 22px; height: 22px;
+    border-radius: 50%;
+    border: 2.5px solid var(--surface-high);
+    border-top-color: var(--accent);
+    animation: spin .9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .scrape-bar .body { flex: 1; min-width: 0; }
+  .scrape-bar .t {
+    font-size: var(--fs-label); font-weight: var(--fw-semibold);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .scrape-bar .s { font-size: var(--fs-caption); color: var(--text-dim); margin-top: 1px; }
+  .scrape-bar .mini-x {
+    flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 44px; height: 44px;
+    color: var(--text-dim); text-decoration: none;
+  }
+  .scrape-bar .track {
+    height: 3px; border-radius: 2px;
+    background: var(--surface-high);
+    margin-top: 8px; overflow: hidden;
+  }
+  .scrape-bar .track i { display: block; height: 100%; background: var(--accent); }
+  /* 完成态：绿勾，无 spinner */
+  [data-state="done"] .scrape-bar .dot-spin {
+    background: var(--accent-solid);
+    border-color: var(--accent-solid);
+    animation: none;
+    position: relative;
+  }
+  [data-state="done"] .scrape-bar .dot-spin::after {
+    content: '✓';
+    position: absolute; inset: 0;
+    color: #fff; font-size: 13px; font-weight: bold;
+    display: flex; align-items: center; justify-content: center;
+  }
+  [data-state="done"] .scrape-bar .track { display: none; }
+  /* 文案按状态切换 */
+  .scrape-bar .lbl-done { display: none; }
+  [data-state="done"] .scrape-bar .lbl-run { display: none; }
+  [data-state="done"] .scrape-bar .lbl-done { display: block; }
+</style>
+</head>
+<body>
+<div class="screen">
+
+  <div class="statusbar">
+    <span>16:33</span>
+    <span>5G ▮▮▮ 80</span>
+  </div>
+
+  <div class="page-head">
+    <h1>媒体库</h1>
+    <a class="scrape-entry" href="home.html?state=setup">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+        <path d="M21 3v6h-6"/>
+      </svg>
+      刮削
+    </a>
+  </div>
+
+  <div class="scroll">
+
+    <!-- ---------- Hero：继续观看 ---------- -->
+    <a class="hero" href="detail.html" aria-label="继续观看 伟大的长征 第 14 集">
+      <div class="hero-img"></div>
+      <span class="badge hero-badge">第 14 集 / 60</span>
+      <div class="hero-body">
+        <div class="hero-kicker"><span class="dot"></span>上次看到 3 小时前</div>
+        <h2>伟大的长征</h2>
+        <div class="hero-meta">
+          <span>2026</span><span class="sep">·</span>
+          <span>全 60 集</span><span class="sep">·</span>
+          <span>还剩 46 集</span>
+        </div>
+        <div class="hero-progress"><i style="width:23%"></i></div>
+        <span class="hero-cta"><span class="tri"></span>继续播放</span>
+      </div>
+    </a>
+
+    <!-- ---------- 剧集 ---------- -->
+    <section class="rail">
+      <div class="rail-head">
+        <h3>剧集</h3>
+        <span class="n">14</span>
+        <a class="more" href="all-tv.html">全部</a>
+      </div>
+      <div class="rail-wrap">
+        <div class="rail-track">
+          <a class="mini" href="detail.html">
+            <div class="poster" style="background:linear-gradient(160deg,#3A1A4A,#1A0B22)">
+              <span class="badge badge-accent">3版</span>
+              <span class="badge badge-score">8.2</span>
+            </div>
+            <div class="t">幻视任务</div>
+            <div class="s">8 集 · 已看完</div>
+          </a>
+          <a class="mini" href="detail.html">
+          <div class="poster" style="background:linear-gradient(160deg,#1A3A4A,#0A1A22)">
+          <span class="badge badge-score">7.8</span>
+          <div class="prog"><i style="width:64%"></i></div>
+          </div>
+          <div class="t">余红旧事</div>
+          <div class="s">34 集 · E22</div>
+          </a>
+          <a class="mini" href="detail.html">
+          <div class="poster" style="background:linear-gradient(160deg,#4A3A1A,#221A0B)">
+          <span class="badge badge-accent">17版</span>
+          <span class="badge badge-score">7.6</span>
+          <div class="prog"><i style="width:76%"></i></div>
+          </div>
+          <div class="t">悬案</div>
+          <div class="s">17 集 · E13</div>
+          </a>
+          <a class="mini" href="detail.html">
+          <div class="poster" style="background:linear-gradient(160deg,#2A3A1A,#131A0B)">
+          <span class="badge badge-score">7.6</span>
+          <div class="prog"><i style="width:10%"></i></div>
+          </div>
+          <div class="t">谷雨</div>
+          <div class="s">30 集 · E3</div>
+          </a>
+  </div>
+</div>
+    </section>
+
+    <!-- ---------- 电影 ---------- -->
+    <section class="rail">
+      <div class="rail-head">
+        <h3>电影</h3>
+        <span class="n">10</span>
+        <a class="more" href="all-movie.html">全部</a>
+      </div>
+      <div class="rail-wrap">
+        <div class="rail-track">
+          <a class="mini" href="detail.html?state=movie">
+            <div class="poster" style="background:linear-gradient(160deg,#8B1A1A,#3A0A0A)">
+              <span class="badge badge-accent">2版</span>
+              <span class="badge badge-score">4.1</span>
+            </div>
+            <div class="t">复活男</div>
+            <div class="s">2026 · 2h 14m</div>
+          </a>
+          <a class="mini" href="detail.html?state=movie">
+          <div class="poster" style="background:linear-gradient(160deg,#1A2B4A,#0A1420)">
+          <span class="badge badge-score">8.2</span>
+          </div>
+          <div class="t">火遮眼</div>
+          <div class="s">2026 · 1h 58m</div>
+          </a>
+          <a class="mini" href="detail.html?state=movie">
+          <div class="poster" style="background:linear-gradient(160deg,#2D4A2A,#131F12)">
+          <span class="badge badge-score">7.8</span>
+          </div>
+          <div class="t">野兽之心</div>
+          <div class="s">2026 · 2h 06m</div>
+          </a>
+          <a class="mini" href="detail.html?state=movie">
+          <div class="poster" style="background:linear-gradient(160deg,#4A2A1A,#22130A)">
+          <span class="badge badge-score">7.4</span>
+          </div>
+          <div class="t">杀夫记</div>
+          <div class="s">2026 · 1h 47m</div>
+          </a>
+  </div>
+</div>
+    </section>
+
+    <!-- ---------- 综艺 ---------- -->
+    <section class="rail">
+      <div class="rail-head">
+        <h3>综艺</h3>
+        <span class="n">1</span>
+        <a class="more" href="all-variety.html">全部</a>
+      </div>
+      <div class="rail-wrap">
+        <div class="rail-track">
+          <a class="mini" href="detail.html?state=variety">
+            <div class="poster" style="background:linear-gradient(160deg,#1A4A3A,#0A221A)">
+              <span class="badge badge-score">7.6</span>
+              <div class="prog"><i style="width:18%"></i></div>
+            </div>
+            <div class="t">披荆斩棘</div>
+            <div class="s">第 5 季 · 62 个视频</div>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!--
+      ---------- 其他 ----------
+
+      和电影/剧集/综艺同一套结构（分组标题 + 横滑卡片），
+      只是**卡片里没有海报** —— 这些是录屏、教程、私人视频，
+      没有 TMDB 元信息，也拿不到图。
+
+      用统一的占位块 + 文件名代替：一眼能和其他分组区分，
+      又不会因为缺图显得残缺。点「全部」进去才是缩略图网格。
+    -->
+    <section class="rail">
+      <div class="rail-head">
+        <h3>其他</h3>
+        <span class="n">12</span>
+        <a class="more" href="other.html">全部</a>
+      </div>
+      <div class="rail-wrap">
+        <div class="rail-track">
+          <a class="mini" href="#play">
+            <div class="poster placeholder">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="m10 9 5 3-5 3z" fill="currentColor" stroke="none"/>
+              </svg>
+            </div>
+            <div class="t">屏幕录制 2026-11-20</div>
+            <div class="s">248 MB</div>
+          </a>
+          <a class="mini" href="#play">
+            <div class="poster placeholder">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="m10 9 5 3-5 3z" fill="currentColor" stroke="none"/>
+              </svg>
+            </div>
+            <div class="t">PR 剪辑教程 第三课</div>
+            <div class="s">1.2 GB</div>
+          </a>
+          <a class="mini" href="#play">
+            <div class="poster placeholder">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="m10 9 5 3-5 3z" fill="currentColor" stroke="none"/>
+              </svg>
+            </div>
+            <div class="t">家庭录像 2025 春节</div>
+            <div class="s">3.4 GB</div>
+          </a>
+          <a class="mini" href="#play">
+            <div class="poster placeholder">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="m10 9 5 3-5 3z" fill="currentColor" stroke="none"/>
+              </svg>
+            </div>
+            <div class="t">会议回放 11-18</div>
+            <div class="s">680 MB</div>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- TMDB 条款要求展示的署名 -->
+    <p class="attribution">本应用使用 TMDB 与 TMDB API，但未获 TMDB 认可、认证或批准。</p>
+
+  </div>
+
+  <!-- ==================== 刮削：贴底进度条 ====================
+       正常文档流，排在 tabbar 上方 —— 刮削是后台任务，不该锁住导航。 -->
+  <div class="scrape-bar">
+    <div class="row">
+      <span class="dot-spin"></span>
+      <div class="body">
+        <div class="t lbl-run">正在识别文件</div>
+        <div class="t lbl-done">刮削完成 · 新增 25 部作品</div>
+        <div class="s lbl-run">已处理 57 / 126 个目录</div>
+        <div class="s lbl-done">已更新媒体库，可以去看新海报了</div>
+      </div>
+      <a class="mini-x" href="home.html?state=idle" aria-label="停止刮削">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <path d="M5 12h14"/>
+        </svg>
+      </a>
+    </div>
+    <div class="track"><i style="width:45%"></i></div>
+  </div>
+
+  <nav class="tabbar">
+    <a class="tab" href="index.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <span>搜索</span>
+    </a>
+    <a class="tab on" href="home.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+      <span>媒体库</span>
+    </a>
+    <a class="tab" href="drive.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 18a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17 9.5a3.5 3.5 0 0 1 .5 6.96"/></svg>
+      <span>网盘</span>
+    </a>
+    <a class="tab" href="settings.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6 1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>设置</span>
+    </a>
+  </nav>
+
+  <!-- ==================== 刮削：遮罩 + 底部面板 ==================== -->
+  <a class="scrape-mask" href="home.html?state=idle" aria-label="关闭刮削面板"></a>
+  <div class="scrape-sheet">
+    <div class="grabber"></div>
+    <div class="sheet-title">
+      <h2>刮削媒体库</h2>
+      <p>把网盘里的视频匹配成带海报、集数和演职员的作品。</p>
+    </div>
+
+    <div class="mode-list">
+      <!--
+        两种模式，后端 ScrapeMode 的原样：
+        NATIVE 快、省额度；AI 慢、耗 token。
+        注释明确「不是 AI 一定更好，让用户选」。
+      -->
+      <input type="radio" name="scrape-mode" id="mode-native" class="mode-inp" checked>
+      <label class="mode" for="mode-native">
+        <span class="radio"></span>
+        <div class="body">
+          <div class="t">原生刮削<span class="cost">快 · 省额度</span></div>
+          <div class="hint">按文件名和目录名识别</div>
+        </div>
+      </label>
+      <input type="radio" name="scrape-mode" id="mode-ai" class="mode-inp">
+      <label class="mode" for="mode-ai">
+        <span class="radio"></span>
+        <div class="body">
+          <div class="t">AI 刮削<span class="cost">耗模型额度</span></div>
+          <div class="hint">AI 读目录树后判断，擅长混装目录</div>
+        </div>
+      </label>
+    </div>
+
+    <div class="sheet-actions">
+      <a class="btn-fill" href="home.html?state=running">开始刮削</a>
+      <a class="btn-sub" href="home.html?state=idle">取消</a>
+    </div>
+  </div>
+
+
+</div>
+</body>
+</html>

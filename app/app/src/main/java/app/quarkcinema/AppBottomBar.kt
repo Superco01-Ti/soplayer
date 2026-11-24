@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
@@ -45,6 +46,14 @@ import androidx.compose.ui.unit.sp
  */
 enum class Tab(val label: String, val icon: ImageVector) {
     SEARCH("搜索", Icons.Default.Search),
+
+    /**
+     * 媒体库。
+     *
+     * 2026-11-25 从「网盘页里的子页」提成常驻 Tab（对齐设计稿四 Tab）。
+     * 理由：海报墙是看片主入口，天天要点；网盘管理是装好就不动的配置。
+     */
+    LIBRARY("媒体库", Icons.Default.GridView),
     ACCOUNTS("网盘", Icons.Default.Cloud),
     SETTINGS("设置", Icons.Default.Settings),
 }
@@ -105,6 +114,7 @@ fun AppBottomBar(
 /** 当前 [Screen] 对应哪个 Tab；子页（目录/文件/播放）返回 null。 */
 fun Screen.tabOf(): Tab? = when (this) {
     is Screen.Search -> Tab.SEARCH
+    is Screen.Library -> Tab.LIBRARY
     is Screen.Accounts -> Tab.ACCOUNTS
     is Screen.Settings -> Tab.SETTINGS
     else -> null

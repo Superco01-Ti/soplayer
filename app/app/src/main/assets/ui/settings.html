@@ -1,0 +1,917 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="teal" data-state="overview">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="dsh-design" content="app">
+<meta name="dsh-states" content="overview:设置总览, config:识别与云解压展开">
+<title>设置 · SoPlayer</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+  /* ============================================================
+     设置页 · 对齐 SettingsPage.kt / AiConfigSection.kt / Theme.kt
+
+     · 外观（6 套 ThemeMode 卡片 + 3 色块预览 + 描述，支持当页实时试色）
+     · 播放缓存（用量/上限提示与清空后说明，对齐 SettingsPage.kt）
+     · 影视识别（TMDB 凭证 + AI 功能 [实验性] 完整配置）
+     · 云解压（默认关闭，说明夸克 SVIP、/SoPlay云解压 与仅删台账记录）
+     · 高级（点击进入独立二级页 dev.html）
+     ============================================================ */
+
+  .screen {
+    background: var(--bg);
+    color: var(--text);
+  }
+  .hid-ctrl { position: absolute; opacity: 0; pointer-events: none; }
+
+  /* 默认 Teal 时点按任意主题卡即可当页实时预览；通过 tweaks.json 切全局主题时以全局为准 */
+  html[data-theme="teal"] .screen:has(#th-dark:checked) {
+    --bg: #0B0E14; --surface: #161B26; --surface-high: #1F2636;
+    --text: #E8EDF7; --text-dim: #939DB2; --accent: #7888FF; --accent-solid: #4C5EE8;
+    --accent-soft: rgba(120, 136, 255, 0.14); --divider: #232A38;
+    --success: #3DD68C; --warning: #FFB020; --danger: #FF6B6B;
+    --shadow-sm: 0 1px 3px rgba(0, 0, 0, .38);
+    --shadow-md: 0 4px 16px rgba(0, 0, 0, .52);
+  }
+  html[data-theme="teal"] .screen:has(#th-indigo:checked) {
+    --bg: #F4F5F9; --surface: #FFFFFF; --surface-high: #EAECF3;
+    --text: #1A1D26; --text-dim: #59616F; --accent: #4C5EE8; --accent-solid: #4C5EE8;
+    --accent-soft: rgba(76, 94, 232, 0.035); --divider: #DCE0E8;
+    --success: #15803D; --warning: #B45309; --danger: #DC2626;
+  }
+  html[data-theme="teal"] .screen:has(#th-warm:checked) {
+    --bg: #FBF7F2; --surface: #FFFFFF; --surface-high: #F5EDE4;
+    --text: #2B2118; --text-dim: #766757; --accent: #B84E1E; --accent-solid: #B84E1E;
+    --accent-soft: rgba(184, 78, 30, 0.08); --divider: #EDE2D5;
+    --success: #15803D; --warning: #B45309; --danger: #B91C1C;
+  }
+  html[data-theme="teal"] .screen:has(#th-violet:checked) {
+    --bg: #FBF8FF; --surface: #FFFFFF; --surface-high: #F0EAF8;
+    --text: #1D1A22; --text-dim: #66616B; --accent: #6750A4; --accent-solid: #6750A4;
+    --accent-soft: rgba(103, 80, 164, 0.08); --divider: #E7E0EC;
+    --success: #146C2E; --warning: #8A5100; --danger: #BA1A1A;
+  }
+  @media (prefers-color-scheme: dark) {
+    html[data-theme="teal"] .screen:has(#th-system:checked) {
+      --bg: #0B0E14; --surface: #161B26; --surface-high: #1F2636;
+      --text: #E8EDF7; --text-dim: #939DB2; --accent: #7888FF; --accent-solid: #4C5EE8;
+      --accent-soft: rgba(120, 136, 255, 0.14); --divider: #232A38;
+      --success: #3DD68C; --warning: #FFB020; --danger: #FF6B6B;
+      --shadow-sm: 0 1px 3px rgba(0, 0, 0, .38);
+      --shadow-md: 0 4px 16px rgba(0, 0, 0, .52);
+    }
+  }
+
+  /* ---------- 段落标题 ---------- */
+  .label-sec {
+    padding: var(--sp-3) 0 var(--sp-2);
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-bold);
+    color: var(--text-dim);
+    letter-spacing: .06em;
+  }
+
+  /* ---------- 通用卡片容器 ---------- */
+  .set-group {
+    background: var(--surface);
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-sm);
+    padding: var(--sp-2) 14px;
+    margin-bottom: var(--sp-3);
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 52px;
+    text-decoration: none;
+    color: inherit;
+  }
+  .row + .row { border-top: 1px solid var(--divider); }
+  .row .row-body { flex: 1; min-width: 0; padding: 8px 0; }
+  .row .label { flex: 1; min-width: 0; font-size: var(--fs-label); font-weight: var(--fw-medium); }
+  .row .sub {
+    margin-top: 2px;
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    line-height: var(--lh-normal);
+  }
+  .row .value {
+    flex-shrink: 0;
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+  }
+  .row .mini-btn {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 12px;
+    border-radius: var(--radius-sm);
+    font-size: var(--fs-label);
+    font-weight: var(--fw-semibold);
+    color: var(--accent);
+    cursor: pointer;
+  }
+
+  /* 播放缓存清空切换 */
+  .cache-empty { display: none; }
+  .set-group:has(#cache-clr:checked) .cache-used,
+  .set-group:has(#cache-clr:checked) .mini-btn .lbl-clr { display: none; }
+  .set-group:has(#cache-clr:checked) .cache-empty,
+  .set-group:has(#cache-clr:checked) .mini-btn .lbl-done { display: inline; }
+  .mini-btn .lbl-done { display: none; color: var(--text-dim); font-weight: var(--fw-medium); }
+
+  /* ---------- 外观 6 套 ThemeMode 卡片 ---------- */
+  .theme-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: var(--sp-2);
+    padding: var(--sp-2) 0 var(--sp-2);
+    border-top: 1px solid var(--divider);
+  }
+  .th-card {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-height: 68px;
+    padding: 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    border: 1.5px solid var(--divider);
+    cursor: pointer;
+    transition: border-color var(--dur-fast), background var(--dur-fast);
+  }
+  .th-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .swatches {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+  .swatches i {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    border: 1px solid rgba(128, 128, 128, .28);
+    display: block;
+  }
+  .th-name {
+    font-size: var(--fs-label);
+    font-weight: var(--fw-semibold);
+    color: var(--text);
+    line-height: 1.2;
+  }
+  .th-desc {
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    line-height: 1.35;
+  }
+  /* 选中高亮：默认 teal 时跟随当页 radio；切了全局 data-theme 时高亮全局对应项 */
+  html[data-theme="teal"] .th-inp:checked + .th-card,
+  html[data-theme="dark"] .th-card[data-th="dark"],
+  html[data-theme="indigo"] .th-card[data-th="indigo"],
+  html[data-theme="warm"] .th-card[data-th="warm"],
+  html[data-theme="violet"] .th-card[data-th="violet"],
+  html[data-theme="system"] .th-card[data-th="system"] {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  html[data-theme="teal"] .th-inp:checked + .th-card .th-name,
+  html[data-theme="dark"] .th-card[data-th="dark"] .th-name,
+  html[data-theme="indigo"] .th-card[data-th="indigo"] .th-name,
+  html[data-theme="warm"] .th-card[data-th="warm"] .th-name,
+  html[data-theme="violet"] .th-card[data-th="violet"] .th-name,
+  html[data-theme="system"] .th-card[data-th="system"] .th-name {
+    color: var(--accent);
+  }
+
+  .theme-lbl { display: none; }
+  html[data-theme="teal"] .set-group:has(#th-dark:checked) .th-l-dark,
+  html[data-theme="teal"] .set-group:has(#th-indigo:checked) .th-l-indigo,
+  html[data-theme="teal"] .set-group:has(#th-warm:checked) .th-l-warm,
+  html[data-theme="teal"] .set-group:has(#th-teal:checked) .th-l-teal,
+  html[data-theme="teal"] .set-group:has(#th-violet:checked) .th-l-violet,
+  html[data-theme="teal"] .set-group:has(#th-system:checked) .th-l-system,
+  html[data-theme="dark"] .th-l-dark,
+  html[data-theme="indigo"] .th-l-indigo,
+  html[data-theme="warm"] .th-l-warm,
+  html[data-theme="violet"] .th-l-violet,
+  html[data-theme="system"] .th-l-system { display: inline; }
+
+  /* ---------- 开关 ---------- */
+  .row-sw { cursor: pointer; }
+  .sw {
+    flex-shrink: 0;
+    width: 46px; height: 28px;
+    border-radius: 14px;
+    background: var(--surface-high);
+    border: 1px solid var(--divider);
+    position: relative;
+    transition: background var(--dur-fast) var(--ease);
+  }
+  .sw::after {
+    content: '';
+    position: absolute;
+    top: 2px; left: 2px;
+    width: 22px; height: 22px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0,0,0,.22);
+    transition: transform var(--dur-fast) var(--ease);
+  }
+  .sw-inp:checked + .sw {
+    background: var(--accent-solid);
+    border-color: var(--accent-solid);
+  }
+  .sw-inp:checked + .sw::after { transform: translateX(18px); }
+
+  .sum-clean-on { display: none; color: var(--accent); font-weight: var(--fw-semibold); }
+  .fold:has(#sw-clean:checked) .sum-clean-off { display: none; }
+  .fold:has(#sw-clean:checked) .sum-clean-on { display: inline; }
+
+  /* ---------- 折叠块（TMDB / AI / 云解压 · 纯 CSS checkbox，兼容 overview 手动点开与 config 态展开） ---------- */
+  .fold {
+    background: var(--surface);
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-sm);
+    margin-bottom: var(--sp-2);
+    overflow: hidden;
+  }
+  .fold-sum {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 58px;
+    padding: 8px 14px;
+    cursor: pointer;
+  }
+  .fold .sum-body { flex: 1; min-width: 0; }
+  .fold .sum-title-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .fold .sum-t {
+    font-size: var(--fs-label);
+    font-weight: var(--fw-semibold);
+    line-height: var(--lh-normal);
+  }
+  .tag-exp {
+    font-size: 10px;
+    font-weight: var(--fw-semibold);
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 2px 6px;
+    border-radius: 4px;
+    line-height: 1.2;
+  }
+  .fold .sum-s {
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    margin-top: 2px;
+    line-height: var(--lh-normal);
+  }
+  .fold .sum-s .ok-txt { color: var(--success); font-weight: var(--fw-semibold); }
+  .fold .chev {
+    flex-shrink: 0;
+    color: var(--text-dim);
+    transition: transform .2s;
+  }
+  .fold-body {
+    display: none;
+    padding: var(--sp-3) 14px var(--sp-4);
+    border-top: 1px solid var(--divider);
+  }
+  .fold-inp:checked ~ .fold-sum .chev,
+  [data-state="config"] .fold.auto-open .chev { transform: rotate(180deg); }
+  .fold-inp:checked ~ .fold-body,
+  [data-state="config"] .fold.auto-open .fold-body { display: block; }
+
+  /* ---------- 配置表单（对齐 SettingsPage.kt / AiConfigSection.kt） ---------- */
+  .field-grp + .field-grp { margin-top: var(--sp-3); }
+  .field-lbl {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-semibold);
+    color: var(--text-dim);
+    margin-bottom: 6px;
+  }
+  .input-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .cfg-input,
+  .cfg-select {
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    padding: 0 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--divider);
+    background: var(--bg);
+    color: var(--text);
+    font-family: inherit;
+    font-size: var(--fs-label);
+    color-scheme: light dark;
+  }
+  .cfg-input:focus,
+  .cfg-select:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+  .key-mask { -webkit-text-security: disc; }
+  .field-grp:has(#ai-key-vis:checked) .key-mask { -webkit-text-security: none; }
+
+  .key-vis-btn {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 56px;
+    min-height: 44px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--divider);
+    background: var(--bg);
+    color: var(--text-dim);
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-semibold);
+    cursor: pointer;
+  }
+  .vis-hide { display: none; }
+  .field-grp:has(#ai-key-vis:checked) .vis-show { display: none; }
+  .field-grp:has(#ai-key-vis:checked) .vis-hide { display: inline; }
+
+  .cfg-btn {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 72px;
+    min-height: 44px;
+    padding: 0 14px;
+    border-radius: var(--radius-sm);
+    background: var(--accent-solid);
+    color: #fff;
+    font-size: var(--fs-label);
+    font-weight: var(--fw-semibold);
+    cursor: pointer;
+    text-align: center;
+  }
+  .cfg-sub-btn {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 82px;
+    min-height: 44px;
+    padding: 0 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-high);
+    color: var(--accent);
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-semibold);
+    cursor: pointer;
+  }
+
+  .hint-box {
+    margin-top: var(--sp-2);
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    line-height: var(--lh-normal);
+  }
+  .tmdb-attr {
+    margin-top: var(--sp-2);
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    font-size: 10px;
+    color: var(--text-dim);
+    line-height: var(--lh-normal);
+  }
+
+  /* 控件操作反馈横幅 */
+  .fb-banner {
+    display: none;
+    margin-top: var(--sp-2);
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--success) 12%, transparent);
+    color: var(--success);
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-medium);
+    line-height: var(--lh-normal);
+  }
+  .fold-body:has(#tmdb-save:checked) .fb-tmdb { display: block; }
+  .fold-body:has(#ai-save:checked) .fb-ai-save { display: block; }
+  .fold-body:has(#ai-test:checked) .fb-ai-test { display: block; }
+
+  /* 拉取模型推荐芯片 */
+  .model-chips {
+    display: none;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: var(--sp-2);
+  }
+  .field-grp:has(#ai-fetch:checked) .model-chips { display: flex; }
+  .m-chip {
+    font-size: var(--fs-caption);
+    padding: 4px 9px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: var(--fw-medium);
+  }
+
+  /* Reasoning effort 双模式切换 */
+  .seg-row {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 6px;
+    padding: 3px;
+    background: var(--bg);
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-sm);
+  }
+  .seg-pill {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    border-radius: 6px;
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-semibold);
+    color: var(--text-dim);
+    cursor: pointer;
+  }
+  .seg-inp:checked + .seg-pill {
+    background: var(--surface);
+    color: var(--accent);
+    box-shadow: var(--shadow-sm);
+  }
+  .re-manual-box { display: none; margin-top: 8px; }
+  .field-grp:has(#re-manual:checked) .re-manual-box { display: block; }
+
+  .ai-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-top: var(--sp-3);
+  }
+  .ai-actions .cfg-btn { width: 100%; }
+  .ai-actions .cfg-sub-btn { width: 100%; font-size: var(--fs-label); }
+
+  /* 云解压说明 */
+  .note-para {
+    margin-top: var(--sp-2);
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    line-height: var(--lh-relaxed);
+  }
+  .note-para b { color: var(--text); font-weight: var(--fw-semibold); }
+
+  /* ---------- 高级：开发者模式二级入口 ---------- */
+  .set-entry {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 60px;
+    text-decoration: none;
+    color: inherit;
+    padding: var(--sp-3) 14px;
+  }
+  .set-entry .e-body { flex: 1; min-width: 0; }
+  .set-entry .e-t {
+    font-size: var(--fs-label);
+    font-weight: var(--fw-semibold);
+  }
+  .set-entry .e-s {
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    margin-top: 2px;
+  }
+  .set-entry .e-state {
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    background: var(--surface-high);
+    padding: 3px 8px;
+    border-radius: 4px;
+    flex-shrink: 0;
+  }
+  .set-entry .arrow { color: var(--text-dim); flex-shrink: 0; }
+
+  /* ---------- 作者 ---------- */
+  .authors {
+    padding: var(--sp-2) 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+  .author {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 44px;
+  }
+  .avatar {
+    flex: 0 0 38px;
+    height: 38px;
+    border-radius: 50%;
+    overflow: hidden;
+    border: 1px solid var(--divider);
+    background: var(--surface-high);
+  }
+  .avatar img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .author .who { min-width: 0; }
+  .author .nm {
+    font-size: var(--fs-label);
+    font-weight: var(--fw-semibold);
+    line-height: var(--lh-normal);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .author .rl {
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    margin-top: 1px;
+  }
+  .ver {
+    margin-top: var(--sp-4);
+    text-align: center;
+    font-size: var(--fs-caption);
+    line-height: var(--lh-relaxed);
+    color: var(--text-dim);
+  }
+</style>
+</head>
+<body>
+<div class="screen">
+
+  <div class="statusbar">
+    <span>16:33</span>
+    <span>5G ▮▮▮ 80</span>
+  </div>
+
+  <div class="page-head">
+    <h1>设置</h1>
+  </div>
+
+  <div class="scroll">
+
+    <!-- ===== 外观与播放 ===== -->
+    <div class="label-sec">外观</div>
+
+    <div class="set-group">
+      <div class="row" style="border-top:none;min-height:46px">
+        <span class="label">主题配色</span>
+        <span class="value">
+          <span class="theme-lbl th-l-dark">深色</span>
+          <span class="theme-lbl th-l-indigo">靛蓝</span>
+          <span class="theme-lbl th-l-warm">暖白</span>
+          <span class="theme-lbl th-l-teal">墨青</span>
+          <span class="theme-lbl th-l-violet">柔紫</span>
+          <span class="theme-lbl th-l-system">跟随系统</span>
+        </span>
+      </div>
+      <div class="theme-grid">
+        <input type="radio" name="theme" id="th-dark" class="hid-ctrl th-inp">
+        <label class="th-card" for="th-dark" data-th="dark">
+          <div class="th-top">
+            <span class="swatches">
+              <i style="background:#0B0E14"></i>
+              <i style="background:#5B6EF5"></i>
+              <i style="background:#1F2636"></i>
+            </span>
+            <span class="th-name">深色</span>
+          </div>
+          <span class="th-desc">夜间观影更护眼</span>
+        </label>
+
+        <input type="radio" name="theme" id="th-indigo" class="hid-ctrl th-inp">
+        <label class="th-card" for="th-indigo" data-th="indigo">
+          <div class="th-top">
+            <span class="swatches">
+              <i style="background:#F4F5F9"></i>
+              <i style="background:#4C5EE8"></i>
+              <i style="background:#EAECF3"></i>
+            </span>
+            <span class="th-name">靛蓝</span>
+          </div>
+          <span class="th-desc">冷静专业 · 低饱和</span>
+        </label>
+
+        <input type="radio" name="theme" id="th-warm" class="hid-ctrl th-inp">
+        <label class="th-card" for="th-warm" data-th="warm">
+          <div class="th-top">
+            <span class="swatches">
+              <i style="background:#FBF7F2"></i>
+              <i style="background:#B84E1E"></i>
+              <i style="background:#F5EDE4"></i>
+            </span>
+            <span class="th-name">暖白</span>
+          </div>
+          <span class="th-desc">温润纸感 · 影视杂志</span>
+        </label>
+
+        <input type="radio" name="theme" id="th-teal" class="hid-ctrl th-inp" checked>
+        <label class="th-card" for="th-teal" data-th="teal">
+          <div class="th-top">
+            <span class="swatches">
+              <i style="background:#F6F8F8"></i>
+              <i style="background:#0E7A6E"></i>
+              <i style="background:#EAF0F0"></i>
+            </span>
+            <span class="th-name">墨青</span>
+          </div>
+          <span class="th-desc">清透沉稳 · 当前默认</span>
+        </label>
+
+        <input type="radio" name="theme" id="th-violet" class="hid-ctrl th-inp">
+        <label class="th-card" for="th-violet" data-th="violet">
+          <div class="th-top">
+            <span class="swatches">
+              <i style="background:#FBF8FF"></i>
+              <i style="background:#6750A4"></i>
+              <i style="background:#F0EAF8"></i>
+            </span>
+            <span class="th-name">柔紫</span>
+          </div>
+          <span class="th-desc">Material 3 原生感</span>
+        </label>
+
+        <input type="radio" name="theme" id="th-system" class="hid-ctrl th-inp">
+        <label class="th-card" for="th-system" data-th="system">
+          <div class="th-top">
+            <span class="swatches">
+              <i style="background:#F6F8F8"></i>
+              <i style="background:#4C5EE8"></i>
+              <i style="background:#161B26"></i>
+            </span>
+            <span class="th-name">跟随系统</span>
+          </div>
+          <span class="th-desc">随系统深浅色切换</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="label-sec">播放</div>
+
+    <div class="set-group">
+      <input type="checkbox" id="cache-clr" class="hid-ctrl">
+      <div class="row" style="border-top:none">
+        <div class="row-body">
+          <div class="label">播放缓存</div>
+          <div class="sub cache-used">已用 128 MB · 上限 1.0 GB</div>
+          <div class="sub cache-empty">看过的片段会缓存到本地，重看秒开</div>
+        </div>
+        <label class="mini-btn" for="cache-clr">
+          <span class="lbl-clr">清空</span>
+          <span class="lbl-done">已清空</span>
+        </label>
+      </div>
+    </div>
+
+    <!-- ===== 影视识别（刮削）：TMDB + AI 配置 ===== -->
+    <div class="label-sec">影视识别（刮削）</div>
+
+    <!-- TMDB 凭证 -->
+    <div class="fold auto-open">
+      <input type="checkbox" id="fd-tmdb" class="hid-ctrl fold-inp">
+      <label class="fold-sum" for="fd-tmdb">
+        <div class="sum-body">
+          <div class="sum-title-line">
+            <span class="sum-t">TMDB 凭证</span>
+          </div>
+          <div class="sum-s"><span class="ok-txt">已配置（API 密钥）</span> · 刮削功能可用</div>
+        </div>
+        <svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="m6 9 6 6 6-6"/>
+        </svg>
+      </label>
+      <div class="fold-body">
+        <input type="checkbox" id="tmdb-save" class="hid-ctrl">
+        <div class="field-grp">
+          <label class="field-lbl" for="tmdb-key">
+            <span>API Key 或 Read Access Token</span>
+          </label>
+          <div class="input-row">
+            <input id="tmdb-key" class="cfg-input" type="text" value="8e9a1f3c•••••••b72d" placeholder="填写 TMDB API Key (v3) 或 Token (v4)">
+            <label class="cfg-btn" for="tmdb-save">保存</label>
+          </div>
+          <div class="fb-banner fb-tmdb">凭证格式校验通过，已更新本地 TMDB 配置。</div>
+          <div class="hint-box">免费申请：themoviedb.org → 设置 → API</div>
+          <div class="tmdb-attr">本产品使用 TMDB API，但未获得 TMDB 官方认可或认证。</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- AI 功能 [实验性]：完整 7 控件（对照 AiConfigSection.kt） -->
+    <div class="fold auto-open">
+      <input type="checkbox" id="fd-ai" class="hid-ctrl fold-inp">
+      <label class="fold-sum" for="fd-ai">
+        <div class="sum-body">
+          <div class="sum-title-line">
+            <span class="sum-t">AI 功能</span>
+            <span class="tag-exp">实验性</span>
+          </div>
+          <div class="sum-s">接入自己的模型 API，辅助刮削与字幕生成 · <span class="ok-txt">已配置 · 上次测试通过</span></div>
+        </div>
+        <svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="m6 9 6 6 6-6"/>
+        </svg>
+      </label>
+      <div class="fold-body">
+        <input type="checkbox" id="ai-save" class="hid-ctrl">
+        <input type="checkbox" id="ai-test" class="hid-ctrl">
+
+        <div class="field-grp">
+          <label class="field-lbl" for="ai-provider">服务商</label>
+          <select id="ai-provider" class="cfg-select">
+            <option selected>DeepSeek（OpenAI 兼容）</option>
+            <option>OpenAI 官方</option>
+            <option>硅基流动 SiliconFlow</option>
+            <option>自定义兼容端点</option>
+          </select>
+        </div>
+
+        <div class="field-grp">
+          <label class="field-lbl" for="ai-url">API 地址</label>
+          <input id="ai-url" class="cfg-input" type="url" value="https://api.deepseek.com/v1" placeholder="https://api.example.com/v1">
+        </div>
+
+        <div class="field-grp">
+          <input type="checkbox" id="ai-key-vis" class="hid-ctrl">
+          <label class="field-lbl" for="ai-key">API Key</label>
+          <div class="input-row">
+            <input id="ai-key" class="cfg-input key-mask" type="text" value="sk-9f2a81d4c3e048b99123a01f7e">
+            <label class="key-vis-btn" for="ai-key-vis">
+              <span class="vis-show">显示</span>
+              <span class="vis-hide">隐藏</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="field-grp">
+          <input type="checkbox" id="ai-fetch" class="hid-ctrl">
+          <label class="field-lbl" for="ai-model">模型名</label>
+          <div class="input-row">
+            <input id="ai-model" class="cfg-input" type="text" value="deepseek-chat" placeholder="如 deepseek-chat / gpt-4o-mini">
+            <label class="cfg-sub-btn" for="ai-fetch">拉取列表</label>
+          </div>
+          <div class="model-chips">
+            <span class="m-chip">deepseek-chat</span>
+            <span class="m-chip">deepseek-reasoner</span>
+          </div>
+        </div>
+
+        <div class="field-grp">
+          <label class="field-lbl" for="ai-ctx">最大上下文 (token)</label>
+          <input id="ai-ctx" class="cfg-input" type="number" value="64000" min="2048" step="1024">
+        </div>
+
+        <div class="field-grp">
+          <div class="field-lbl">Reasoning effort</div>
+          <div class="seg-row">
+            <input type="radio" name="re_mode" id="re-auto" class="hid-ctrl seg-inp" checked>
+            <label class="seg-pill" for="re-auto">自动</label>
+            <input type="radio" name="re_mode" id="re-manual" class="hid-ctrl seg-inp">
+            <label class="seg-pill" for="re-manual">手动输入</label>
+          </div>
+          <div class="re-manual-box">
+            <input class="cfg-input" type="text" value="medium" placeholder="可选：none / low / medium / high" aria-label="Reasoning effort 手动值">
+          </div>
+        </div>
+
+        <div class="ai-actions">
+          <label class="cfg-sub-btn" for="ai-save">保存</label>
+          <label class="cfg-btn" for="ai-test">测试连通性</label>
+        </div>
+        <div class="hint-box">测试会发一条极小请求，仅消耗少量 token</div>
+        <div class="fb-banner fb-ai-save">AI 配置已保存，识别与字幕任务将使用新配置。</div>
+        <div class="fb-banner fb-ai-test">测试通过 · HTTP 200 · 模型 deepseek-chat 响应耗时 412 ms</div>
+      </div>
+    </div>
+
+    <!-- 云解压：默认关闭，对齐 ArchiveCleanSection -->
+    <div class="label-sec">云解压</div>
+
+    <div class="fold auto-open">
+      <input type="checkbox" id="fd-clean" class="hid-ctrl fold-inp">
+      <label class="fold-sum" for="fd-clean">
+        <div class="sum-body">
+          <div class="sum-title-line">
+            <span class="sum-t">自动清理临时解压目录</span>
+          </div>
+          <div class="sum-s">
+            <span class="sum-clean-off">已关闭 · 仅手动清理 /SoPlay云解压</span>
+            <span class="sum-clean-on">已开启 · 启动时按台账清理过期目录</span>
+          </div>
+        </div>
+        <svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="m6 9 6 6 6-6"/>
+        </svg>
+      </label>
+      <div class="fold-body">
+        <label class="row row-sw" for="sw-clean" style="min-height:48px">
+          <span class="label">启动时清理旧解压副本</span>
+          <input type="checkbox" id="sw-clean" class="hid-ctrl sw-inp">
+          <span class="sw"></span>
+        </label>
+        <p class="note-para">
+          在线解压网盘压缩包需要 <b>夸克 SVIP</b>，解压后的内容默认放在 <b>/SoPlay云解压</b> 目录。开启自动清理后，每次启动仅删除 App 台账中记录由本软件创建的过期解压目录，绝不会动你网盘里原有的文件。
+        </p>
+      </div>
+    </div>
+
+    <!-- ===== 高级：进入 DevModePage 独立二级页 ===== -->
+    <div class="label-sec">高级</div>
+
+    <a class="set-group set-entry" href="dev.html">
+      <div class="e-body">
+        <div class="e-t">开发者模式</div>
+        <div class="e-s">网盘索引状态、运行日志、数据文件与调试开关</div>
+      </div>
+      <span class="e-state">已关闭</span>
+      <svg class="arrow" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+        <path d="m9 6 6 6-6 6"/>
+      </svg>
+    </a>
+
+    <!-- ===== 关于 ===== -->
+    <div class="label-sec">关于</div>
+
+    <div class="set-group">
+      <div class="authors">
+        <div class="author">
+          <div class="avatar"><img src="assets/avatar-master.jpg" alt="Superco01-Ti"></div>
+          <div class="who">
+            <div class="nm">Superco01-Ti</div>
+            <div class="rl">产品 · 设计</div>
+          </div>
+        </div>
+        <div class="author">
+          <div class="avatar"><img src="assets/avatar-dsh.png" alt="Deepseek HARNESS"></div>
+          <div class="who">
+            <div class="nm">Deepseek HARNESS</div>
+            <div class="rl">开发实现</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <p class="ver">SoPlayer 1.8.0<br>可从 TMDB 免费获取你的 API key，仅供个人使用。</p>
+
+  </div>
+
+  <nav class="tabbar">
+    <a class="tab" href="index.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+        <circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>
+      </svg>
+      <span>搜索</span>
+    </a>
+    <a class="tab" href="home.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/>
+        <rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>
+      </svg>
+      <span>媒体库</span>
+    </a>
+    <a class="tab" href="drive.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M6.5 18a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17 9.5a3.5 3.5 0 0 1 .5 6.96"/>
+      </svg>
+      <span>网盘</span>
+    </a>
+    <a class="tab on" href="settings.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="3"/>
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6 1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+      </svg>
+      <span>设置</span>
+    </a>
+  </nav>
+
+</div>
+</body>
+</html>

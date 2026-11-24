@@ -161,6 +161,11 @@ class MainActivity : ComponentActivity() {
                 LocalAppColors provides colors,
             ) {
                 Surface(modifier = Modifier.fillMaxSize(), color = colors.bg) {
+                    /*
+                     * 入口在 AppRoot：它负责「播放页原生 / 其余 WebView」的分流，
+                     * 而且 `playVideo` 是它的局部函数（依赖 registry / cookie /
+                     * 字幕逻辑），在这一层拿不到。
+                     */
                     AppRoot(viewModel = viewModel, initialKeyword = initialKeyword)
                 }
             }
@@ -611,327 +616,36 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
      */
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.weight(1f)) {
-            when (val current = viewModel.screen) {
-                is Screen.Search -> SearchPage(
-                    keyword = viewModel.keyword,
-                    onKeywordChange = { viewModel.updateKeyword(it) },
-                    onSearch = { runSearch() },
-                    state = viewModel.searchState,
-                    transientError = transientError,
-                    onOpenHit = { hit ->
-                        if (!store.hasCookie) {
-                            transientError = "请先登录夸克网盘"
-                            launchLogin()
-                        } else {
-                            viewModel.goFiles(hit)
-                        }
-                    },
-                )
-
-                /*
-                 * 「我的网盘」账号总览。
-                 *
-                 * 未登录时点夸克卡 → 拉起登录；已登录点进去 → 目录浏览。
-                 * 未接入的盘给一句提示，不假装能用。
-                 */
-                is Screen.Accounts -> AccountsPage(
-                    store = store,
-                    sessionVersion = sessionVersion,
-                    onLogin = launchLogin,
-                    onLogout = {
-                        store.clear()
-                        sessionVersion += 1
-                    },
-                    onOpenDrive = { viewModel.goDrive() },
-                    onOpenLibrary = { viewModel.goLibrary() },
-                    onUnsupported = { provider ->
-                        transientError = "${provider.label}还没接入，暂时只能用夸克"
-                    },
-                    onOpenSource = { sid -> viewModel.goDrive(sid) },
-                )
-
-                is Screen.Settings -> SettingsPage(
-                    viewModel = viewModel,
-                    cacheBytes = cacheBytes,
-                    cacheCapacity = PlayCache.capacityBytes(context),
-                    onClearCache = {
-                        scope.launch {
-                            busyText = "正在清理播放缓存…"
-                            try {
-                                val freed = withContext(Dispatchers.IO) { PlayCache.clear(context) }
-                                cacheBytes = PlayCache.usedBytes(context)
-                                busyText = null
-                                transientError = if (freed > 0) {
-                                    "已清理 ${PlayCache.formatSize(freed)} 播放缓存"
-                                } else {
-                                    "播放缓存本来就是空的"
-                                }
-                            } catch (e: Exception) {
-                                busyText = null
-                                transientError = "清理失败：${e.message}"
-                            }
-                        }
-                    },
-                    onOpenDevMode = { viewModel.goDevMode() },
-                )
-
-                is Screen.DevMode -> DevModePage(
-                    viewModel = viewModel,
-                    quark = quark,
-                    cookieOf = { store.cookie },
-                    onBack = { viewModel.onBackPressed() },
-                )
-
-                is Screen.OtherMedia -> OtherMediaPage(
-                    viewModel = viewModel,
-                    components = viewModel.scrape,
-                    /*
-                     * 列出某个目录的内容。
-                     *
-                     * 目录型「其他」条目点进去要看到里面的视频让用户选，
-                     * 不是直接播第一个 —— 他不知道里面有啥。
-                     */
-                    listDir = { fid -> quark.listDrive(store.cookie, fid) },
-                    /*
-                     * 取缩略图：走夸克的 thumbnail 接口（302 到 CDN 拿 WebP）。
-                     *
-                     * 这里只负责拿字节，存本地由页面调 ThumbStore.save。
-                     * 缓存命中根本不会调到这里 —— 所以这个 lambda
-                     * 可以无脑发网络请求，不用自己判重。
-                     */
-                    fetchThumb = { fid -> quark.fetchThumbnail(store.cookie, fid) },
-                    onBack = { viewModel.onBackPressed() },
-                    onPlay = { fid, name, sourceId ->
-                        scope.launch {
-                            try {
-                                playVideo(
-                                    fid = fid,
-                                    siblings = null,
-                                    displayName = name,
-                                    sourceId = sourceId,
-                                    origin = PlayOrigin.FromOther,
-                                )
-                            } catch (e: Exception) {
-                                busyText = null
-                                transientError = "打开失败：${e.message}"
-                            }
-                        }
-                    },
-                )
-
-                is Screen.Files -> FilesPage(
-                    hit = current.hit,
-                    quark = quark,
-                    store = store,
-                    viewModel = viewModel,
-                    // 返回到搜索页：保留结果，不重搜
-                    onBack = { viewModel.goSearch() },
-                )
-
-                is Screen.Drive -> DrivePage(
-                    quark = quark,
-                    source = registry.get(current.sourceId)
-                        ?: QuarkSource(quark) { store.cookie },
-                    store = store,
-                    viewModel = viewModel,
-                    /* 上一级是账号总览，不是搜索页 —— 用户是从账号卡点进来的 */
-                    onBack = { viewModel.goAccounts() },
-                    onPlay = { entry, siblings ->
-                        scope.launch {
-                            playVideo(
-                                fid = entry.fid,
-                                siblings = siblings,
-                                displayName = entry.name,
-                                sourceId = current.sourceId,
-                            )
-                        }
-                    },
-                )
-
-                is Screen.Library -> MediaLibraryPage(
-                    viewModel = viewModel,
-                    quark = quark,
-                    cookie = store.cookie,
-                    registry = registry,
-                    onBack = { viewModel.onBackPressed() },
-                    onOpenWork = { viewModel.goWorkDetail(it) },
-                    onOpenOther = { viewModel.goOtherMedia() },
-                    listDir = { fid -> quark.listDrive(store.cookie, fid) },
-                )
-
-                is Screen.WorkDetail -> {
-                    /*
-                     * 选集面板的状态挂在这一层。
-                     *
-                     * 挂在详情页外面而不是 WorkDetailPage 里面：
-                     * 面板要盖住整页，而详情页是一个 LazyColumn ——
-                     * 在它内部叠面板会被裁剪。
-                     */
-                    var picking by remember(current.work.tmdbId) {
-                        mutableStateOf<MediaLibrary.Source?>(null)
-                    }
-
-                    WorkDetailPage(
-                        work = current.work,
-                        onBack = { viewModel.onBackPressed() },
-                        sourceLabelOf = { sid -> registry.labelOf(sid) },
-                        /*
-                         * 按季拉集名/剧照。
-                         *
-                         * 复用 ViewModel 的 scrape 组件里的 TmdbClient —— 那是一个
-                         * 实例，UA/备援域名都配好了。拉不到时页面自动回退成
-                         * 只显示集号，不影响播放。
-                         */
-                        episodeInfoOf = { tvId, season ->
-                            viewModel.scrape.tmdb?.seasonEpisodes(tvId, season)
-                                ?: emptyList()
-                        },
-                        infoCache = viewModel.scrape.episodeInfos,
-                        onPlaySource = { source ->
-                            /*
-                             * 两种资源两种走法。
-                             *
-                             * 目录资源 → 弹选集（里面有很多集，让用户挑）
-                             * 单文件资源 → 直接播（它就是一个文件，没有选集的概念）
-                             *
-                             * 散装目录（云收藏）里的每个文件都是独立的一部片，
-                             * 弹「选集」毫无意义 —— 那个面板里只有它自己。
-                             */
-                            if (source.isFile) {
-                                scope.launch {
-                                    playVideo(
-                                        fid = source.dirFid,
-                                        siblings = null,
-                                        displayName = source.dirName,
-                                        sourceId = source.provider,
-                                        // 从作品详情点播 → 退回来还在详情页
-                                        origin = PlayOrigin.FromLibrary(current.work),
-                                    )
-                                }
-                            } else {
-                                picking = source
-                            }
-                        },
-                        onPlayVariant = { variant ->
-                            /*
-                             * 两种变体两种走法。
-                             *
-                             * 普通视频 → 直接播（拿到播放地址即可）
-                             * 压缩包   → 先云解压成真实文件，再播解压出来的那个
-                             *
-                             * 解压要几十秒，期间用 busyText 告诉用户
-                             * 在干什么；失败就把原因显示出来，不能静默。
-                             */
-                            scope.launch {
-                                if (!variant.isArchive) {
-                                    playVideo(
-                                        fid = variant.fileFid,
-                                        siblings = null,
-                                        displayName = variant.fileName,
-                                        sourceId = variant.provider,
-                                        origin = PlayOrigin.FromLibrary(current.work),
-                                    )
-                                    return@launch
-                                }
-
-                                busyText = "正在云解压 ${variant.fileName}…"
-                                try {
-                                    val svc = ArchiveService(
-                                        context,
-                                        quark,
-                                        ArchiveLedger(context),
-                                    )
-                                    val vids = withContext(Dispatchers.IO) {
-                                        svc.extractAndFindVideo(
-                                            cookie = store.cookie,
-                                            archiveFid = variant.fileFid,
-                                            archiveName = variant.fileName,
-                                            onProgress = { msg -> busyText = msg },
-                                        )
-                                    }
-                                    val video = vids.firstOrNull()
-                                    if (video == null) {
-                                        transientError =
-                                            "解压成功但里面没找到视频：${variant.fileName}"
-                                        return@launch
-                                    }
-                                    playVideo(
-                                        fid = video.fid,
-                                        siblings = vids,
-                                        displayName = video.name,
-                                        sourceId = variant.provider,
-                                        origin = PlayOrigin.FromLibrary(current.work),
-                                    )
-                                } catch (e: kotlinx.coroutines.CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    /*
-                                     * 解压失败是常态分支而不是异常：
-                                     * 需要 SVIP、超额、并发限流都会走到这里。
-                                     * 所以给完整原因，别只说「失败」。
-                                     */
-                                    transientError = "云解压失败：${e.message}"
-                                } finally {
-                                    busyText = null
-                                }
-                            }
-                        },
-                    )
-
-                    picking?.let { source ->
-                        val pickSource = registry.get(source.provider)
-                        EpisodePickerSheet(
-                            source = source,
-                            loadEntries = { fid ->
-                                pickSource?.listDir(fid)
-                                    ?: quark.listDrive(store.cookie, fid)
-                            },
-                            onPick = { file, siblings ->
-                                picking = null
-                                scope.launch {
-                                    playVideo(
-                                        fid = file.fid,
-                                        siblings = siblings,
-                                        displayName = file.name,
-                                        sourceId = source.provider,
-                                        origin = PlayOrigin.FromLibrary(current.work),
-                                    )
-                                }
-                            },
-                            onDismiss = { picking = null },
-                        )
-                    }
-                }
-
-                is Screen.Play -> VlcPlayerScreen(
+            /*
+             * 分流：播放页原生，其余全部 WebView（设计稿）。
+             *
+             * ## 为什么播放必须原生
+             *
+             * LibVLC 是原生解码器 + Surface，塞不进 WebView；
+             * 设计稿也**没有播放页**（欠着的），这块本来就该原生。
+             * 播放器复用原有的 VlcPlayerScreen —— 切集、字幕、
+             * 播放列表逻辑一行没改。
+             *
+             * ## 为什么先判 Play
+             *
+             * 播放是全屏沉浸的，不该被底部 Tab 占位。
+             */
+            val current = viewModel.screen
+            if (current is Screen.Play) {
+                VlcPlayerScreen(
                     session = current.session,
                     displayName = current.title,
                     onBack = { viewModel.onBackPressed() },
                     api = quark,
                     listDir = { fid ->
-                        val src = registry.get(current.session.sourceId)
                         if (current.session.sourceId == SourceRegistry.QUARK_ID) {
                             quark.siblingsOf(store.cookie, fid)
                         } else {
-                            src?.listDir(fid) ?: emptyList()
+                            registry.get(current.session.sourceId)?.listDir(fid) ?: emptyList()
                         }
                     },
-                    /*
-                     * 切集。
-                     *
-                     * 复用 `playVideo` —— 它已经做全了「取会话 + 找字幕 + 进播放页」。
-                     * 不传 siblings：换集后目录可能不同（跨季），让它自己查更保险；
-                     * 而且这一步本来就要等网络，多一次列目录不额外拖慢体感。
-                     *
-                     * 起一个独立协程：`onPickEpisode` 是普通回调，
-                     * 不能直接 suspend。
-                     */
                     onPickEpisode = { fid, name ->
                         scope.launch {
-                            /*
-                             * 切集沿用当前播放来源 —— 否则从媒体库进来、
-                             * 切一集之后退出会莫名落到网盘页。
-                             */
                             playVideo(
                                 fid = fid, siblings = null, displayName = name,
                                 sourceId = current.session.sourceId,
@@ -940,26 +654,30 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                         }
                     },
                 )
+            } else {
+                /*
+                 * 设计稿 WebView。`startPage` 跟着当前 Screen 走，
+                 * 这样深链/恢复路由能落到对的那一页。
+                 *
+                 * 底部 Tab 由页面自己画（设计稿的一部分），
+                 * Compose 这边不再画第二个。
+                 */
+                WebUiHost(
+                    startPage = current.webPageName(),
+                    bridge = WebBridge(),
+                    data = WebData(viewModel),
+                    onPlay = { fid, name ->
+                        scope.launch {
+                            playVideo(
+                                fid = fid,
+                                siblings = null,
+                                displayName = name.ifBlank { null },
+                                origin = PlayOrigin.FromLibrary(null),
+                            )
+                        }
+                    },
+                )
             }
-        }
-
-        /*
-         * 底部导航。
-         *
-         * 只在三个根页出现；子页（目录、文件、播放器）让内容占满 ——
-         * 看片和翻目录时多一条栏就是多一条干扰。
-         */
-        viewModel.screen.tabOf()?.let { activeTab ->
-            AppBottomBar(
-                current = activeTab,
-                onSelect = { tab ->
-                    when (tab) {
-                        Tab.SEARCH -> viewModel.goSearch()
-                        Tab.ACCOUNTS -> viewModel.goAccounts()
-                        Tab.SETTINGS -> viewModel.goSettings()
-                    }
-                },
-            )
         }
     }
 

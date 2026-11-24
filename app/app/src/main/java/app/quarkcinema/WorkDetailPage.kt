@@ -700,7 +700,7 @@ private fun SourceRow(
 
         Box(
             modifier = Modifier
-                .background(colors.accent, RoundedCornerShape(8.dp))
+                .background(colors.accentSolid, RoundedCornerShape(8.dp))
                 .padding(horizontal = 12.dp, vertical = 7.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -765,7 +765,7 @@ private fun PlayButton(label: String, onClick: () -> Unit) {
             .fillMaxWidth()
             .padding(horizontal = 16.dp)
             .clip(RoundedCornerShape(10.dp))
-            .background(colors.accent)
+            .background(colors.accentSolid)
             .clickable(onClick = onClick)
             .padding(vertical = 13.dp),
         horizontalArrangement = Arrangement.Center,
@@ -955,7 +955,7 @@ private fun EpisodeCell(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(5.dp)
-                        .background(colors.accent.copy(alpha = 0.85f), RoundedCornerShape(3.dp))
+                        .background(colors.accentSolid.copy(alpha = 0.9f), RoundedCornerShape(3.dp))
                         .padding(horizontal = 4.dp, vertical = 2.dp),
                 )
             }

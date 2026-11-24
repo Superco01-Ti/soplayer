@@ -42,8 +42,15 @@ data class AppColors(
     val textMain: Color,
     /** 次要文字、说明。 */
     val textDim: Color,
-    /** 强调色：主按钮、链接、当前项。 */
+    /** 强调色：**前景**用（文字、图标、链接、当前项）。 */
     val accent: Color,
+    /**
+     * 强调色的**实心背景**版：按钮/胶囊底色，上面一般压白字。
+     *
+     * 深色主题里必须比 [accent] 深 —— 亮色前景压白字会糊。
+     * 不写这个字段容易在「按钮」上踩对比度坑，见 [DarkColors] 注释。
+     */
+    val accentSolid: Color,
     /** 分隔线、边框。 */
     val divider: Color,
     val success: Color,
@@ -58,8 +65,21 @@ val DarkColors = AppColors(
     surface = Color(0xFF161B26),
     surfaceHigh = Color(0xFF1F2636),
     textMain = Color(0xFFE8EDF7),
-    textDim = Color(0xFF8A93A6),
-    accent = Color(0xFF5B6EF5),
+    /* 原 8A93A6 在 surface 上 5.0:1，尚可；调到 939DB2 后同底 5.9:1，
+       深底小字更稳。 */
+    textDim = Color(0xFF939DB2),
+    /*
+     * accent 一亮一稳两个值是有原因的：同一个 `accent` 既要当
+     * **深底上的文字/图标色**（要够亮，5B6EF5 只有 4.4:1 不够），
+     * 又要当**实心按钮底色**（按钮上是白字，要够深，7888FF 压白字
+     * 只有 2.9:1 会糊）。
+     *
+     * 所以拆成：accent 负责前景（深底可读 6.3:1），
+     * accentSolid 负责实心背景（白字压它 5.05:1）。
+     * 页面里凡是「accent 当 background + 白字」的地方，都该用 accentSolid。
+     */
+    accent = Color(0xFF7888FF),
+    accentSolid = Color(0xFF4C5EE8),
     divider = Color(0xFF232A38),
     success = Color(0xFF3DD68C),
     warning = Color(0xFFFFB020),
@@ -72,11 +92,13 @@ val LightColors = AppColors(
     surface = Color(0xFFFFFFFF),
     surfaceHigh = Color(0xFFEAECF3),
     textMain = Color(0xFF1A1D26),
-    textDim = Color(0xFF6B7280),
+    /* 原 6B7280 只有 4.02:1，调深到 59616F → 5.9:1 */
+    textDim = Color(0xFF59616F),
     accent = Color(0xFF4C5EE8),
+    accentSolid = Color(0xFF4C5EE8),
     divider = Color(0xFFDCE0E8),
-    success = Color(0xFF16A34A),
-    warning = Color(0xFFD97706),
+    success = Color(0xFF15803D),
+    warning = Color(0xFFB45309),
     danger = Color(0xFFDC2626),
     isDark = false,
 )
@@ -112,8 +134,15 @@ val WarmLightColors = AppColors(
     surface = Color(0xFFFFFFFF),
     surfaceHigh = Color(0xFFF5EDE4),
     textMain = Color(0xFF2B2118),
-    textDim = Color(0xFF8A7A68),
-    accent = Color(0xFFD9622B),
+    /* 原 8A7A68 只有 3.60:1，调深到 766757 → 4.7:1 */
+    textDim = Color(0xFF766757),
+    /*
+     * 原 D9622B 在暖底上只有 3.43:1、白字压它 3.66:1，都不达 AA。
+     * 调深到 B84E1E：对底色 4.72:1，白字压它 5.08:1。
+     * 气质仍是赤陶橙，只是更沉 —— 浅底上的暖色必须这么深才读得清。
+     */
+    accent = Color(0xFFB84E1E),
+    accentSolid = Color(0xFFB84E1E),
     divider = Color(0xFFEDE2D5),
     success = Color(0xFF15803D),
     warning = Color(0xFFB45309),
@@ -127,8 +156,10 @@ val TealLightColors = AppColors(
     surface = Color(0xFFFFFFFF),
     surfaceHigh = Color(0xFFEAF0F0),
     textMain = Color(0xFF14201F),
-    textDim = Color(0xFF6B7F7D),
+    /* 原 6B7F7D 只有 3.97:1，调深到 5A6D6B → 5.05:1 */
+    textDim = Color(0xFF5A6D6B),
     accent = Color(0xFF0E7A6E),
+    accentSolid = Color(0xFF0E7A6E),
     divider = Color(0xFFDFE8E7),
     success = Color(0xFF047857),
     warning = Color(0xFFB45309),
@@ -142,8 +173,10 @@ val VioletLightColors = AppColors(
     surface = Color(0xFFFFFFFF),
     surfaceHigh = Color(0xFFF0EAF8),
     textMain = Color(0xFF1D1A22),
-    textDim = Color(0xFF79747E),
+    /* 原 79747E 只有 3.94:1，调深到 66616B → 5.2:1 */
+    textDim = Color(0xFF66616B),
     accent = Color(0xFF6750A4),
+    accentSolid = Color(0xFF6750A4),
     divider = Color(0xFFE7E0EC),
     success = Color(0xFF146C2E),
     warning = Color(0xFF8A5100),
@@ -180,6 +213,34 @@ enum class ThemeMode(val label: String, val description: String) {
             LIGHT_VIOLET -> VioletLightColors
             SYSTEM -> LightColors
         }
+
+    /**
+     * 设计稿里的 `data-theme` 名（`tokens.css` 用的那套）。
+     *
+     * 原生枚举和 CSS 变量名两套命名，必须有一处显式对应 ——
+     * 藏起来靠 `name.lowercase()` 猜会在 SYSTEM / DARK 上错位。
+     */
+    fun webThemeName(): String = when (this) {
+        DARK -> "dark"
+        LIGHT -> "indigo"
+        LIGHT_WARM -> "warm"
+        LIGHT_TEAL -> "teal"
+        LIGHT_VIOLET -> "violet"
+        SYSTEM -> "system"
+    }
+
+    companion object {
+        /** 从设计稿的 `data-theme` 值反查枚举。认不出来时给 null（不覆盖用户当前选择）。 */
+        fun byWebName(value: String): ThemeMode? = when (value.trim().lowercase()) {
+            "dark" -> DARK
+            "indigo", "light" -> LIGHT
+            "warm" -> LIGHT_WARM
+            "teal" -> LIGHT_TEAL
+            "violet" -> LIGHT_VIOLET
+            "system" -> SYSTEM
+            else -> null
+        }
+    }
 }
 
 /**

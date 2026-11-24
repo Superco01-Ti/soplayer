@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="teal" data-state="connect">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="dsh-design" content="app">
+<meta name="dsh-states" content="connect:连接夸克, webdav:添加WebDAV, smb:添加SMB, testing:正在验证, done:连接成功">
+<title>连接网盘 · SoPlayer</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+  /* ============================================================
+     连接网盘 / 添加自建源 —— 从空态弹出的底部面板
+
+     ## 后端依据（已查证）
+     · 夸克：LoginWebActivity 拉起 WebView，用户网页登录，
+             成功后回传 cookie（SessionProbe 校验可用性）。
+             → 用户不填任何表单，只需在网页里登录。
+     · WebDAV / SMB：ExternalSourcesSection.AddSourceDialog
+             四个字段：名称 / 地址 / 用户名 / 密码
+             · WebDAV 地址形如 https://…/dav
+             · SMB 地址形如 smb://主机/共享名
+             · 只有 name 和 url 必填；user/pass 可空
+     · 密码明文风险：配了 http WebDAV 时后端会显示提示
+     ============================================================ */
+
+  /* 遮罩、底部面板、把手基础样式复用 tokens.css */
+  .sheet {
+    padding-bottom: 34px;
+    max-height: 92%;
+  }
+
+  /* 每个状态一个 view */
+  .view { display: none; padding: 0 var(--gutter); overflow-y: auto; }
+  [data-state="connect"]  .view-connect,
+  [data-state="webdav"]   .view-form,
+  [data-state="smb"]      .view-form,
+  [data-state="testing"]  .view-testing,
+  [data-state="done"]     .view-done { display: block; }
+
+  .sheet-title { margin-bottom: var(--sp-4); }
+  .sheet-title h2 {
+    font-size: var(--fs-title-s);
+    font-weight: var(--fw-bold);
+    letter-spacing: -.01em;
+  }
+  .sheet-title p {
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    line-height: var(--lh-relaxed);
+    margin-top: 4px;
+  }
+
+  /* ---------- 连接夸克 ---------- */
+  .quark-brand {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    background: var(--surface);
+    border-radius: var(--radius-md);
+    padding: var(--sp-3);
+    margin-bottom: var(--sp-4);
+    box-shadow: var(--shadow-sm);
+  }
+  .quark-mark {
+    width: 48px; height: 48px;
+    border-radius: var(--radius-md);
+    background: #2C5CC4;
+    color: #fff;
+    font-size: 18px;
+    font-weight: var(--fw-bold);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .quark-info .n { font-size: var(--fs-body); font-weight: var(--fw-bold); }
+  .quark-info .s { font-size: var(--fs-caption); color: var(--text-dim); margin-top: 2px; }
+
+  .flow-steps { margin-bottom: var(--sp-4); }
+  .flow {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--sp-3);
+    padding: var(--sp-2) 0;
+  }
+  .flow .num {
+    flex: 0 0 24px; height: 24px;
+    border-radius: 50%;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 11px;
+    font-weight: var(--fw-bold);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .flow .txt { flex: 1; }
+  .flow .t { font-size: var(--fs-label); font-weight: var(--fw-medium); }
+  .flow .d { font-size: var(--fs-caption); color: var(--text-dim); margin-top: 2px; line-height: var(--lh-relaxed); }
+
+  .safe-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    line-height: var(--lh-relaxed);
+    background: var(--surface);
+    border-radius: var(--radius-sm);
+    padding: var(--sp-3);
+    margin-bottom: var(--sp-4);
+  }
+  .safe-note svg { flex-shrink: 0; color: var(--accent); margin-top: 1px; }
+
+  /* ---------- 次按钮 .btn-sub 与主按钮 .btn-fill 复用 tokens.css ---------- */
+  /* ---------- 表单（WebDAV / SMB）---------- */
+  .tabs {
+    display: flex;
+    gap: var(--sp-2);
+    background: var(--surface);
+    border-radius: var(--radius-md);
+    padding: 4px;
+    margin-bottom: var(--sp-4);
+  }
+  .tab {
+    flex: 1;
+    min-height: 44px;   /* 点击区下限 */
+    display: flex; align-items: center; justify-content: center;
+    border-radius: var(--radius-sm);
+    font-size: var(--fs-label);
+    font-weight: var(--fw-medium);
+    color: var(--text-dim);
+    text-decoration: none;
+  }
+  .tab.on { background: var(--accent-solid); color: #fff; font-weight: var(--fw-semibold); }
+
+  .field { margin-bottom: var(--sp-3); }
+  .field label {
+    display: block;
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-medium);
+    color: var(--text);
+    margin-bottom: 6px;
+  }
+  .input {
+    width: 100%;
+    min-height: 44px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--divider);
+    background: var(--surface);
+    display: block;
+    padding: 0 12px;
+    font-family: inherit;
+    font-size: var(--fs-label);
+    color: var(--text);
+  }
+  .input::placeholder { color: var(--text-dim); opacity: 1; }
+  .input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
+  .input.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .field .hint {
+    font-size: 10px;
+    color: var(--text-dim);
+    margin-top: 4px;
+  }
+  .required::after { content: ' *'; color: var(--warning); }
+
+  /* WebDAV / SMB 的地址标签、占位符、输入框按状态切换 */
+  .lbl-webdav, .lbl-smb,
+  .inp-webdav, .inp-smb,
+  .hint-webdav, .hint-smb { display: none; }
+  [data-state="webdav"] .lbl-webdav { display: inline; }
+  [data-state="smb"] .lbl-smb { display: inline; }
+  [data-state="webdav"] .inp-webdav,
+  [data-state="smb"] .inp-smb,
+  [data-state="webdav"] .hint-webdav,
+  [data-state="smb"] .hint-smb { display: block; }
+  /* tab 高亮按状态切换 */
+  [data-state="webdav"] .tab-webdav,
+  [data-state="smb"] .tab-smb { background: var(--accent-solid); color: #fff; font-weight: var(--fw-semibold); }
+  [data-state="webdav"] .tab-webdav.on,
+  [data-state="smb"] .tab-smb.on { background: var(--accent-solid); }
+
+  .plaintext-warn {
+    display: none;
+    align-items: flex-start;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--warning);
+    background: color-mix(in srgb, var(--warning) 10%, transparent);
+    border-radius: var(--radius-sm);
+    padding: var(--sp-2) 10px;
+    margin-bottom: var(--sp-3);
+    line-height: var(--lh-relaxed);
+  }
+  /* 验证中锁定遮罩，防止误触穿透关闭 */
+  [data-state="testing"] .backdrop { pointer-events: none; }
+  /* WebDAV 且地址是 http:// 时才提示 —— 设计里用 data-insecure 演示 */
+  [data-insecure="true"] .plaintext-warn { display: flex; }
+
+  /* ---------- 验证中 / 完成 ---------- */
+  .state-view {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    padding: var(--sp-6) var(--gutter);
+  }
+  /* spinner / done-icon 公共样式在 tokens.css，这里只加本页的间距 */
+  .state-view .spinner { margin-bottom: var(--sp-4); }
+  .state-view .done-icon { margin-bottom: var(--sp-4); }
+  .state-view .t { font-size: var(--fs-body); font-weight: var(--fw-semibold); }
+  .state-view .s {
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    margin-top: 6px;
+    line-height: var(--lh-relaxed);
+  }
+</style>
+</head>
+<body>
+<div class="screen" style="background:var(--bg)">
+
+  <!-- 背后的空态页（示意） -->
+  <div class="statusbar">
+    <span>16:33</span>
+    <span>5G ▮▮▮ 80</span>
+  </div>
+  <div class="page-head"><h1>网盘</h1></div>
+  <div style="padding:24px 20px;text-align:center;font-size:13px;color:var(--text);margin-top:40px">
+    暂未连接网盘 · 连接你的夸克网盘或家庭 NAS
+  </div>
+
+  <a class="backdrop" href="drive.html" aria-label="关闭弹窗"></a>
+
+  <div class="sheet">
+    <div class="grabber"></div>
+
+    <!-- ==================== 连接夸克 ==================== -->
+    <div class="view view-connect">
+      <div class="sheet-title">
+        <h2>连接夸克网盘</h2>
+        <p>通过官方网页授权登录，无需填写账号密码</p>
+      </div>
+
+      <div class="quark-brand">
+        <div class="quark-mark">夸</div>
+        <div class="quark-info">
+          <div class="n">夸克网盘</div>
+          <div class="s">官方 OAuth 授权 · 支持 SVIP 原画</div>
+        </div>
+      </div>
+
+      <div class="flow-steps">
+        <div class="flow">
+          <span class="num">1</span>
+          <div class="txt">
+            <div class="t">打开官方登录页</div>
+            <div class="d">在应用内嵌的安全网页里登录你的夸克账号</div>
+          </div>
+        </div>
+        <div class="flow">
+          <span class="num">2</span>
+          <div class="txt">
+            <div class="t">自动完成授权</div>
+            <div class="d">登录后自动获取会话，你无需复制任何 cookie</div>
+          </div>
+        </div>
+        <div class="flow">
+          <span class="num">3</span>
+          <div class="txt">
+            <div class="t">开始扫描影视库</div>
+            <div class="d">连接成功后可一键刮削海报墙与剧集信息</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="safe-note">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+        </svg>
+        <span>登录凭证仅保存在你的设备本地，SoPlayer 不会上传或分享。</span>
+      </div>
+
+      <a class="btn-fill blue" href="connect.html?state=testing">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/>
+        </svg>
+        打开网页登录
+      </a>
+      <a class="btn-sub" href="drive.html">取消</a>
+    </div>
+
+    <!-- ==================== 表单：WebDAV / SMB ==================== -->
+    <div class="view view-form" data-insecure="false">
+      <div class="sheet-title">
+        <h2>添加自建存储</h2>
+        <p>接入自己的 WebDAV 服务或 SMB 局域网共享</p>
+      </div>
+
+      <div class="tabs">
+        <a class="tab tab-webdav" href="connect.html?state=webdav">WebDAV</a>
+        <a class="tab tab-smb" href="connect.html?state=smb">SMB</a>
+      </div>
+
+      <div class="field">
+        <label class="required" for="src-name">名称</label>
+        <input class="input" id="src-name" type="text" placeholder="例如：家庭 NAS">
+      </div>
+
+      <div class="field">
+        <label class="required" for="src-url-dav">
+          <span class="lbl-webdav">地址（https://…/dav）</span>
+          <span class="lbl-smb">地址（smb://主机/共享名）</span>
+        </label>
+        <input class="input code inp-webdav" id="src-url-dav" type="url" placeholder="https://nas.local/dav">
+        <input class="input code inp-smb" id="src-url-smb" type="text" placeholder="smb://10.0.0.22/media" aria-label="SMB 共享地址">
+        <div class="hint hint-webdav">填写 WebDAV 服务地址，支持 http 或 https</div>
+        <div class="hint hint-smb">填写 SMB 共享地址，格式为 smb://主机/共享名</div>
+      </div>
+
+      <!-- 明文风险提示：后端在 http WebDAV 时会显示 -->
+      <div class="plaintext-warn">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;margin-top:1px">
+          <path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>
+        </svg>
+        <span>使用 http 协议时账号密码会以明文传输，建议仅在可信内网使用。</span>
+      </div>
+
+      <div class="field">
+        <label for="src-user">用户名</label>
+        <input class="input" id="src-user" type="text" placeholder="可选">
+      </div>
+
+      <div class="field">
+        <label for="src-pass">密码</label>
+        <input class="input" id="src-pass" type="password" placeholder="可选">
+        <div class="hint">账号密码加密存储在本地设备</div>
+      </div>
+
+      <a class="btn-fill" href="connect.html?state=testing" style="margin-top:var(--sp-4)">
+        保存并连接
+      </a>
+      <a class="btn-sub" href="drive.html">取消</a>
+    </div>
+
+    <!-- ==================== 验证中 ==================== -->
+    <div class="view view-testing">
+      <div class="state-view">
+        <div class="spinner"></div>
+        <div class="t">正在验证连接</div>
+        <div class="s">读取目录结构并确认可访问<br>请稍候…</div>
+        <a class="btn-fill" href="connect.html?state=done" style="margin-top:var(--sp-5)">完成验证（预览）</a>
+        <a class="btn-sub" href="drive.html">取消连接</a>
+      </div>
+    </div>
+
+    <!-- ==================== 完成 ==================== -->
+    <div class="view view-done">
+      <div class="state-view">
+        <div class="done-icon">
+          <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m4 12 5 5L20 6"/>
+          </svg>
+        </div>
+        <div class="t">连接成功</div>
+        <div class="s">存储源已接入<br>可以开始浏览目录或刮削你的影视库了</div>
+        <a class="btn-fill" href="home.html" style="margin-top:var(--sp-5)">去媒体库</a>
+        <a class="btn-sub" href="drive.html?state=connected">返回网盘</a>
+      </div>
+    </div>
+
+  </div>
+
+</div>
+</body>
+</html>

@@ -406,7 +406,7 @@ private fun TmdbKeySection(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
-                        .background(colors.accent, RoundedCornerShape(7.dp))
+                        .background(colors.accentSolid, RoundedCornerShape(7.dp))
                         .clickable {
                             val k = key.trim()
                             when {

@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="teal" data-state="results">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="dsh-design" content="app">
+<meta name="dsh-states" content="results:全部结果, works:只看作品, files:只看网盘, online:只看在线, default:空状态">
+<title>搜索 C · 分类切换 · SoPlayer</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+  /* ============================================================
+     搜索 C · 分类 Tab
+
+     ## 和 A / B 的差别
+     顶上一排 Tab 带数量，用户能主动收窄范围。
+     A 是被动分组（全都铺出来），B 是纯相关性排序，
+     C 把「我要找哪一类」这个决定交给用户。
+
+     适合结果很多的时候（几十条在线资源混进来时，
+     不想让它们把作品和文件挤下去）。
+
+     ## 后端现状（2026-11-24 查证，接手时先看这段）
+     这一屏是**目标形态**，不是当前能力：
+
+     | 结果组 | 后端 |
+     |---|---|
+     | 在线资源 | ✅ 已实现 —— `MainActivity.runSearch()` →
+     |          |    `KuakekuClient.search()`，流式 + SearchCache 缓存 |
+     | 作品     | ❌ 未做 —— `MediaLibrary` 没有 search 方法 |
+     | 我的网盘 | ❌ 未做 —— `DriveIndex` 有 7,337 个节点，没做检索 |
+     | 演员     | ❌ 未做 —— `Meta.cast` 数据齐（26/27 部），没做检索 |
+
+     Master 2026-11-24 定：设计按最终形态保留、界面不做「待接入」
+     之类的标注，等转后端优化时一次补齐。所以这三组都要按真数据
+     设计到位 —— 后端补齐后前端不用重画。
+
+     补齐时需要的能力（都已具备数据基础，缺的是检索逻辑）：
+     · 作品：`Work.title` / `originalTitle` 模糊匹配
+     · 网盘：`DriveIndex.all()` 按名字过滤
+     · 演员：`Meta.cast[].name` / `character` 过滤
+     · 刮削状态：`ScrapeStore` 里有没有 `binding.tmdbId == candidate.id`
+
+     ## 对齐
+     与首页同一套：.scroll 的 padding 是唯一左右基准。
+     ============================================================ */
+
+  .searchbar-wrap {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--gutter) var(--sp-2);
+    flex-shrink: 0;
+  }
+  .searchbar-wrap .back-btn {
+    border-radius: var(--radius-pill);
+    color: var(--text);
+    margin-left: 0;
+  }
+  .searchfield {
+    flex: 1; display: flex; align-items: center; gap: var(--sp-2);
+    background: var(--surface-high); border-radius: var(--radius-pill);
+    padding: 0 var(--sp-4); height: 44px;
+    color: var(--text); font-size: var(--fs-body); min-width: 0;
+  }
+  .searchfield .q { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* 搜索框内容跟状态走：有结果时显示关键词，空状态显示占位提示 */
+  .q::before { content: '长征'; }
+  [data-state="default"] .q::before {
+    content: '搜索片名、演员、文件名';
+    color: var(--text-dim);
+  }
+  [data-state="default"] .caret,
+  [data-state="default"] .clear-btn { display: none; }
+  .caret { width: 1.5px; height: 18px; background: var(--accent); border-radius: 1px; margin-left: -4px; }
+  .clear-btn {
+    width: 44px; height: 44px; margin: -11px -12px -11px 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    flex-shrink: 0; text-decoration: none;
+  }
+  .clear-btn .dot {
+    width: 22px; height: 22px; border-radius: 50%;
+    background: var(--text-dim); color: var(--surface);
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 13px; font-weight: 700; line-height: 1;
+  }
+
+  /* ---------- 分类 Tab ---------- */
+  .tabs {
+    display: flex;
+    gap: var(--sp-2);
+    padding: 0 var(--gutter) var(--sp-3);
+    overflow-x: auto;
+    scrollbar-width: none;
+    flex-shrink: 0;
+  }
+  /*
+   * 首页不显示 Tab：还没搜索，没有结果可筛。
+   * 留着一排「全部 6 / 作品 3」在那里只会让人以为已经搜过了。
+   */
+  [data-state="default"] .tabs { display: none; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tabbtn {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 44px;          /* 点击区下限 */
+    padding: 0 14px;
+    border-radius: var(--radius-pill);
+    font-size: var(--fs-label);
+    font-weight: var(--fw-medium);
+    color: var(--text-dim);
+    background: var(--surface);
+    border: 1px solid var(--divider);
+    text-decoration: none;
+    white-space: nowrap;
+    box-sizing: border-box;
+  }
+  .tabbtn .c {
+    font-size: var(--fs-caption);
+    /* 不用 opacity 压淡：压到 .8 后只有 3.59:1，继承 --text-dim 即可 */
+    font-variant-numeric: tabular-nums;
+  }
+
+
+  /* ============================================================
+     搜索首页（还没输入关键词时）
+     ============================================================ */
+
+  .home-only { display: none; }
+  [data-state="default"] .home-only { display: block; }
+
+  /* ---------- 最近搜索 ---------- */
+  .blk { margin-bottom: var(--sp-5); }
+  .blk-head {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    margin-bottom: var(--sp-3);
+  }
+  .blk-head h2 {
+    font-size: var(--fs-title-s);
+    font-weight: var(--fw-bold);
+    letter-spacing: -.01em;
+    flex: 1;
+  }
+  .blk-head .act {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    min-width: 44px;
+    min-height: 44px;
+    font-size: var(--fs-label);
+    font-weight: var(--fw-semibold);
+    color: var(--text-dim);
+    text-decoration: none;
+    cursor: pointer;
+  }
+
+  .hist-del,
+  .hist-clear-chk { position: absolute; opacity: 0; pointer-events: none; }
+  .hist {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+  }
+  .hist-chip {
+    display: inline-flex;
+    align-items: center;
+    background: var(--surface);
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-pill);
+    height: 44px;
+    overflow: hidden;
+  }
+  .hist-chip:has(.hist-del:checked) { display: none; }
+  .hist-word {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    height: 44px;
+    padding: 0 4px 0 14px;
+    font-size: var(--fs-label);
+    color: var(--text);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  /* 单条删除与词条彻底拆开：保证 44×44 点击区，点 × 不会误跳搜索 */
+  .hist .x {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    height: 44px;
+    color: var(--text-dim);
+    font-size: 13px;
+    line-height: 1;
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+  .hist-empty {
+    display: none;
+    font-size: var(--fs-label);
+    color: var(--text-dim);
+    padding: var(--sp-3) 0;
+  }
+  .blk:has(.hist-clear-chk:checked) .hist { display: none; }
+  .blk:has(.hist-clear-chk:checked) .act { opacity: .45; pointer-events: none; }
+  .blk:has(.hist-clear-chk:checked) .hist-empty { display: block; }
+
+
+
+  /* 返回键按状态互斥：首页态回 index，结果态回搜索首页 */
+  [data-state="default"] .back-btn[data-for="results"] { display: none; }
+  [data-state="results"] .back-btn[data-for="default"],
+  [data-state="works"] .back-btn[data-for="default"],
+  [data-state="files"] .back-btn[data-for="default"],
+  [data-state="online"] .back-btn[data-for="default"] { display: none; }
+  .results-only { display: block; }
+  [data-state="default"] .results-only { display: none; }
+  .empty-only { display: none; }
+  [data-state="default"] .empty-only { display: block; }
+
+  /*
+   * 分类筛选：一份 DOM，靠 data-kind 过滤。
+   *
+   * 三个 Tab 行为必须一致 —— 早先只写了「作品」，另外两个点了没反应。
+   * 下面的规则对每个状态都明确说出「藏什么」，不留默认。
+   */
+  [data-state="works"] .hit:not([data-kind="work"]) { display: none; }
+  [data-state="files"] .hit:not([data-kind="file"]) { display: none; }
+  [data-state="online"] .hit:not([data-kind="online"]) { display: none; }
+
+  /* 分组标题跟着藏：只留当前类别那一个 */
+  [data-state="works"] .group-label[data-for] { display: none; }
+  [data-state="files"] .group-label:not([data-for="file"]) { display: none; }
+  [data-state="online"] .group-label:not([data-for="online"]) { display: none; }
+
+  /* Tab 选中态由当前状态决定，不再硬编码在「全部」上 */
+  [data-state="results"] .tabbtn[data-tab="results"],
+  [data-state="works"] .tabbtn[data-tab="works"],
+  [data-state="files"] .tabbtn[data-tab="files"],
+  [data-state="online"] .tabbtn[data-tab="online"] {
+    background: var(--accent-solid);
+    border-color: var(--accent-solid);
+    color: #fff;
+    font-weight: var(--fw-semibold);
+  }
+
+  /* ---------- 条目 ---------- */
+  .hit {
+    display: flex;
+    gap: var(--sp-3);
+    padding: var(--sp-3) 0;
+    text-decoration: none;
+    color: inherit;
+    align-items: flex-start;
+    /*
+     * 分隔线画在条目自己身上，不用独立的 <div class="sep-line">。
+     * 独立元素在筛选时不会跟着隐藏，会留下一串空行。
+     */
+    border-bottom: 1px solid var(--divider);
+  }
+  .thumb {
+    flex: 0 0 46px; height: 46px;
+    border-radius: var(--radius-sm);
+    overflow: hidden; position: relative;
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+  }
+  .thumb.ico { background: var(--surface-high); color: var(--accent); }
+  .thumb.cloud { background: var(--accent-soft); color: var(--accent); }
+
+  .body { flex: 1; min-width: 0; }
+  .name {
+    font-size: var(--fs-label);
+    font-weight: var(--fw-semibold);
+    line-height: var(--lh-normal);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .sub {
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    margin-top: 2px;
+    display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+  }
+  .sub .sep { opacity: 1; }
+
+  .act-row { display: flex; gap: var(--sp-2); margin-top: var(--sp-2); }
+  /* 转存按钮：点击区 44px，边框只画中间 32px —— 视觉轻，手好点 */
+  .save-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding: 0 14px;
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-semibold);
+    color: var(--accent);
+    text-decoration: none;
+    box-sizing: border-box;
+  }
+  .save-btn::before {
+    content: '';
+    position: absolute;
+    left: 0; right: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    height: 32px;
+    border: 1.4px solid var(--accent);
+    border-radius: var(--radius-pill);
+    pointer-events: none;
+  }
+
+  /* 分区小标题（全部态下用） */
+  .group-label {
+    display: flex; align-items: center; gap: 6px;
+    padding: var(--sp-3) 0 var(--sp-1);
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-bold);
+    color: var(--text-dim);
+    letter-spacing: .06em;
+  }
+
+  mark {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: var(--fw-semibold);
+    border-radius: 3px;
+    padding: 0 1px;
+  }
+
+  /* ============================================================
+     刮削状态
+     ============================================================ */
+
+  /* 作品下的源列表：每个源单独标「已刮削 / 未刮削」 */
+  .sources {
+    display: flex;
+    gap: 5px;
+    flex-wrap: wrap;
+    margin-top: 6px;
+  }
+  .src {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-medium);
+    color: var(--text-dim);
+    padding: 2px 7px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-high);
+    white-space: nowrap;
+  }
+  .src .dot {
+    width: 5px; height: 5px;
+    border-radius: 50%;
+    background: currentColor;
+    flex-shrink: 0;
+  }
+  /* 已刮削的源：绿点 + 绿字，一眼区分 */
+  .src.ok {
+    color: var(--success);
+    background: color-mix(in srgb, var(--success) 10%, transparent);
+  }
+
+  /* 右侧状态标签 */
+  .kind {
+    flex-shrink: 0;
+    align-self: flex-start;
+    margin-top: 1px;
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-semibold);
+    padding: 2px 7px;
+    border-radius: var(--radius-sm);
+    white-space: nowrap;
+  }
+  .kind.ok    { background: color-mix(in srgb, var(--success) 12%, transparent); color: var(--success); }
+  .kind.todo  { background: var(--surface-high); color: var(--text-dim); }
+</style>
+</head>
+<body>
+<div class="screen">
+
+  <div class="statusbar">
+    <span>16:33</span>
+    <span>5G ▮▮▮ 80</span>
+  </div>
+
+  <div class="searchbar-wrap">
+    <!--
+      返回键分两种：
+      · 在搜索首页（还没搜）→ 回 App 首页 index.html
+      · 在结果态 → 回搜索首页，不要一步跳回媒体库
+      两个按钮按 data-state 互斥显示，静态稿里没有脚本也能正确来回。
+    -->
+    <a class="back-btn" data-for="results" href="search.html?state=default" aria-label="返回搜索">
+      <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+        <path d="m15 18-6-6 6-6"/>
+      </svg>
+    </a>
+    <a class="back-btn" data-back data-for="default" href="index.html" aria-label="返回首页">
+      <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+        <path d="m15 18-6-6 6-6"/>
+      </svg>
+    </a>
+    <div class="searchfield">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" style="color:var(--text-dim);flex-shrink:0">
+        <circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>
+      </svg>
+      <span class="q"></span>
+      <span class="caret"></span>
+      <a class="clear-btn" href="search.html?state=default" aria-label="清空"><span class="dot">×</span></a>
+    </div>
+  </div>
+
+  <!-- 分类 Tab -->
+  <div class="tabs">
+    <a class="tabbtn" data-tab="results" href="search.html?state=results">全部 <span class="c">6</span></a>
+    <a class="tabbtn" data-tab="works" href="search.html?state=works">作品 <span class="c">3</span></a>
+    <a class="tabbtn" data-tab="files" href="search.html?state=files">我的网盘 <span class="c">2</span></a>
+    <a class="tabbtn" data-tab="online" href="search.html?state=online">在线 <span class="c">3</span></a>
+  </div>
+
+  <div class="scroll">
+
+    <!-- ---------- 全部结果 ---------- -->
+    <div class="results-only">
+
+      <div class="group-label">作品</div>
+
+      <!--
+        已刮削的作品排第一：本地已有 TMDB 绑定，能直接进详情页。
+        下面的源逐个标状态 —— 同一部片子可能夸克刮过了、
+        WebDAV 还没刮，用户需要知道哪个能直接播。
+      -->
+      <a class="hit" href="detail.html" data-kind="work">
+        <div class="thumb" style="background:
+          radial-gradient(110% 80% at 30% 20%, #4A5E52, transparent 58%),
+          linear-gradient(155deg,#24352E,#111A16)">
+          <span class="badge badge-score" style="bottom:3px;right:3px;font-size:10px;padding:2px 4px">7.6</span>
+        </div>
+        <div class="body">
+          <div class="name">伟大的<mark>长征</mark></div>
+          <div class="sub">
+            <span>2026 · 剧集 · 全 60 集</span>
+            <span class="sep">·</span>
+            <span style="color:var(--accent);font-weight:600">在追 E14</span>
+          </div>
+          <div class="sources">
+            <span class="src ok"><span class="dot"></span>夸克 · 零一</span>
+            <span class="src ok"><span class="dot"></span>WebDAV</span>
+            <span class="src"><span class="dot"></span>SMB 未刮削</span>
+          </div>
+        </div>
+        <span class="kind ok">已刮削</span>
+      </a>
+
+      <!--
+        TMDB 搜到了但本地没有绑定：只作展示，暂不可操作。
+
+        为什么不做「点一下去刮削」：后端刮削是**目录驱动**的
+        （扫目录 → 解析文件名 → 搜 TMDB → 建绑定），
+        从 tmdbId 反向找目录这条路还没实现 ——
+        自动猜目录会把 A 片的元信息绑到 B 片资源上，比不刮更糟。
+
+        Master 2026-11-24 定：这一版先只展示，等反查能力做了再说。
+        所以这里不放入口按钮，避免界面承诺后端做不到的事。
+      -->
+      <div class="hit" data-kind="work">
+        <div class="thumb ico" style="background:var(--surface-high);color:var(--text-dim)">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 5h18v14H3z"/><path d="m3 9 18-3M3 15l18-3"/>
+          </svg>
+        </div>
+        <div class="body">
+          <div class="name">伟大的<mark>长征</mark></div>
+          <div class="sub">
+            <span>2026 · 剧集 · 全 60 集</span>
+            <span class="sep">·</span>
+            <span>TMDB 7.6</span>
+          </div>
+
+        </div>
+        <span class="kind todo">未刮削</span>
+      </div>
+
+      <div class="hit" data-kind="work">
+        <div class="thumb ico" style="background:var(--surface-high);color:var(--text-dim)">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 5h18v14H3z"/><path d="m3 9 18-3M3 15l18-3"/>
+          </svg>
+        </div>
+        <div class="body">
+          <div class="name">伟大的<mark>长征</mark> 纪录片版</div>
+          <div class="sub">
+            <span>2021 · 剧集 · 全 12 集</span>
+            <span class="sep">·</span>
+            <span>TMDB 8.4</span>
+          </div>
+
+        </div>
+        <span class="kind todo">未刮削</span>
+      </div>
+
+      <div class="group-label" data-for="file">我的网盘</div>
+      <a class="hit" href="detail.html" data-kind="file">
+        <div class="thumb ico">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="m10 9 5 3-5 3z" fill="currentColor" stroke="none"/>
+          </svg>
+        </div>
+        <div class="body">
+          <div class="name">伟大的<mark>长征</mark>.2026.E14.2160p.WEB-DL.H265.mkv</div>
+          <div class="sub"><span>4.2 GB</span><span class="sep">·</span><span>2 小时前添加</span></div>
+        </div>
+      </a>
+
+      <a class="hit" href="drive-files.html?state=browse" data-kind="file">
+        <div class="thumb ico">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+          </svg>
+        </div>
+        <div class="body">
+          <div class="name">伟大的<mark>长征</mark> 全 60 集</div>
+          <div class="sub"><span>62 个文件</span><span class="sep">·</span><span>218 GB</span></div>
+        </div>
+      </a>
+
+      <div class="group-label" data-for="online">在线资源 · 夸克云搜索</div>
+      <div class="hit" data-kind="online">
+        <div class="thumb cloud">
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6.5 18a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17 9.5a3.5 3.5 0 0 1 .5 6.96"/><path d="M12 15v-4M10 13l2 2 2-2"/>
+          </svg>
+        </div>
+        <div class="body">
+          <div class="name">伟大的<mark>长征</mark> 2026 全60集 4K 珍藏版</div>
+          <div class="sub"><span>128.5 GB</span><span class="sep">·</span><span>3 个月前</span></div>
+          <div class="act-row"><a class="save-btn" href="save.html">转存到网盘</a></div>
+        </div>
+      </div>
+
+      <div class="hit" data-kind="online">
+        <div class="thumb cloud">
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6.5 18a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17 9.5a3.5 3.5 0 0 1 .5 6.96"/><path d="M12 15v-4M10 13l2 2 2-2"/>
+          </svg>
+        </div>
+        <div class="body">
+          <div class="name">伟大的<mark>长征</mark>.2026.2160p.HDR.60fps 全集</div>
+          <div class="sub"><span>96.2 GB</span><span class="sep">·</span><span>2 个月前</span></div>
+          <div class="act-row"><a class="save-btn" href="save.html">转存到网盘</a></div>
+        </div>
+      </div>
+
+      <div class="hit" data-kind="online">
+        <div class="thumb cloud">
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6.5 18a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17 9.5a3.5 3.5 0 0 1 .5 6.96"/><path d="M12 15v-4M10 13l2 2 2-2"/>
+          </svg>
+        </div>
+        <div class="body">
+          <div class="name">伟大的<mark>长征</mark> 2026 1080p 中字</div>
+          <div class="sub"><span>42.8 GB</span><span class="sep">·</span><span>1 周前</span></div>
+          <div class="act-row"><a class="save-btn" href="save.html">转存到网盘</a></div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- ---------- 搜索首页（还没输入关键词） ---------- -->
+    <div class="empty-only">
+      <div class="home-only">
+
+        <!-- 最近搜索 -->
+        <div class="blk">
+          <input type="checkbox" id="hist-clear" class="hist-clear-chk">
+          <div class="blk-head">
+            <h2>最近搜索</h2>
+            <label class="act" for="hist-clear">清空</label>
+          </div>
+          <div class="hist">
+            <div class="hist-chip">
+              <input type="checkbox" class="hist-del" id="hd1">
+              <a class="hist-word" href="search.html?state=results">伟大的长征</a>
+              <label class="x" for="hd1" aria-label="删除搜索历史 伟大的长征">×</label>
+            </div>
+            <div class="hist-chip">
+              <input type="checkbox" class="hist-del" id="hd2">
+              <a class="hist-word" href="search.html?state=results">复活男</a>
+              <label class="x" for="hd2" aria-label="删除搜索历史 复活男">×</label>
+            </div>
+            <div class="hist-chip">
+              <input type="checkbox" class="hist-del" id="hd3">
+              <a class="hist-word" href="search.html?state=results">披荆斩棘</a>
+              <label class="x" for="hd3" aria-label="删除搜索历史 披荆斩棘">×</label>
+            </div>
+            <div class="hist-chip">
+              <input type="checkbox" class="hist-del" id="hd4">
+              <a class="hist-word" href="search.html?state=results">悬案</a>
+              <label class="x" for="hd4" aria-label="删除搜索历史 悬案">×</label>
+            </div>
+          </div>
+          <div class="hist-empty">暂无最近搜索</div>
+        </div>
+
+      </div>
+    </div>
+
+  </div>
+
+  <nav class="tabbar">
+    <a class="tab on" href="index.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <span>搜索</span>
+    </a>
+    <a class="tab" href="home.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+      <span>媒体库</span>
+    </a>
+    <a class="tab" href="drive.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 18a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17 9.5a3.5 3.5 0 0 1 .5 6.96"/></svg>
+      <span>网盘</span>
+    </a>
+    <a class="tab" href="settings.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6 1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>设置</span>
+    </a>
+  </nav>
+
+</div>
+</body>
+</html>

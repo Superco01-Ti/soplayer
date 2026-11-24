@@ -396,12 +396,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
              */
             is Screen.Drive -> { goAccounts(); true }
             /*
-             * 媒体库的上一级也是账号页 —— 入口在那儿。
+             * 媒体库现在是**根 Tab**（2026-11-25 起），不再有「上一级账号页」。
+             * 根页的返回键不该被吞掉 —— 交给系统处理（退出 App），
+             * 所以这里返回 false。
              *
-             * 作品详情的上一级是媒体库，不是账号页：用户是
-             * 「在库里点了一张海报」进来的，退出去该回到库里继续挑。
+             * 作品详情的上一级是媒体库：用户是「在库里点了一张海报」
+             * 进来的，退出去该回到库里继续挑。
              */
-            is Screen.Library -> { goAccounts(); true }
+            is Screen.Library -> false
             is Screen.WorkDetail -> { goLibrary(); true }
             /* 开发者模式从设置页进，退回设置页。 */
             is Screen.DevMode -> { goSettings(); true }
@@ -543,6 +545,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val route = NavSnapshot.load(app)
         when (route) {
             ROUTE_ACCOUNTS -> screen = Screen.Accounts
+            ROUTE_LIBRARY -> screen = Screen.Library
             ROUTE_SETTINGS -> screen = Screen.Settings
             ROUTE_DRIVE -> screen = Screen.Drive(SourceRegistry.QUARK_ID)
             else -> when {
@@ -569,14 +572,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 ROUTE_DRIVE
             } else "$ROUTE_DRIVE_PREFIX${current.sourceId}"
             /*
-             * 媒体库和作品详情**不持久化** —— 落盘成空串等于
-             * 「下次启动回搜索页」，那是合理的降级。
+             * 媒体库**要持久化**：它已经是根 Tab（海报墙），
+             * 进程被回收后再打开，最自然的就是回到海报墙接着挑片。
              *
-             * 想恢复成媒体库得存两个路由常量，但它们的意义不大：
-             * 进程被回收后再打开，用户多半是想接着看片，
-             * 而不是回到一张海报墙。
+             * 作品详情不持久化 —— 它带一整个 Work 对象，落盘要序列化，
+             * 收益不抵成本；降级回媒体库即可。
              */
-            is Screen.Library -> ""
+            is Screen.Library -> ROUTE_LIBRARY
             is Screen.WorkDetail -> ""
             // 开发者模式是临时诊断页，重启没必要回来
             is Screen.DevMode -> ""
@@ -689,6 +691,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         /** 路由哨兵：上次停在「我的网盘」账号总览（底部 Tab）。 */
         const val ROUTE_ACCOUNTS = "__accounts__"
+
+        /** 路由哨兵：上次停在「媒体库」海报墙（底部 Tab）。 */
+        const val ROUTE_LIBRARY = "__library__"
 
         /** 路由哨兵：上次停在「设置」（底部 Tab）。 */
         const val ROUTE_SETTINGS = "__settings__"

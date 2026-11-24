@@ -275,7 +275,7 @@ fun FolderPickerSheet(
                 Box(
                     modifier = Modifier
                         .weight(2f)
-                        .background(colors.accent, RoundedCornerShape(10.dp))
+                        .background(colors.accentSolid, RoundedCornerShape(10.dp))
                         .clickable(enabled = !loading && error == null) {
                             onPick(currentFid, pathLabel)
                         }

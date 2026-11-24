@@ -1,0 +1,62 @@
+{
+  "tweaks": [
+    {
+      "id": "theme",
+      "label": "配色",
+      "attr": "data-theme",
+      "options": [
+        { "label": "墨青", "value": "teal" },
+        { "label": "靛蓝", "value": "indigo" },
+        { "label": "暖白", "value": "warm" },
+        { "label": "柔紫", "value": "violet" },
+        { "label": "深色", "value": "dark" },
+        { "label": "跟随系统", "value": "system" }
+      ],
+      "value": "teal",
+      "note": "含四套浅色、夜间深色与跟随系统（对齐 Theme.kt ThemeMode）"
+    },
+    {
+      "id": "hero",
+      "label": "头图比例",
+      "attr": "data-hero",
+      "options": [
+        { "label": "沉浸", "value": "immersive" },
+        { "label": "宽银幕", "value": "wide" },
+        { "label": "方正", "value": "square" }
+      ],
+      "value": "immersive",
+      "note": "沉浸 = 16:11（默认），宽银幕 = 16:9，方正 = 1:1"
+    },
+    {
+      "id": "edge",
+      "label": "边距",
+      "attr": "data-edge",
+      "options": [
+        { "label": "都留白", "value": "gutter" },
+        { "label": "都贴边", "value": "bleed" }
+      ],
+      "value": "gutter",
+      "note": "留白 = Hero 和海报都退 16px；贴边 = 都顶到屏幕边缘，Hero 去圆角做满幅"
+    },
+    {
+      "id": "radius",
+      "label": "圆角",
+      "var": "--radius-md",
+      "min": 4,
+      "max": 22,
+      "step": 1,
+      "unit": "px",
+      "value": 12
+    },
+    {
+      "id": "gutter",
+      "label": "左右留白",
+      "var": "--gutter",
+      "min": 12,
+      "max": 24,
+      "step": 2,
+      "unit": "px",
+      "value": 16
+    }
+  ]
+}

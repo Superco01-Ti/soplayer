@@ -35,6 +35,47 @@ class WebData(
 ) {
 
     /**
+     * 外部源列表（WebDAV / SMB）。
+     *
+     * 网盘页的「存储源」区要列出夸克之外的源。夸克本身不在这里 ——
+     * 它是内置的、永远在，单独由 [account] 描述。
+     */
+    fun sources(): String = runCatching {
+        val store = ExternalSourceStore(viewModel.getApplication())
+        JSONObject().apply {
+            put("ok", true)
+            put("items", JSONArray().also { arr ->
+                store.all().forEach { a ->
+                    arr.put(JSONObject().apply {
+                        put("id", a.id)
+                        put("kind", a.kind.name.lowercase())
+                        put("displayName", a.displayName)
+                        put("baseUrl", a.baseUrl)
+                        put("enabled", a.enabled)
+                    })
+                }
+            })
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * TMDB 图片的完整地址。
+     *
+     * 页面拿到的是 `posterPath`（形如 `/abc.jpg`），要拼成完整 URL 才能当
+     * `background-image`。尺寸按设计稿需要分两档：
+     * 海报窄图 w342、详情页大图 w780。
+     */
+    fun imageUrl(path: String, size: String): String {
+        if (path.isBlank()) return ""
+        val s = when (size) {
+            "big" -> "w780"
+            "backdrop" -> "w1280"
+            else -> "w342"
+        }
+        return "https://image.tmdb.org/t/p/$s${if (path.startsWith("/")) path else "/$path"}"
+    }
+
+    /**
      * 媒体库聚合结果。
      *
      * 构建方式照 `MediaLibraryPage` 的真实用法：
@@ -123,10 +164,114 @@ class WebData(
         }.toString()
     }.getOrElse { err(it) }
 
+    /**
+     * 把目录条目包成列表响应的 JSON。
+     *
+     * 真正的 API 调用在 [WebBridge.listDir] 那边的协程里做 ——
+     * 列目录是网络往返 + 挂起函数，而这层是同步的纯数据转换。
+     */
+    fun dirJson(fid: String, sourceId: String, entries: List<DriveEntry>): String =
+        JSONObject().apply {
+            put("ok", true)
+            put("fid", fid)
+            put("sourceId", sourceId)
+            put("entries", JSONArray().also { arr ->
+                entries.forEach { e -> arr.put(e.toJson()) }
+            })
+        }.toString()
+
+    /**
+     * 首页 hero「继续观看」。
+     *
+     * ## 怎么算出来的
+     *
+     * 没有专门的「最近观看」表，所以从现有数据推导：
+     *   1. 遍历媒体库里所有作品的每一集，读 `PlaybackProgress` 的进度
+     *   2. 挑「有进度、没看完」里最靠后的一集
+     *   3. 一部都没看过时退回媒体库第一部剧集（让 hero 有内容，不是空白）
+     *
+     * ## 为什么不用「最近修改时间」
+     *
+     * `PlaybackProgress` 只存了 position/duration，没有时间戳。
+     * 加时间戳要改它的存储格式（老用户的记录会读不出来），
+     * 而这里的目的只是「给个接着看的入口」，按集号倒序挑一集就够用了。
+     * 真要精确的「上次看到」，等以后给进度表加时间戳再做。
+     */
+    fun hero(): String = runCatching {
+        val scrape = viewModel.scrape
+        val cat = scrape.library.buildCatalog(
+            bindings = scrape.store.allSeries(),
+            files = scrape.store.allFiles(),
+        )
+        val app: android.content.Context = viewModel.getApplication()
+        val all = cat.tvShows + cat.movies + cat.variety
+        if (all.isEmpty()) {
+            return@runCatching JSONObject().apply { put("ok", false) }.toString()
+        }
+
+        // 找出进度最多的那一集
+        var bestWork: MediaLibrary.Work? = null
+        var bestPos = 0L
+        var bestDur = 0L
+        var bestEp = 0
+
+        for (w in all) {
+            for (se in w.seasonGroups()) {
+                for (ep in se.seasons.flatMap { it.episodes }) {
+                    for (v in ep.variants) {
+                        val pos = PlaybackProgress.positionOf(app, v.fileFid)
+                        if (pos <= 0) continue
+                        val dur = PlaybackProgress.durationOf(app, v.fileFid)
+                        if (dur > 0 && PlaybackProgress.isFinished(app, v.fileFid)) continue
+                        if (pos > bestPos) {
+                            bestPos = pos
+                            bestDur = dur
+                            bestEp = ep.episode
+                            bestWork = w
+                        }
+                    }
+                }
+            }
+        }
+
+        // 一部都没看过 → 用第一部剧集兜底（hero 不至于空）
+        val work = bestWork ?: cat.tvShows.firstOrNull() ?: all.first()
+        JSONObject().apply {
+            put("ok", true)
+            put("tmdbId", work.tmdbId)
+            put("title", work.meta.title)
+            put("originalTitle", work.meta.originalTitle)
+            put("backdropPath", work.meta.backdropPath ?: work.meta.posterPath ?: "")
+            put("year", work.meta.year ?: 0)
+            put("episodeCount", work.meta.episodeCount ?: 0)
+            put("voteAverage", work.meta.voteAverage)
+            put("overview", work.meta.overview)
+            put("resumeEpisode", bestEp)
+            put("positionMs", bestPos)
+            put("durationMs", bestDur)
+            put("hasProgress", bestWork != null)
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /** 列目录失败的响应。 */
+    fun dirError(message: String): String = JSONObject().apply {
+        put("ok", false)
+        put("error", message)
+    }.toString()
+
     private fun err(t: Throwable): String = JSONObject().apply {
         put("ok", false)
         put("error", t.message ?: t::class.java.simpleName)
     }.toString()
+}
+
+/** 目录条目 → JSON。字段名对齐 `drive-files.html` 里用到的那些。 */
+private fun DriveEntry.toJson(): JSONObject = JSONObject().apply {
+    put("fid", fid)
+    put("name", name)
+    put("isDir", isDir)
+    put("size", size)
+    put("updatedAt", updatedAt)
 }
 
 /* ------------------------------------------------------------------ */

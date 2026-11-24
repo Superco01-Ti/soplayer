@@ -210,6 +210,14 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
      */
     remember(store) { registry.nicknameOf = { store.nickname } }
 
+    /*
+     * Web 页面的数据供给。
+     *
+     * 整个 AppRoot 生命周期只建一份 —— 里面的 catalog 构建会读
+     * ScrapeStore 的内存缓存，每次重组新建一份等于把缓存全丢掉。
+     */
+    val webData = remember(viewModel) { WebData(viewModel) }
+
     val scope = rememberCoroutineScope()
 
     var busyText by remember { mutableStateOf<String?>(null) }
@@ -665,7 +673,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                 WebUiHost(
                     startPage = current.webPageName(),
                     bridge = WebBridge(),
-                    data = WebData(viewModel),
+                    data = webData,
                     onPlay = { fid, name ->
                         scope.launch {
                             playVideo(
@@ -674,6 +682,28 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                                 displayName = name.ifBlank { null },
                                 origin = PlayOrigin.FromLibrary(null),
                             )
+                        }
+                    },
+                    /*
+                     * 列目录：页面点进某个文件夹时调，原生拉真实列表再推回去。
+                     *
+                     * 夸克走 `quark.listDrive`；外部源（WebDAV/SMB）走各自的
+                     * `listDir`。两者都是挂起函数，所以在 IO 协程里跑，
+                     * 结果交给 `deliver`（会切回主线程推给 WebView）。
+                     */
+                    onListDir = { fid, sourceId, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val json = try {
+                                val entries = if (sourceId == SourceRegistry.QUARK_ID) {
+                                    quark.listDrive(store.cookie, fid)
+                                } else {
+                                    registry.get(sourceId)?.listDir(fid) ?: emptyList()
+                                }
+                                webData.dirJson(fid, sourceId, entries)
+                            } catch (e: Exception) {
+                                webData.dirError(e.message ?: "列目录失败")
+                            }
+                            deliver(json)
                         }
                     },
                 )

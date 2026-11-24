@@ -47,6 +47,12 @@ fun WebUiHost(
     data: WebData? = null,
     /** 点播放时回调（fid, 显示名）。原生侧接 LibVLC 播放页。 */
     onPlay: (String, String) -> Unit = { _, _ -> },
+    /**
+     * 列目录（fid, sourceId, 回填）。原生在协程里跑完后调「回填」，
+     * 把 JSON 交回来，这里负责推给页面的 `window.__onDir`。
+     */
+    onListDir: (fid: String, sourceId: String, deliver: (String) -> Unit) -> Unit =
+        { _, _, deliver -> deliver("{}") },
     onPageChanged: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -138,8 +144,27 @@ fun WebUiHost(
             onWork = { id -> data?.work(id) ?: "{}" },
             onAccount = { data?.account() ?: "{}" },
             onOthers = { data?.others() ?: "{}" },
+            onSources = { data?.sources() ?: "{}" },
+            onImageUrl = { p, s -> data?.imageUrl(p, s) ?: "" },
+            onHero = { data?.hero() ?: "{}" },
             onPlay = { fid, name ->
                 mainHandler.post { if (fid.isNotBlank()) onPlay(fid, name) }
+            },
+            onListDir = { fid, sourceId ->
+                /*
+                 * 原生在协程里跑完 → 把 JSON 推给页面的 window.__onDir。
+                 *
+                 * deliver 可能在任意线程被调，必须切回主线程才能碰 WebView。
+                 */
+                onListDir(fid, sourceId) { json ->
+                    mainHandler.post {
+                        val arg = jsString(json)
+                        webRef.value?.evaluateJavascript(
+                            "window.__onDir && window.__onDir($arg);",
+                            null,
+                        )
+                    }
+                }
             },
         )
     }
@@ -197,17 +222,21 @@ fun WebUiHost(
                         request: WebResourceRequest?,
                     ): WebResourceResponse? {
                         /*
-                         * 白名单：只放行本 App 的 assets。
-                         * 设计稿里有 <a href="https://…"> 之类的外链时，
-                         * 不让它在 WebView 里跑（应该交给系统浏览器，
-                         * 由 shouldOverrideUrlLoading 处理）。
+                         * 白名单：
+                         *   · 本 App 的 assets（页面、样式、图标）
+                         *   · TMDB 的图片 CDN（海报、剧照）
+                         *   · data:（内联图标）
+                         *
+                         * 为什么要放 TMDB 图片：设计稿里海报是渐变色块占位，
+                         * 真实数据接入后必须显示真海报，而海报是 TMDB 的 CDN。
+                         * 只放行 `image.tmdb.org` 这一个域，页面脚本仍然不能
+                         * 任意联网（其余请求一律返回空）。
                          */
                         val url = request?.url?.toString().orEmpty()
-                        return if (url.startsWith(ASSET_BASE) || url.startsWith("data:")) {
-                            null // 交给默认处理（读 assets）
-                        } else {
-                            WebResourceResponse("text/plain", "utf-8", null)
-                        }
+                        val allowed = url.startsWith(ASSET_BASE) ||
+                            url.startsWith("data:") ||
+                            url.startsWith("https://image.tmdb.org/")
+                        return if (allowed) null else WebResourceResponse("text/plain", "utf-8", null)
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
@@ -299,6 +328,65 @@ private fun injectRuntimeCss(view: WebView) {
            给顶栏让出高度，否则标题被时间和信号图标压住。 */
         .page-head, .subhead, .searchbar-wrap {
           margin-top: env(safe-area-inset-top, 24px) !important;
+        }
+        /*
+         * 真实剧照压字：加深设计稿已有的 `--media-mask`。
+         *
+         * ## 为什么是改变量，不是加新遮罩
+         *
+         * 设计稿里 `.hero-img::after { background: var(--media-mask) }`
+         * **本来就有**遮罩，只是按深色占位图调的（底部 .76 / 中段 .30）。
+         * 接了 TMDB 真图之后画面亮得多，那个浓度不够，白字读不清。
+         *
+         * 早先我另加了一层 `.hero::after` —— 那是错的：同一位置叠两层遮罩，
+         * 调一层看不出效果，还会把 `.hero-badge` 的绝对定位搅乱
+         * （角标被挤进正常流，跑到标题左上角）。正确做法是调原来那个变量。
+         */
+        /*
+         * 底部遮罩：因为文字块占了画面下半部（标题在距底 58% 处），
+         * 遮罩的暗部必须覆盖到那一层，不能等到很靠底才变暗。
+         */
+        :root {
+          --media-mask: linear-gradient(
+            to top,
+            rgba(0,0,0,.94) 0%,
+            rgba(0,0,0,.86) 28%,
+            rgba(0,0,0,.70) 46%,
+            rgba(0,0,0,.40) 62%,
+            rgba(0,0,0,.12) 78%,
+            transparent 94%
+          ) !important;
+        }
+        /*
+         * 文字投影：遮罩之外的第二道保险。
+         *
+         * 有些剧照是纯白棚拍（比如《谷雨》），光把遮罩压到 .78
+         * 仍然压不住白底上的白字；再压下去画面就全黑了，
+         * 失去放海报的意义。投影只加在字上、不牺牲画面，是最划算的一手。
+         */
+        .hero-kicker, .hero-body h2, .hero-body h1, .hero-meta,
+        .poster-hero .hero-info h1, .poster-hero .hero-meta {
+          text-shadow: 0 1px 3px rgba(0,0,0,.72), 0 2px 10px rgba(0,0,0,.55);
+        }
+        /*
+         * 层级：文字在遮罩之上。
+         *
+         * ## 只给 z-index，绝不碰 position（踩过坑）
+         *
+         * 设计稿里 `.hero-body` 是 `position:absolute; bottom:0` ——
+         * 文字贴着画面底部。早先为了「把文字提到遮罩之上」顺手写了
+         * `position: relative`，直接把 absolute 覆盖掉：
+         * 文字块从底部弹回顶部，正好压在剧照最亮的区域（《谷雨》那张
+         * 白棚拍上几乎读不出来）。
+         *
+         * 定位元素本身就能参与 z-index 排序，不需要 position 也能提层级 ——
+         * 只写 z-index 就够了。
+         */
+        .hero-body {
+          z-index: 2;
+        }
+        .hero-badge {
+          z-index: 3;
         }
     """.trimIndent()
     val js = "(function(){" +
@@ -451,6 +539,463 @@ private fun injectNavTracker(view: WebView) {
                 }
               } catch (e) {}
             }
+
+            /* ---------- 海报卡渲染（home / all-* / other） ----------
+             *
+             * 设计稿的卡片是写死的。这里用真实数据重建，**复用同样的 class**
+             * （.gcard/.poster/.badge/.t/.s），所以样式一点没变。
+             *
+             * 三种去处：
+             *   · 有 tmdbId → detail.html?work=<id>（详情页据此拉数据）
+             *   · 「其他」视频 → 直接播（没有 TMDB 元信息）
+             */
+            function posterCard(w, cls){
+              var a = document.createElement('a');
+              a.className = (cls || 'gcard');
+              a.href = 'detail.html?work=' + w.tmdbId;
+              var p = document.createElement('div');
+              p.className = 'poster';
+              var img = AndroidBridge.imageUrl(w.posterPath || '', 'small');
+              if (img) {
+                p.style.backgroundImage = 'url("' + img + '")';
+                p.style.backgroundSize = 'cover';
+                p.style.backgroundPosition = 'center';
+              } else {
+                // 没海报时保留设计稿的渐变色块，不至于空白
+                p.style.background = 'linear-gradient(160deg,#3A1A4A,#1A0B22)';
+              }
+              if (w.sourceCount > 1) {
+                var b1 = document.createElement('span');
+                b1.className = 'badge badge-accent';
+                b1.textContent = w.sourceCount + '\u7248';
+                p.appendChild(b1);
+              }
+              if (w.voteAverage > 0) {
+                var b2 = document.createElement('span');
+                b2.className = 'badge badge-score';
+                b2.textContent = w.voteAverage.toFixed(1);
+                p.appendChild(b2);
+              }
+              a.appendChild(p);
+
+              var t = document.createElement('div');
+              t.className = 't';
+              t.textContent = w.title;
+              a.appendChild(t);
+
+              var s = document.createElement('div');
+              s.className = 's';
+              var bits = [];
+              if (w.year) bits.push(w.year);
+              if (w.episodeCount > 0) bits.push(w.episodeCount + ' \u96c6');
+              else if (w.isMovie) bits.push('\u7535\u5f71');
+              s.textContent = bits.join(' \u00b7 ');
+              a.appendChild(s);
+              return a;
+            }
+
+            /*
+             * 定位 .rail 轨道。
+             *
+             * 设计稿的结构是 `<section class="rail"><header>剧集 <span>14</span>
+             * …</header><div class="rail-scroll"><a class="mini">…`。
+             * 早期版本按 `.rail-head`/`h2` 找标题，对不上真实 DOM ——
+             * 现在直接遍历 section.rail，用它的文本开头匹配。
+             */
+            function railByLabel(label){
+              var rails = qa('section.rail');
+              for (var i = 0; i < rails.length; i++) {
+                var head = rails[i].querySelector('.rail-head, .rail-title, h2, header') || rails[i];
+                var txt = (head.textContent || '').trim();
+                if (txt.indexOf(label) === 0 || txt.indexOf(label) >= 0) return rails[i];
+              }
+              return null;
+            }
+
+            function fillRailSection(section, works){
+              if (!section || !works || !works.length) return;
+              /*
+               * 卡片容器。
+               *
+               * 设计稿结构：`section.rail > header + div.rail-scroll > a.mini*`。
+               * 真实 DOM 里可能没有 .rail-scroll（直接挂在 section 下），
+               * 所以先试容器，再退回 section 本身。
+               */
+              var box = section.querySelector('.rail-scroll, .scroll-x, .rail-body') || section;
+              /*
+               * 找第一个卡片，用它定位「卡片所在的那一层父节点」。
+               *
+               * 关键点：必须**清空那一层的所有卡片**再追加，
+               * 否则真实数据会接在设计稿的假卡片后面（剧集变成 14 假 + 14 真）。
+               * 早先版本只删了 parentNode === 自己的，漏掉了嵌套情况。
+               */
+              var firstCard = box.querySelector('a.mini, a.gcard, .mini, .gcard');
+              if (!firstCard) return;
+              var parent = firstCard.parentNode;
+              [].slice.call(parent.children).forEach(function(n){
+                if (n.matches && n.matches('a.mini, a.gcard, .mini, .gcard')) {
+                  parent.removeChild(n);
+                }
+              });
+              works.forEach(function(w){ parent.appendChild(posterCard(w, 'mini')); });
+              /*
+               * 顺带把轨道标题上的计数改对（设计稿写死「剧集 14」）。
+               */
+              var cnt = section.querySelector('.rail-head .n, .rail-title .n, header .n, .count');
+              if (cnt) cnt.textContent = works.length;
+            }
+
+            var isHome = /home\.html/.test(location.pathname);
+            if (isHome) {
+              try {
+                var c2 = JSON.parse(AndroidBridge.catalog());
+                if (c2 && c2.ok) {
+                  fillRailSection(railByLabel('\u5267\u96c6'), c2.tvShows);
+                  fillRailSection(railByLabel('\u7535\u5f71'), c2.movies);
+                  fillRailSection(railByLabel('\u7efc\u827a'), c2.variety);
+                  fillRailSection(railByLabel('\u5176\u4ed6'), c2.others);
+                }
+              } catch (e) {}
+
+              /*
+               * hero 主视觉「继续观看」。
+               *
+               * 设计稿里这块写死了《伟大的长征》第 14 集。真实数据由
+               * 原生 `hero()` 算：挑有播放进度且没看完的那一集，
+               * 一部都没看过时退回第一部剧集。
+               */
+              try {
+                var h = JSON.parse(AndroidBridge.hero());
+                if (h && h.ok) {
+                  var hero = q('.hero');
+                  if (hero) {
+                    // 背景大图
+                    var bgUrl = AndroidBridge.imageUrl(h.backdropPath || '', 'backdrop');
+                    if (bgUrl) {
+                      var img = q('.hero-img', hero);
+                      if (img) {
+                        img.style.backgroundImage = 'url("' + bgUrl + '")';
+                        img.style.backgroundSize = 'cover';
+                        img.style.backgroundPosition = 'center';
+                      }
+                    }
+                    /*
+                     * 标题选择器要覆盖设计稿的真实结构。
+                     *
+                     * 设计稿里是 `<div class="hero-body"><div class="hero-kicker">…</div>
+                     * <h2>伟大的长征</h2><div class="hero-meta">…` ——
+                     * 标题是**裸 h2，没有 class**。早先只找 `.hero-title, h1`，
+                     * 匹配不到，于是 hero 图换成了《谷雨》，标题还留着
+                     * 《伟大的长征》—— 同屏两个片名，最刺眼的那种不一致。
+                     */
+                    var titleEl = hero.querySelector('.hero-title, .hero-body h2, .hero-body h1, h2, h1');
+                    if (titleEl) titleEl.textContent = h.title;
+                    var kicker = q('.hero-kicker', hero);
+                    if (kicker) {
+                      kicker.textContent = h.hasProgress
+                        ? ('\u4e0a\u6b21\u770b\u5230 ' + Math.round(h.positionMs / 60000) + ' \u5206\u949f\u524d')
+                        : '\u8fd8\u6ca1\u5f00\u59cb\u770b';
+                    }
+                    // meta 行：2026 · 全 30 集 · 看到 E20 · 还剩 10 集
+                    var meta = hero.querySelector('.hero-meta');
+                    if (meta) {
+                      var bits = [];
+                      if (h.year) bits.push(String(h.year));
+                      if (h.episodeCount > 0) bits.push('\u5168 ' + h.episodeCount + ' \u96c6');
+                      if (h.hasProgress && h.resumeEpisode > 0) {
+                        bits.push('\u770b\u5230 E' + h.resumeEpisode);
+                        if (h.episodeCount > h.resumeEpisode) {
+                          bits.push('\u8fd8\u5269 ' + (h.episodeCount - h.resumeEpisode) + ' \u96c6');
+                        }
+                      }
+                      meta.textContent = bits.join(' \u00b7 ');
+                    }
+                    // 角标「第 N 集 / 总数」
+                    var badge = q('.hero-badge', hero);
+                    if (badge && h.resumeEpisode > 0 && h.episodeCount > 0) {
+                      badge.textContent = '\u7b2c ' + h.resumeEpisode + ' \u96c6 / ' + h.episodeCount;
+                    }
+                    // 进度条
+                    if (h.durationMs > 0 && h.positionMs > 0) {
+                      var fill = q('.hero-progress i, .progress-line i', hero);
+                      if (fill) {
+                        fill.style.width = Math.min(100, h.positionMs / h.durationMs * 100) + '%';
+                      }
+                    }
+                    // 播放按钮接到真实作品
+                    var cta = q('.hero-cta', hero);
+                    if (cta) {
+                      cta.href = 'detail.html?work=' + h.tmdbId;
+                    }
+                  }
+                }
+              } catch (e) {}
+            }
+
+            /* ---------- 「全部」网格页（all-tv / all-movie / all-variety） ---------- */
+            var isAll = /all-(tv|movie|variety)\.html/.test(location.pathname);
+            if (isAll) {
+              try {
+                var c3 = JSON.parse(AndroidBridge.catalog());
+                if (c3 && c3.ok) {
+                  var pick = /all-tv/.test(location.pathname) ? c3.tvShows
+                           : /all-movie/.test(location.pathname) ? c3.movies
+                           : c3.variety;
+                  var grid = q('.grid');
+                  if (grid && pick && pick.length) {
+                    grid.innerHTML = '';
+                    pick.forEach(function(w){ grid.appendChild(posterCard(w, 'gcard')); });
+                  }
+                }
+              } catch (e) {}
+            }
+
+            /* ---------- 「其他」分页 ---------- */
+            if (/other\.html/.test(location.pathname)) {
+              try {
+                var c4 = JSON.parse(AndroidBridge.others());
+                if (c4 && c4.ok) {
+                  var g2 = q('.grid');
+                  if (g2 && c4.items && c4.items.length) {
+                    g2.innerHTML = '';
+                    c4.items.forEach(function(w){ g2.appendChild(posterCard(w, 'gcard')); });
+                  }
+                }
+              } catch (e) {}
+            }
+
+            /* ---------- 目录浏览（drive-files.html） ----------
+             *
+             * ## 为什么用回调而不是同步返回
+             *
+             * 列目录要打网盘 API（挂起 + 网络往返）。桥方法同步，
+             * 在里面阻塞会把 JS 线程钉死。所以原生跑完协程后
+             * 调 `window.__onDir(json)`。
+             *
+             * ## 渲染策略
+             *
+             * 保留设计稿的 `.grp`（分组标题）和整体骨架，只重建
+             * 文件夹/视频条目 —— 类的名字、结构完全照设计稿，
+             * 样式一点都不动。
+             */
+            window.__onDir = function(json){
+              var data;
+              try { data = JSON.parse(json); } catch (e) { return; }
+              if (!data || !data.ok) return;
+
+              var host = q('[data-dir-host]') || q('.dir-content') || q('.scroll');
+              if (!host) return;
+
+              // 清掉设计稿的骨架内容
+              host.innerHTML = '';
+
+              var dirs = data.entries.filter(function(e){ return e.isDir; });
+              var files = data.entries.filter(function(e){ return !e.isDir; });
+
+              function fmtSize(b){
+                if (!b || b <= 0) return '';
+                var gb = b / 1073741824;
+                if (gb >= 1) return gb.toFixed(gb >= 10 ? 1 : 2) + ' GB';
+                return (b / 1048576).toFixed(0) + ' MB';
+              }
+
+              if (dirs.length) {
+                var g = document.createElement('div');
+                g.className = 'grp';
+                g.innerHTML = '\u6587\u4ef6\u5939 <span class="n">' + dirs.length + '</span>';
+                host.appendChild(g);
+
+                dirs.forEach(function(e){
+                  var a = document.createElement('a');
+                  a.className = 'folder';
+                  a.href = 'drive-files.html?fid=' + encodeURIComponent(e.fid);
+                  a.innerHTML =
+                    '<div class="ico"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" ' +
+                    'stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
+                    '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>' +
+                    '</svg></div>' +
+                    '<div class="body"><div class="name"></div><div class="meta"></div></div>' +
+                    '<svg class="arrow" width="17" height="17" viewBox="0 0 24 24" fill="none" ' +
+                    'stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">' +
+                    '<path d="m9 6 6 6-6 6"/></svg>';
+                  q('.name', a).textContent = e.name;
+                  q('.meta', a).textContent = '\u76ee\u5f55';
+                  host.appendChild(a);
+                });
+              }
+
+              if (files.length) {
+                var g2 = document.createElement('div');
+                g2.className = 'grp';
+                g2.innerHTML = '\u6587\u4ef6 <span class="n">' + files.length + '</span>';
+                host.appendChild(g2);
+
+                files.forEach(function(e){
+                  var a = document.createElement('a');
+                  a.className = 'vid';
+                  /*
+                   * 播放入口：交给原生 LibVLC。
+                   * 不用 href="#play" —— 那是设计稿的假链接。
+                   */
+                  a.href = 'javascript:void(0)';
+                  a.addEventListener('click', function(ev){
+                    ev.preventDefault();
+                    try { AndroidBridge.play(e.fid, e.name); } catch (err) {}
+                  });
+                  a.innerHTML =
+                    '<div class="thumb"><div class="play"><i></i></div></div>' +
+                    '<div class="body"><div class="name"></div><div class="meta"></div></div>';
+                  q('.name', a).textContent = e.name;
+                  q('.meta', a).textContent = fmtSize(e.size);
+                  host.appendChild(a);
+                });
+              }
+            };
+
+            /*
+             * 目录页启动时拉根目录。
+             *
+             * fid 从 URL 取（`?fid=xxx`），没有就是根 "0"。
+             * sourceId 从 `?src=` 取，默认夸克。
+             */
+            if (/drive-files\.html/.test(location.pathname)) {
+              var params = new URLSearchParams(location.search);
+              var fid = params.get('fid') || '0';
+              var src = params.get('src') || 'quark';
+              try { AndroidBridge.listDir(fid, src); } catch (e) {}
+            }
+
+            /* ================= 作品详情（detail.html） =================
+             *
+             * 从 URL 的 `?work=<tmdbId>` 取作品，渲染真实标题/简介/海报/季集。
+             * 没带参数（比如直接点设计稿的静态链接进来）时不做任何事，
+             * 保留设计稿的样子 —— 那种情况是设计预览。
+             */
+            if (/detail\.html/.test(location.pathname)) {
+              var dp = new URLSearchParams(location.search);
+              var wid = dp.get('work');
+              if (wid) {
+                try {
+                  var d = JSON.parse(AndroidBridge.workDetail(parseInt(wid, 10)));
+                  if (d && d.ok && d.work) {
+                    var w = d.work;
+
+                    // 背景大图
+                    var bd = AndroidBridge.imageUrl(w.backdropPath || w.posterPath || '', 'backdrop');
+                    if (bd) {
+                      var heroImg = q('.backdrop-img, .hero-img, .poster-hero');
+                      if (heroImg) {
+                        heroImg.style.backgroundImage = 'url("' + bd + '")';
+                        heroImg.style.backgroundSize = 'cover';
+                        heroImg.style.backgroundPosition = 'center';
+                      }
+                    }
+
+                    // 标题 / 原名 / 年份 / 评分
+                    var hTitle = q('.hero-info h1, .title-main, h1');
+                    if (hTitle) hTitle.textContent = w.title;
+
+                    var orig = q('.title-orig, .original-title');
+                    if (orig) orig.textContent = w.originalTitle || '';
+
+                    var yr = q('.title-year, .year');
+                    if (yr && w.year) yr.textContent = String(w.year);
+
+                    var score = q('.rate .num, .vote, .score');
+                    if (score && w.voteAverage > 0) {
+                      score.textContent = w.voteAverage.toFixed(1);
+                    }
+
+                    // meta 行（类型 · 集数 · 来源数）
+                    var dMeta = q('.hero-meta, .meta-line');
+                    if (dMeta) {
+                      var mbits = [];
+                      if (w.isMovie) mbits.push('\u7535\u5f71');
+                      else if (w.isTv) mbits.push('\u5267\u96c6');
+                      if (w.episodeCount > 0) mbits.push('\u5168 ' + w.episodeCount + ' \u96c6');
+                      if (w.sourceCount > 0) mbits.push(w.sourceCount + ' \u4e2a\u6765\u6e90');
+                      dMeta.textContent = mbits.join(' \u00b7 ');
+                    }
+
+                    // 简介
+                    var syn = q('.synopsis, .overview, .intro');
+                    if (syn && w.overview) syn.textContent = w.overview;
+
+                    /*
+                     * 播放入口：接真实的「播第一集」。
+                     *
+                     * 详情页的主按钮在设计稿里是 `#play`。这里换成
+                     * 调原生 —— 取该作品第一个源的第一个文件。
+                     * 真正的「选集播放」等选集列表接完再做。
+                     */
+                    var playBtn = q('.btn-play, .hero-cta');
+                    if (playBtn) {
+                      playBtn.href = 'javascript:void(0)';
+                      playBtn.addEventListener('click', function(ev){
+                        ev.preventDefault();
+                        try {
+                          var first = w.sources && w.sources[0];
+                          if (first && first.dirFid) {
+                            AndroidBridge.play(first.dirFid, w.title);
+                          }
+                        } catch (err) {}
+                      });
+                    }
+                  }
+                } catch (e) {}
+              }
+            }
+
+            /* ================= 假数据清洗 =================
+             *
+             * 设计稿里还有一批写死的东西，接真实数据后它们会「露馅」：
+             * 点了没反应、或者显示的是别人的片名。这里统一清掉。
+             *
+             * 原则：**能接真数据的接真数据，接不了的隐去**，
+             * 绝不保留一个看起来能点、点下去什么都不发生的假控件。
+             */
+            (function cleanFakes(){
+              /*
+               * 1. 所有还指向 `#play` / `#e1` / `#p2` 这类锚点的链接。
+               *
+               *    它们是设计稿的占位交互。真实播放入口由数据渲染时
+               *    绑到 AndroidBridge.play，这些残留的锚点在真实数据
+               *    渲染后已经不该存在；万一还在，就让它们变成不可点，
+               *    而不是点了没反应。
+               */
+              qa('a[href^="#"]').forEach(function(a){
+                var href = a.getAttribute('href') || '';
+                if (href === '#' ) return;
+                /*
+                 * 纯锚点用于页内滚动（如目录页的 `#here`），
+                 * 这类保留 —— 只清「看起来像资源 id」的那些。
+                 */
+                if (/^#(play|e\d+|p\d+|ep\d+)$/i.test(href)) {
+                  a.removeAttribute('href');
+                  a.style.cursor = 'default';
+                  a.setAttribute('aria-disabled', 'true');
+                }
+              });
+
+              /*
+               * 2. 「其他」分页：设计稿有 12 张假卡片，
+               *    真实数据的数量由 catalog 决定。如果真实数据为空，
+               *    这里不做事（下面是空态处理）。
+               */
+
+              /*
+               * 3. 空态：真实数据为空时，把「N 部作品」这类计数清零，
+               *    避免 0 部作品却写着 25。
+               */
+              var statNums = qa('.stats .stat .n');
+              if (statNums.length) {
+                var allZero = statNums.every(function(n){ return n.textContent === '0'; });
+                if (allZero) {
+                  var host = q('.stats');
+                  if (host) host.style.display = 'none';
+                }
+              }
+            })();
           })();
 
           document.addEventListener('click', function(e){
@@ -550,8 +1095,16 @@ class WebBridge(
     private val onWork: (Int) -> String = { "{}" },
     private val onAccount: () -> String = { "{}" },
     private val onOthers: () -> String = { "{}" },
+    /** 外部源列表。 */
+    private val onSources: () -> String = { "{}" },
+    /** TMDB 图片地址拼装。 */
+    private val onImageUrl: (String, String) -> String = { _, _ -> "" },
+    /** 首页 hero「继续观看」。 */
+    private val onHero: () -> String = { "{}" },
     /** 播放：fid + 显示名。原生侧负责取地址、找字幕、开播放页。 */
     private val onPlay: (String, String) -> Unit = { _, _ -> },
+    /** 列目录：目录 fid + 资源源 id。结果通过页面的 window.__onDir 回调。 */
+    private val onListDir: (String, String) -> Unit = { _, _ -> },
 ) {
     /** 页面报上来的导航深度：0 = 在某个 Tab 根页，>0 = 进了子页。 */
     @Volatile
@@ -593,15 +1146,47 @@ class WebBridge(
     @android.webkit.JavascriptInterface
     fun others(): String = onOthers()
 
+    /** 外部源列表（WebDAV / SMB）。 */
+    @android.webkit.JavascriptInterface
+    fun sources(): String = onSources()
+
+    /** TMDB 图片地址：path（/abc.jpg）+ size（small|big|backdrop）。 */
+    @android.webkit.JavascriptInterface
+    fun imageUrl(path: String, size: String): String = onImageUrl(path, size)
+
+    /** 首页 hero「继续观看」：从播放进度推出来的那一集。 */
+    @android.webkit.JavascriptInterface
+    fun hero(): String = onHero()
+
+    /**
+     * 列目录（**异步**）。
+     *
+     * ## 为什么这个不是同步返回
+     *
+     * 列目录要打网盘 API，是挂起函数 + 网络往返。JS 桥的方法是同步的，
+     * 在这里阻塞会把 WebView 的 JS 线程钉死（整个页面卡死）。
+     * 所以协议是：原生在协程里跑完，再回调页面上的 `window.__onDir(json)`。
+     *
+     * 页面侧用法：
+     * ```js
+     * window.__onDir = function(json){ render(JSON.parse(json)); };
+     * AndroidBridge.listDir('0', 'quark');
+     * ```
+     *
+     * @param fid 目录 id，"0" 是根
+     * @param sourceId 资源源（quark / webdav:1 / smb:1…）
+     */
+    @android.webkit.JavascriptInterface
+    fun listDir(fid: String, sourceId: String) {
+        onListDir(fid, sourceId)
+    }
+
     /**
      * 播放某个文件。
      *
-     * 页面里的 `<a href="#play">` 全部接到这里 —— 换成真实 `fid` 调它，
-     * 原生侧走 `playVideo`（取地址 + 找字幕 + 打开 LibVLC 播放页）。
+     * 页面里的 `<a href="#play">` 换成真实 `fid` 后调它，
+     * 原生侧走 `playVideo`（取地址 + 找字幕 + 打开 LibVLC）。
      * 播放页是原生的，WebView 只负责发起。
-     *
-     * @param fid 网盘文件 id
-     * @param name 显示名（可为空，原生会用文件名兜底）
      */
     @android.webkit.JavascriptInterface
     fun play(fid: String, name: String) = onPlay(fid, name)

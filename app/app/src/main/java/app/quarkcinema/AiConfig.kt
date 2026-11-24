@@ -35,6 +35,21 @@ class AiConfig(context: Context) {
      * 当前供应商。
      *
      * 读：优先取存下来的名字；没有（旧版本）就按 baseUrl 反推。
+     *
+     * ## 反推时绝不能调用 [baseUrl]（真机闪退）
+     *
+     * `baseUrl` 的 getter 会调 `readIsolated` → `currentProvider`，
+     * 如果这里再调 `baseUrl` 就形成无限递归：
+     *
+     * ```
+     * currentProvider → baseUrl → readIsolated → currentProvider → …
+     * ```
+     *
+     * 旧用户没存过 `current_provider` 时必然走到这条分支 ——
+     * 真机表现是点「设置」立刻栈溢出闪退。
+     *
+     * 正确做法：直接读**原始 prefs** 里的旧 `base_url` 字符串，
+     * 绕开所有 getter。
      */
     var currentProvider: Provider
         get() {
@@ -42,7 +57,9 @@ class AiConfig(context: Context) {
             if (saved.isNotBlank()) {
                 Provider.entries.firstOrNull { it.name == saved }?.let { return it }
             }
-            return detectProvider(baseUrl)
+            // 直接读原始值，不走 baseUrl getter（那条路会递归回来）
+            val rawBaseUrl = prefs.getString(KEY_BASE_URL, "").orEmpty()
+            return detectProvider(rawBaseUrl)
         }
         set(v) = prefs.edit { putString(KEY_CURRENT_PROVIDER, v.name) }
 

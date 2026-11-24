@@ -668,6 +668,49 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         savingText = null
     }
 
+    /**
+     * 待转存的上下文：转存页（save.html）要靠它显示「转存什么到哪」。
+     *
+     * ## 为什么放在 ViewModel 而不是页面参数
+     *
+     * WebView 的页面之间靠 URL 跳转，没法传对象。而转存上下文
+     * （文件名、大小、来源分享）跨页要活到用户选完文件夹 ——
+     * 必须是进程内状态，不能跟着某一次 setContent 走。
+     *
+     * ## 何时清
+     *
+     * 转存成功/取消后清空。留着会让下一次转存显示上一次的文件名。
+     */
+    var pendingSave by mutableStateOf<PendingSave?>(null)
+
+    /** 待转存条目。 */
+    data class PendingSave(
+        /** 要转存的文件/文件夹名（显示用）。 */
+        val entryName: String,
+        /** 大小（字节），0 表示未知。 */
+        val sizeBytes: Long,
+        /** 来源说明，例如「来自夸克云搜索」/「来自分享」。 */
+        val originLabel: String,
+        /** 分享链接（有的话），转存时要用。 */
+        val shareUrl: String = "",
+        /** 原始 fidToken（分享内文件的转存凭证）。 */
+        val fidToken: String = "",
+    )
+
+    fun beginSave(
+        entryName: String,
+        sizeBytes: Long = 0,
+        originLabel: String = "",
+        shareUrl: String = "",
+        fidToken: String = "",
+    ) {
+        pendingSave = PendingSave(entryName, sizeBytes, originLabel, shareUrl, fidToken)
+    }
+
+    fun clearSave() {
+        pendingSave = null
+    }
+
     private companion object {
         /**
          * 分享解析结果的缓存时长。

@@ -700,6 +700,16 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     startPage = current.webPageName(),
                     bridge = WebBridge(),
                     data = webData,
+                    onLoadSeason = { tmdbId, season, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val json = try {
+                                webData.loadSeason(tmdbId, season)
+                            } catch (e: Exception) {
+                                webData.dirError(e.message ?: "拉取集信息失败")
+                            }
+                            deliver(json)
+                        }
+                    },
                     onPlay = { fid, name ->
                         scope.launch {
                             playVideo(
@@ -740,8 +750,17 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                      * 所以复用同一套底层（SearchCache + searchPhases），
                      * 只把出口换成 deliver。
                      */
-                    onSearch = { keyword, deliver ->
+                    onSaveFolders = { fid, deliver ->
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val json = try {
+                                webData.saveFolders(fid)
+                            } catch (e: Exception) {
+                                webData.dirError(e.message ?: "读取文件夹失败")
+                            }
+                            deliver(json)
+                        }
+                    },
+                    onSearch = { keyword, deliver ->                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                             val json = try {
                                 val hits = searchForWeb(keyword)
                                 webData.searchJson(keyword, hits)

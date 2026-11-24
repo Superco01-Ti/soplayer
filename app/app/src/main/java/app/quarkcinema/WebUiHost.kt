@@ -59,6 +59,19 @@ fun WebUiHost(
      */
     onSearch: (keyword: String, deliver: (String) -> Unit) -> Unit =
         { _, deliver -> deliver("{}") },
+    /**
+     * 转存目标文件夹（fid, 回填）。原生跑完 `quark.listAll` 后
+     * 推给页面的 `window.__onSaveDirs`。
+     */
+    onSaveFolders: (fid: String, deliver: (String) -> Unit) -> Unit =
+        { _, deliver -> deliver("{}") },
+    /**
+     * 拉某季单集命名 + 剧照（tmdbId, season, 回填）。
+     * 原生跑完（先查 EpisodeInfoStore 缓存，未命中走 TMDB）后
+     * 推给页面的 `window.__onSeasonEpisodes`。
+     */
+    onLoadSeason: (tmdbId: Int, season: Int, deliver: (String) -> Unit) -> Unit =
+        { _, _, deliver -> deliver("{}") },
     onPageChanged: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -156,6 +169,34 @@ fun WebUiHost(
             onSettings = { data?.settings() ?: "{}" },
             onClearCache = { runCatching { PlayCache.clear(context) }.getOrDefault(0L) },
             onDev = { data?.dev() ?: "{}" },
+            onCrumbs = { data?.crumbs() ?: "{}" },
+            onSaveContext = { data?.saveContext() ?: "{}" },
+            onSaveFoldersRequest = { fid ->
+                /*
+                 * deliver 在这里注入 —— 「怎么把结果推回页面」是
+                 * WebView 层的责任，桥接方法不该知道 window.__onSaveDirs。
+                 */
+                onSaveFolders(fid) { json ->
+                    mainHandler.post {
+                        val arg = jsString(json)
+                        webRef.value?.evaluateJavascript(
+                            "window.__onSaveDirs && window.__onSaveDirs($arg);",
+                            null,
+                        )
+                    }
+                }
+            },
+            onLoadSeasonRequest = { tmdbId, season ->
+                onLoadSeason(tmdbId, season) { json ->
+                    mainHandler.post {
+                        val arg = jsString(json)
+                        webRef.value?.evaluateJavascript(
+                            "window.__onSeasonEpisodes && window.__onSeasonEpisodes($arg);",
+                            null,
+                        )
+                    }
+                }
+            },
             onPlay = { fid, name ->
                 mainHandler.post { if (fid.isNotBlank()) onPlay(fid, name) }
             },
@@ -940,6 +981,74 @@ private fun injectNavTracker(view: WebView) {
               try { data = JSON.parse(json); } catch (e) { return; }
               if (!data || !data.ok) return;
 
+              /*
+               * ============ 面包屑（真实路径） ============
+               *
+               * 设计稿把面包屑写死成「我的网盘 › 影视 › 伟大的长征 › 4K HDR」，
+               * 并默认勾上 `#qv-show` 那档 —— 于是真机上一进根目录，
+               * 顶上就显示这部用户根本没有的片子当「当前目录」。
+               *
+               * 这里直接按真实 crumbs 重建，并切到 root 档
+               * （root 档会按设计稿规则隐藏面包屑容器，副标题另写）。
+               */
+              try {
+                var cr = JSON.parse(AndroidBridge.crumbs());
+                var rootRadio = document.getElementById('qv-root');
+                if (rootRadio) rootRadio.checked = true;
+                var otherRadios = ['qv-movies', 'qv-show', 'qv-sub'];
+                otherRadios.forEach(function(id){
+                  var r = document.getElementById(id);
+                  if (r) r.checked = false;
+                });
+
+                var cLine = q('.crumbs-line');
+                var cWrap = q('.crumbs');
+                var items = (cr && cr.ok && cr.items) ? cr.items : [];
+                if (cLine) {
+                  cLine.innerHTML = '';
+                  if (items.length > 1) {
+                    /*
+                     * 有层级 → 显示「我的网盘 › 影视 › 当前目录」。
+                     * 第一项（根）永远显示；最后一项是当前目录，不可点。
+                     */
+                    items.forEach(function(it, idx){
+                      if (idx > 0) {
+                        var sep = document.createElement('span');
+                        sep.className = 'sep';
+                        sep.textContent = '\u203a';
+                        cLine.appendChild(sep);
+                      }
+                      var span = document.createElement('span');
+                      if (idx === items.length - 1) {
+                        span.className = 'cur';
+                        span.textContent = it.name;
+                      } else {
+                        span.textContent = it.name;
+                      }
+                      cLine.appendChild(span);
+                    });
+                  }
+                }
+                /*
+                 * 当前目录名（副标题区）。
+                 * 设计稿写死「伟大的长征」，换成真实当前目录名。
+                 */
+                var curName = items.length ? items[items.length - 1].name : '\u6211\u7684\u7f51\u76d8';
+                var subName = q('.src-sub');
+                if (subName) {
+                  /*
+                   * `.src-sub` 里有「夸克网盘 · 零一」这样的源标识，
+                   * 结构是「源 · 昵称」。只替换掉那段假目录名，保留源标识。
+                   */
+                  var acc2 = null;
+                  try { acc2 = JSON.parse(AndroidBridge.account()); } catch (e2) {}
+                  var label = (acc2 && acc2.ok && acc2.nickname
+                    ? '\u5938\u514b\u7f51\u76d8 \u00b7 ' + acc2.nickname
+                    : '\u5938\u514b\u7f51\u76d8');
+                  subName.textContent = label;
+                }
+              } catch (e) {}
+
               var host = q('[data-dir-host]') || q('.dir-content') || q('.scroll');
               if (!host) return;
 
@@ -1121,6 +1230,84 @@ private fun injectNavTracker(view: WebView) {
                       w.isMovie ? 'movie' : (w.isVariety ? 'variety' : 'tv')
                     );
 
+                    /*
+                     * ============ 演职员（真实 TMDB credits） ============
+                     *
+                     * ## 数据是真的，别再当成假数据删
+                     *
+                     * `Meta.cast` 来自 TMDB `append_to_response=credits`
+                     * （见 TmdbClient.parseCast），已落盘在绑定缓存里。
+                     * 结构：id / name / character / avatarUrl。
+                     *
+                     * 设计稿那个「演职员 26」是写死的数字，真实人数以
+                     * cast 数组长度为准；一个都没有时才隐藏整块。
+                     */
+                    var cast = w.cast || [];
+                    /*
+                     * 设计稿的真实结构（别猜，抄它）：
+                     *
+                     *   <div class="sec"><h2>演职员</h2><span class="n">26</span></div>
+                     *   <div class="cast"><div class="p">…</div>…</div>
+                     *
+                     * 标题块和列表是**兄弟节点**，`.cast` 不在 `.sec` 里面。
+                     * 早先我在 `.sec` 内部找 `.cast`，永远找不到，
+                     * 于是设计稿那 5 个假演员（黄旼炫 / 李宗贤…）一直留在页面上。
+                     */
+                    var castHead = null;
+                    var secs = qa('.sec');
+                    for (var si2 = 0; si2 < secs.length; si2++) {
+                      var hh = secs[si2].querySelector('h2');
+                      if (hh && (hh.textContent || '').indexOf('\u6f14\u804c\u5458') >= 0) {
+                        castHead = secs[si2];
+                        break;
+                      }
+                    }
+                    var castList = q('.cast');
+
+                    if (castHead) {
+                      if (!cast.length) {
+                        /*
+                         * 真的没有演职员数据（老缓存 / TMDB 没返回）。
+                         * 标题块和列表一起隐藏，不留「演职员 26」这种假数字。
+                         */
+                        castHead.style.display = 'none';
+                        if (castList) castList.style.display = 'none';
+                      } else {
+                        castHead.style.display = '';
+                        var cCount = castHead.querySelector('.n');
+                        if (cCount) cCount.textContent = String(cast.length);
+
+                        if (castList) {
+                          castList.style.display = '';
+                          castList.innerHTML = '';
+                          cast.forEach(function(p){
+                            var a = document.createElement('a');
+                            a.className = 'p';
+                            a.href = 'javascript:void(0)';
+                            a.innerHTML =
+                              '<div class="face"><i></i></div>' +
+                              '<div class="nm"></div>' +
+                              '<div class="ch"></div>';
+                            var face = q('.face i', a);
+                            if (p.avatarUrl) {
+                              face.style.backgroundImage = 'url("' + p.avatarUrl + '")';
+                              face.style.backgroundSize = 'cover';
+                              face.style.backgroundPosition = 'center';
+                            } else if (face) {
+                              // 没头像 → 名字首字，不留一个空渐变圆
+                              face.textContent = (p.name || '?').charAt(0);
+                              face.style.cssText = 'display:flex;align-items:center;' +
+                                'justify-content:center;font-size:20px;color:var(--text-dim);';
+                            }
+                            q('.nm', a).textContent = p.name || '';
+                            /* 设计稿的角色带「饰 」前缀，保持一致 */
+                            q('.ch', a).textContent = p.character ? '\u9970 ' + p.character : '';
+                            castList.appendChild(a);
+                          });
+                        }
+                      }
+                    }
+
                     var providers = d.providers || [];
                     if (providers.length) {
                       // 取第一个源的第一季做默认展示
@@ -1184,9 +1371,29 @@ private fun injectNavTracker(view: WebView) {
                         }
                       }
 
-                      // 集数标题上的计数也改对
+                      // 集数标题上的计数：用**真实文件数**，不是 TMDB 集名数
                       var cntEl = q('.section-eps .n, .ep-count');
                       if (cntEl) cntEl.textContent = String(eps.length);
+
+                      /*
+                       * ============ 拉真实集名 + 单集剧照 ============
+                       *
+                       * ## 为什么这里要再拉一次
+                       *
+                       * `EpisodeGroup.title` / `stillPath` 在绑定表里是空的 ——
+                       * 落盘时故意不存（几百集 × 标题会让绑定文件涨到几 MB），
+                       * 设计上就是「详情页打开时按季异步补」。
+                       *
+                       * 所以上面渲染出来的是「第 N 集」+ 无剧照，**不是数据没有**。
+                       * 这里按真实季号去补，拿回来重绘一遍。
+                       *
+                       * 记下当前季号，回调里对得上才重绘（防止切作品时串数据）。
+                       */
+                      window.__curTmdbId__ = w.tmdbId;
+                      var seasonNo = (sg.seasons && sg.seasons[0] && sg.seasons[0].season != null)
+                        ? sg.seasons[0].season : 1;
+                      window.__curSeason__ = seasonNo;
+                      try { AndroidBridge.loadSeason(w.tmdbId, seasonNo); } catch (e3) {}
                     }
                   }
                 } catch (e) {}
@@ -1736,6 +1943,160 @@ private fun injectNavTracker(view: WebView) {
               } catch (e) {}
             }
 
+            /* ================= 转存页（save.html） =================
+             *
+             * 设计稿整页写死：「伟大的长征 2026 全60集 4K 珍藏版」
+             * 「128.5 GB · 来自夸克云搜索」「剧集 24 个文件夹」
+             * 「电影 38 个文件」「纪录片」。
+             *
+             * 真机上转存任何东西都显示这部片子 —— 这就是最典型的
+             * 「假数据让人以为功能坏了」。全部换成真实上下文。
+             */
+            if (/save\.html/.test(location.pathname)) {
+              try {
+                var sc = JSON.parse(AndroidBridge.saveContext());
+                if (sc && sc.ok) {
+                  if (!sc.hasPending) {
+                    /*
+                     * 没有待转存上下文（用户直接打开这页）：
+                     * 清掉假文件卡，提示从搜索结果进入。
+                     */
+                    var card0 = q('.file-card, .file-head, .txt');
+                    var wrap0 = card0 ? (card0.closest('.file-card') || card0.parentNode) : null;
+                    if (wrap0) {
+                      emptyState(wrap0, '\u8fd8\u6ca1\u9009\u8981\u8f6c\u5b58\u7684\u4e1c\u897f\n\u4ece\u641c\u7d22\u7ed3\u679c\u6216\u7f51\u76d8\u91cc\u9009\u4e00\u4e2a');
+                    }
+                  } else {
+                    var tEl = q('.txt .t');
+                    if (tEl) tEl.textContent = sc.entryName;
+                    var sEl = q('.txt .s');
+                    if (sEl) {
+                      var sizeTxt = sc.sizeBytes > 0
+                        ? (sc.sizeBytes >= 1073741824
+                            ? (sc.sizeBytes / 1073741824).toFixed(1) + ' GB'
+                            : (sc.sizeBytes / 1048576).toFixed(0) + ' MB')
+                        : '';
+                      sEl.textContent = (sizeTxt ? sizeTxt + ' \u00b7 ' : '') +
+                        (sc.originLabel || '');
+                    }
+                  }
+                }
+
+                /*
+                 * 文件夹列表：真实 quark.listAll（只列目录）。
+                 * 设计稿那三个假文件夹（剧集/电影/纪录片）会被整块替换。
+                 */
+                try { AndroidBridge.saveFolders('0'); } catch (e2) {}
+              } catch (e) {}
+            }
+
+            /*
+             * 转存目标文件夹回调。
+             *
+             * 和 FolderPickerSheet 同一个 API（quark.listAll），
+             * 只列目录、按名字排序 —— 两个入口看到同一份目录。
+             */
+            window.__onSaveDirs = function(json){
+              var d;
+              try { d = JSON.parse(json); } catch (e) { return; }
+              if (!d || !d.ok) return;
+              var box = q('.folders');
+              if (!box) return;
+              box.innerHTML = '';
+              var items = d.items || [];
+              if (!items.length) {
+                emptyState(box, '\u8fd9\u4e2a\u76ee\u5f55\u4e0b\u6ca1\u6709\u5b50\u6587\u4ef6\u5939');
+                return;
+              }
+              items.forEach(function(it){
+                var lab = document.createElement('label');
+                lab.className = 'folder';
+                lab.innerHTML =
+                  '<div class="ico">' +
+                  '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+                  'stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
+                  '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>' +
+                  '</svg></div>' +
+                  '<div class="body"><div class="name"></div><div class="meta"></div></div>' +
+                  '<svg class="arrow" width="17" height="17" viewBox="0 0 24 24" fill="none" ' +
+                  'stroke="currentColor" stroke-width="2.1" stroke-linecap="round" ' +
+                  'stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
+                q('.name', lab).textContent = it.name;
+                /*
+                 * 子项数只在网盘真的给了才显示 ——
+                 * 不编「24 个文件夹」这种数字。
+                 */
+                q('.meta', lab).textContent = it.itemCount > 0
+                  ? (it.itemCount + ' \u4e2a\u5b50\u9879')
+                  : '\u76ee\u5f55';
+                /* 点进去继续浏览下一层 */
+                lab.addEventListener('click', function(ev){
+                  ev.preventDefault();
+                  try { AndroidBridge.saveFolders(it.fid); } catch (e) {}
+                });
+                box.appendChild(lab);
+              });
+            };
+
+            /*
+             * ============ 集名 + 单集剧照回调 ============
+             *
+             * 原生补完（缓存或 TMDB）推回来，给选集行换：
+             *   · 集名   → `.t`
+             *   · 剧照   → `.still` 的 background-image
+             *
+             * 只改已有的行、不重建 —— 重建会丢掉用户刚才点的位置和滚动。
+             */
+            window.__onSeasonEpisodes = function(json){
+              var d;
+              try { d = JSON.parse(json); } catch (e) { return; }
+              if (!d || !d.ok) return;
+              /*
+               * 对得上才改：用户可能在等待期间切到了别的作品。
+               */
+              if (d.tmdbId !== window.__curTmdbId__) return;
+
+              var byNum = {};
+              (d.episodes || []).forEach(function(e){ byNum[e.number] = e; });
+
+              var stateCls = document.documentElement.getAttribute('data-state') === 'variety'
+                ? 'variety-only' : 'tv-only';
+              var list = q('.ep-list.' + stateCls) || q('.ep-list');
+              if (!list) return;
+
+              [].slice.call(list.querySelectorAll('.ep-row')).forEach(function(row){
+                var numEl = row.querySelector('.badge-num');
+                if (!numEl) return;
+                var n = parseInt(numEl.textContent, 10);
+                var info = byNum[n];
+                if (!info) return;
+
+                /* 集名：真实名字优先，没有就保留「第 N 集」 */
+                var t = row.querySelector('.t');
+                if (t && info.name) t.textContent = info.name;
+
+                /* 单集剧照 */
+                if (info.stillUrl) {
+                  var still = row.querySelector('.still');
+                  if (still) {
+                    still.style.backgroundImage = 'url("' + info.stillUrl + '")';
+                    still.style.backgroundSize = 'cover';
+                    still.style.backgroundPosition = 'center';
+                    /*
+                     * 集号角标要有底衬才读得清 —— 剧照是亮的时
+                     * 白字会糊。用半透明黑底，跟设计稿的角标风格一致。
+                     */
+                    if (numEl) {
+                      numEl.style.background = 'rgba(0,0,0,.62)';
+                      numEl.style.color = '#fff';
+                      numEl.style.borderRadius = '4px';
+                      numEl.style.padding = '1px 5px';
+                    }
+                  }
+                }
+              });
+            };
+
             /* ================= 假数据清洗 =================
              *
              * 设计稿里还有一批写死的东西，接真实数据后它们会「露馅」：
@@ -1913,6 +2274,14 @@ class WebBridge(
     private val onClearCache: () -> Long = { 0L },
     /** 开发者模式数据。 */
     private val onDev: () -> String = { "{}" },
+    /** 面包屑。 */
+    private val onCrumbs: () -> String = { "{}" },
+    /** 转存页上下文。 */
+    private val onSaveContext: () -> String = { "{}" },
+    /** 转存目标文件夹（fid）。由 WebUiHost 注入 deliver 后推给页面。 */
+    private val onSaveFoldersRequest: (String) -> Unit = { },
+    /** 拉某季单集信息（tmdbId, season）。由 WebUiHost 注入 deliver 后推给页面。 */
+    private val onLoadSeasonRequest: (Int, Int) -> Unit = { _, _ -> },
     /** 播放：fid + 显示名。原生侧负责取地址、找字幕、开播放页。 */
     private val onPlay: (String, String) -> Unit = { _, _ -> },
     /** 列目录：目录 fid + 资源源 id。结果通过页面的 window.__onDir 回调。 */
@@ -1984,6 +2353,32 @@ class WebBridge(
     @android.webkit.JavascriptInterface
     fun dev(): String = onDev()
 
+    /** 当前目录面包屑（真实导航路径）。 */
+    @android.webkit.JavascriptInterface
+    fun crumbs(): String = onCrumbs()
+
+    /** 转存页上下文（转存什么）。 */
+    @android.webkit.JavascriptInterface
+    fun saveContext(): String = onSaveContext()
+
+    /**
+     * 转存目标文件夹（**异步**）。结果走 `window.__onSaveDirs(json)`。
+     * 和 FolderPickerSheet 同一个 API。
+     */
+    @android.webkit.JavascriptInterface
+    fun saveFolders(fid: String) {
+        onSaveFoldersRequest(fid)
+    }
+
+    /**
+     * 拉某一季的单集命名 + 剧照（**异步**）。
+     * 结果走 `window.__onSeasonEpisodes(json)`。
+     */
+    @android.webkit.JavascriptInterface
+    fun loadSeason(tmdbId: Int, season: Int) {
+        onLoadSeasonRequest(tmdbId, season)
+    }
+
     /**
      * 列目录（**异步**）。
      *
@@ -2050,4 +2445,5 @@ class WebBridge(
         const val JS_NAME = "AndroidBridge"
     }
 }
+
 

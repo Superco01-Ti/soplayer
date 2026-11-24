@@ -311,11 +311,162 @@ class WebData(
         }.toString()
     }.getOrElse { err(it) }
 
+    /**
+     * 拉某一季的单集命名 + 剧照（**异步**）。
+     *
+     * ## 为什么必须单独拉
+     *
+     * `EpisodeGroup.title` / `stillPath` 在绑定表里是**空的** ——
+     * 注释写得很清楚：「异步补（详情页打开时按季拉），不落绑定表，
+     * 几百集 × 标题会让 scrape_bindings.json 膨胀到几 MB」。
+     *
+     * 所以直接读 catalog 拿到的集名永远是 null，不是数据没有，
+     * 而是**还没补**。这里补上，流程和 `WorkDetailPage` 完全一致：
+     *
+     *   ① 先查 [EpisodeInfoStore] 缓存（磁盘，按 tmdbId+season）
+     *   ② 没命中才走 `TmdbClient.seasonEpisodes` 网络
+     *   ③ 拉到的三件套（集号/集名/剧照）写回缓存
+     *
+     * 只存三件套是有意的：整条 EpisodeInfo 序列化会让缓存涨好几倍。
+     */
+    suspend fun loadSeason(tmdbId: Int, season: Int): String = runCatching {
+        val scrap = viewModel.scrape
+        val cache = scrap.episodeInfos
+
+        // ① 缓存命中直接用
+        val cached = cache.get(tmdbId, season)
+        if (cached != null) {
+            return@runCatching JSONObject().apply {
+                put("ok", true)
+                put("tmdbId", tmdbId)
+                put("season", season)
+                put("source", "cache")
+                put("episodes", JSONArray().also { arr ->
+                    cached.forEach { e ->
+                        arr.put(JSONObject().apply {
+                            put("number", e.number)
+                            put("name", e.name)
+                            put("stillUrl", e.stillPath?.let { TmdbClient.IMG_STILL + it } ?: "")
+                        })
+                    }
+                })
+            }.toString()
+        }
+
+        // ② 走网络
+        val tmdb = scrap.tmdb
+            ?: return@runCatching JSONObject().apply {
+                put("ok", false)
+                put("error", "还没配置 TMDB 凭证")
+            }.toString()
+
+        val fresh = tmdb.seasonEpisodes(tmdbId, season)
+
+        // ③ 写回缓存（只存三件套）
+        runCatching {
+            cache.put(tmdbId, season, fresh.map { Triple(it.number, it.name, it.stillPath) })
+        }
+
+        JSONObject().apply {
+            put("ok", true)
+            put("tmdbId", tmdbId)
+            put("season", season)
+            put("source", "network")
+            put("episodes", JSONArray().also { arr ->
+                fresh.forEach { e ->
+                    arr.put(JSONObject().apply {
+                        put("number", e.number)
+                        put("name", e.name)
+                        put("stillUrl", e.stillUrl ?: "")
+                    })
+                }
+            })
+        }.toString()
+    }.getOrElse { err(it) }
+
     /** 列目录失败的响应。 */
     fun dirError(message: String): String = JSONObject().apply {
         put("ok", false)
         put("error", message)
     }.toString()
+
+    /**
+     * 转存页上下文（save.html）。
+     *
+     * ## 设计稿的问题
+     *
+     * 整页写死：「伟大的长征 2026 全60集 4K 珍藏版」「128.5 GB」
+     * 「24 个文件夹」「38 个文件」「剧集/电影/纪录片」三个假文件夹。
+     * 真机上转存任何东西都显示这部片子。
+     *
+     * ## 真实数据
+     *
+     * 文件来自 [AppViewModel.pendingSave]（用户点转存时写入），
+     * 文件夹来自真实的 `quark.listAll`（和 FolderPickerSheet 同一个 API）。
+     */
+    fun saveContext(): String = runCatching {
+        val p = viewModel.pendingSave
+        JSONObject().apply {
+            put("ok", true)
+            if (p == null) {
+                put("hasPending", false)
+            } else {
+                put("hasPending", true)
+                put("entryName", p.entryName)
+                put("sizeBytes", p.sizeBytes)
+                put("originLabel", p.originLabel)
+            }
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * 转存目标：真实的网盘文件夹列表（只列目录）。
+     *
+     * 和 `FolderPickerSheet` 用同一个 API（`quark.listAll`），
+     * 所以两个入口看到的是同一份目录。
+     */
+    suspend fun saveFolders(fid: String): String = runCatching {
+        val store = CookieStore(viewModel.getApplication())
+        val all = QuarkApi().listAll(store.cookie, fid)
+        JSONObject().apply {
+            put("ok", true)
+            put("fid", fid)
+            put("items", JSONArray().also { arr ->
+                all.filter { it.isDir }.sortedBy { it.name.lowercase() }.forEach { e ->
+                    arr.put(JSONObject().apply {
+                        put("fid", e.fid)
+                        put("name", e.name)
+                        put("itemCount", e.itemCount)
+                    })
+                }
+            })
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * 当前目录的面包屑（真实导航路径）。
+     *
+     * ## 为什么要单独给
+     *
+     * 设计稿的目录页把面包屑**写死**成「我的网盘 › 影视 › 伟大的长征
+     * › 4K HDR 高码率」，靠 radio 切四档假路径（qv-root/movies/show/sub）。
+     * 真实进哪个目录、路径有几级，只有 ViewModel 的 `driveCrumbs` 知道。
+     *
+     * 每项是 (fid, 名字)：页面点某一级能跳回那一层。
+     */
+    fun crumbs(): String = runCatching {
+        JSONObject().apply {
+            put("ok", true)
+            put("items", JSONArray().also { arr ->
+                viewModel.driveCrumbs.forEach { (fid, name) ->
+                    arr.put(JSONObject().apply {
+                        put("fid", fid)
+                        put("name", name)
+                    })
+                }
+            })
+        }.toString()
+    }.getOrElse { err(it) }
 
     /**
      * 开发者模式：运行时快照 + 日志。
@@ -493,6 +644,22 @@ private fun MediaLibrary.Work.toJson(): JSONObject = JSONObject().apply {
     put("isTv", isTv)
     /* 综艺是 isTv 的子集（真人秀），详情页要靠它切 variety 那套布局 */
     put("isVariety", isVariety)
+    /*
+     * 演职员（头像 + 名字 + 角色）。
+     *
+     * 来自 `Meta.cast`（TMDB `append_to_response=credits` 已解析并落盘）。
+     * 头像用 TMDB 的 w185，够横滑小圆用；没有头像时页面回落成首字。
+     */
+    put("cast", JSONArray().also { arr ->
+        meta.cast.forEach { c ->
+            arr.put(JSONObject().apply {
+                put("id", c.id)
+                put("name", c.name)
+                put("character", c.character)
+                put("avatarUrl", c.avatarUrl ?: "")
+            })
+        }
+    })
     /* 设计稿卡片右上角「N 版」= 资源条数 */
     put("sourceCount", sources.size)
     put("sources", JSONArray().also { arr ->

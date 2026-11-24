@@ -127,6 +127,92 @@ class MediaLibrary(
          */
         val cast: List<TmdbClient.CastInfo> = emptyList(),
     ) {
+        companion object {
+            /*
+             * ========================================================
+             * Meta 字段登记表 —— **唯一定义「缓存里该有哪些键」的地方**
+             * ========================================================
+             *
+             * ## 为什么要有这张表（真机两次踩坑）
+             *
+             * 早先「旧缓存是否过期」是手写的一条 `||` 链：
+             *
+             * ```kotlin
+             * if (!o.has("isVariety") ||
+             *     !o.has("galleryPaths") ||
+             *     !o.has("cast")) continue
+             * ```
+             *
+             * 每次给 Meta 加字段，都得记得往这条链里补一条。
+             * 忘一次就出事 —— 而且是**静默**的：
+             *
+             * ```
+             * 老缓存缺 cast → 校验通过 → 载入 → cast 是空列表
+             *               → 详情页演职员区整块不显示
+             *               → 而且缓存"看似有效"，180 天 TTL 内不会重拉
+             * ```
+             *
+             * 踩过的两次：
+             * · 缺 `isVariety` → 综艺永远混在剧集里
+             * · 缺 `galleryPaths` / `cast` → 头图永远 1 张、演职员永远空
+             *
+             * ## 现在怎么防止再忘
+             *
+             * 两个清单 + 一条反射测试（`MetaFieldRegistryTest`）：
+             * 它遍历 [Meta] 的所有字段，任何一个没登记就**测试变红**。
+             *
+             * 所以加字段时忘不掉 —— 编译能过，但测试会拦住你，
+             * 并强迫你回答「这个字段是必须的还是可选的」。
+             *
+             * ## 两个清单的区别
+             *
+             * | 清单 | 含义 | 缺了怎么办 |
+             * |---|---|---|
+             * | [REQUIRED]  | 后加的能力字段，缺了功能直接消失 | 当缓存过期，重拉 |
+             * | [OPTIONAL]  | 有明确默认值语义，缺了照样能用 | 用默认值 |
+             *
+             * 注意别乱往 REQUIRED 里加：每加一个，升级时所有老缓存
+             * 都会失效并重拉一遍（25 部左右，有并发，可接受但不是免费）。
+             */
+
+            /**
+             * 必须存在的键。缺任何一个 → 这份缓存当作过期，不载入。
+             *
+             * 只放「后加的、缺了界面功能会消失」的字段。
+             */
+            val REQUIRED = listOf(
+                "isVariety",     // 综艺分类
+                "galleryPaths",  // 多图头图
+                "cast",          // 演职员
+            )
+
+            /**
+             * 可缺失的键（有默认值语义）。
+             *
+             * 从第一版就存在的字段都在这儿 —— 它们不可能缺，
+             * 列出来只是为了满足「字段必须有归属」这条规则。
+             */
+            val OPTIONAL = listOf(
+                "tmdbId",
+                "mediaType",
+                "title",
+                "originalTitle",
+                "overview",
+                "posterPath",
+                "backdropPath",
+                "year",
+                "voteAverage",
+                "episodeCount",
+                "seasonCount",
+                "cachedAt",
+                "manualCategory",
+            )
+
+            /** 这份 JSON 够不够新（缺必需键就当过期）。 */
+            fun isCacheComplete(o: JSONObject): Boolean =
+                REQUIRED.all { o.has(it) }
+        }
+
         /*
          * 尺寸常量统一从 TmdbClient 拿 —— 两处各写一份 w500 时
          * 改了一处忘了另一处，头图明明改了 w1280 这里还是糊的。
@@ -882,25 +968,19 @@ class MediaLibrary(
                 /*
                  * 旧缓存缺字段 → 当过期，不载入。
                  *
-                 * 不这么做的话，新增的字段对老缓存全部失效：
-                 * 读出来是默认值（false / 空列表），界面永远看不到
-                 * 新能力 —— 而且缓存"看似有效"，180 天 TTL 内
-                 * 永远不会被重拉。
+                 * 判据收在 [Meta.isCacheComplete]，字段清单只在
+                 * `Meta.REQUIRED` 维护一份 —— 这里不再手写 `||` 链。
                  *
-                 * 踩过两次的坑：
-                 * · 缺 isVariety → 综艺永远留在剧集里
-                 *   （真机《你好，星期六》type=Reality 却分不出来）
-                 * · 缺 galleryPaths → 头图永远 1 张、演职员永远空
+                 * 为什么必须校验：不这么做的话，新增字段对老缓存全部失效，
+                 * 读出来是默认值（false / 空列表），界面永远看不到新能力。
+                 * 而且缓存"看似有效"，180 天 TTL 内永远不会被重拉。
                  *
-                 * cast 也单独判：早期版本可能只写了 galleryPaths
-                 * 没写 cast，那种"半新"的缓存同样得重拉。
+                 * 踩过两次：缺 isVariety → 综艺混在剧集里；
+                 * 缺 galleryPaths / cast → 头图只有 1 张、演职员永远空。
                  *
                  * 代价是首次升级重拉一遍详情（25 部左右，有并发，可接受）。
                  */
-                if (!o.has("isVariety") ||
-                    !o.has("galleryPaths") ||
-                    !o.has("cast")
-                ) continue
+                if (!Meta.isCacheComplete(o)) continue
                 metaCache[id] = Meta(
                     tmdbId = id,
                     mediaType = o.optInt("mediaType", 3),

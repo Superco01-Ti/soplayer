@@ -488,6 +488,8 @@ private fun ThemeOption(
     onClick: () -> Unit,
 ) {
     val colors = LocalAppColors.current
+    // 这一套自己的配色（不是当前生效的）—— 用来画小色样
+    val preview = mode.colors
 
     Row(
         modifier = Modifier
@@ -496,6 +498,32 @@ private fun ThemeOption(
             .padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        /*
+         * 色板小样（Master 挑主题要看这个）。
+         *
+         * 三个点：底色 / 卡片色 / 强调色。
+         * 不画这三个的话，设置页只剩一串文字，来回切才能对比 ——
+         * 挑主题这件事上「并排看」比「切着看」效率高得多。
+         */
+        Row(
+            modifier = Modifier
+                .background(preview.surface, RoundedCornerShape(8.dp))
+                .padding(horizontal = 5.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Box(
+                Modifier.size(9.dp).background(preview.bg, RoundedCornerShape(2.dp)),
+            )
+            Box(
+                Modifier.size(9.dp).background(preview.accent, RoundedCornerShape(2.dp)),
+            )
+            Box(
+                Modifier.size(9.dp).background(preview.surfaceHigh, RoundedCornerShape(2.dp)),
+            )
+        }
+
+        Spacer(Modifier.width(11.dp))
+
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 mode.label,

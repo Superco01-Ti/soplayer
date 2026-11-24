@@ -318,6 +318,115 @@ class WebData(
     }.toString()
 
     /**
+     * 开发者模式：运行时快照 + 日志。
+     *
+     * ## 全部来自真实存储
+     *
+     * 设计稿 dev.html 预置了 6 条日志（`smb://nas.local/guest`、
+     * `deepseek-chat`、`prefetch hit ratio=94.`）—— 全是编的。
+     * 真实数据在 [DevMode] / [DevLog]：
+     *   · 索引节点数、目录数、媒体文件数、索引文件大小
+     *   · 上次同步距今多久、走的是全量还是增量
+     *   · 绑定表条数、文件大小
+     *   · 运行时日志（环形缓冲，最多 200 行）
+     *
+     * ## 采集是纯本地读
+     *
+     * `RuntimeSnapshot.capture` 只读本地文件与内存，不发网络 ——
+     * 用户可能反复点刷新，诊断动作不能有副作用。
+     */
+    fun dev(): String = runCatching {
+        val ctx: android.content.Context = viewModel.getApplication()
+        val snap = RuntimeSnapshot.capture(ctx, viewModel.scrape)
+        JSONObject().apply {
+            put("ok", true)
+            put("snapshot", JSONObject().apply {
+                put("indexNodes", snap.indexNodes)
+                put("indexDirs", snap.indexDirs)
+                put("indexMediaFiles", snap.indexMediaFiles)
+                put("indexBytes", snap.indexBytes)
+                put("lastSyncedLabel", snap.lastSyncedLabel)
+                put("seriesBindings", snap.seriesBindings)
+                put("fileBindings", snap.fileBindings)
+                put("bindingsBytes", snap.bindingsBytes)
+                put("devMode", snap.devMode)
+                put("persistLogs", snap.persistLogs)
+                put("forceFull", snap.forceFull)
+                put("forceIncremental", snap.forceIncremental)
+                put("lastSyncMode", snap.lastSyncMode)
+                put("lastSyncDetail", snap.lastSyncDetail)
+            })
+            put("logs", JSONArray().also { arr ->
+                DevLog.tail(200).forEach { arr.put(it) }
+            })
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * 设置页的全部状态。
+     *
+     * ## 每一项都对应真实存储，没有默认假值
+     *
+     * 设计稿设置页写死了「已用 128 MB · 上限 1.0 GB」「已配置 · 上次测试通过」
+     * 「SoPlayer 1.8.0」—— 全是占位。这里逐项换成真值：
+     *
+     * | 界面项 | 真实来源 |
+     * |---|---|
+     * | 版本号 | `BuildConfig.VERSION_NAME` |
+     * | 播放缓存 | `PlayCache.usedBytes` / `capacityBytes` |
+     * | TMDB 凭证 | `ScrapeConfig.authKind()`（null=未配）|
+     * | AI 功能 | `AiConfig.isReady` / `lastTestOk` / `lastTestAt` |
+     * | 云解压自动清理 | `ArchiveConfig.autoCleanOnStart` |
+     *
+     * ## 为什么把「上次测试」也带上
+     *
+     * 光有「已配置」不够 —— 用户配错了 key 也是「已配置」。
+     * `lastTestOk` 才是「真的能用」的证据。
+     */
+    fun settings(): String = runCatching {
+        val ctx: android.content.Context = viewModel.getApplication()
+        val scrapeCfg = ScrapeConfig(ctx)
+        val aiCfg = AiConfig(ctx)
+        val archiveCfg = ArchiveConfig(ctx)
+        val authKind = scrapeCfg.authKind()
+
+        JSONObject().apply {
+            put("ok", true)
+
+            put("version", BuildConfig.VERSION_NAME)
+            put("debug", BuildConfig.DEBUG)
+
+            put("cache", JSONObject().apply {
+                put("usedBytes", PlayCache.usedBytes(ctx))
+                put("capacityBytes", PlayCache.capacityBytes(ctx))
+                put("usedText", PlayCache.formatSize(PlayCache.usedBytes(ctx)))
+                put("capacityText", PlayCache.formatSize(PlayCache.capacityBytes(ctx)))
+            })
+
+            put("tmdb", JSONObject().apply {
+                put("configured", authKind != null)
+                put("kind", authKind?.name?.lowercase() ?: "")
+                put("kindLabel", authKind?.label ?: "")
+            })
+
+            put("ai", JSONObject().apply {
+                put("ready", aiCfg.isReady)
+                put("provider", aiCfg.currentProvider.name.lowercase())
+                put("protocol", aiCfg.protocol.name.lowercase())
+                put("model", aiCfg.model)
+                put("lastTestOk", aiCfg.lastTestOk)
+                put("lastTestMessage", aiCfg.lastTestMessage)
+                put("lastTestAt", aiCfg.lastTestAt)
+            })
+
+            put("archive", JSONObject().apply {
+                put("autoCleanOnStart", archiveCfg.autoCleanOnStart)
+                put("dirName", ArchiveConfig.DIR_NAME)
+            })
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
      * 搜索结果 → JSON。
      *
      * 字段对齐真实的 [SearchHit]（title / shareUrl / shareId / curated）。

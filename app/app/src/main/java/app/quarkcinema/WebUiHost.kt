@@ -153,6 +153,9 @@ fun WebUiHost(
             onSources = { data?.sources() ?: "{}" },
             onImageUrl = { p, s -> data?.imageUrl(p, s) ?: "" },
             onHero = { data?.hero() ?: "{}" },
+            onSettings = { data?.settings() ?: "{}" },
+            onClearCache = { runCatching { PlayCache.clear(context) }.getOrDefault(0L) },
+            onDev = { data?.dev() ?: "{}" },
             onPlay = { fid, name ->
                 mainHandler.post { if (fid.isNotBlank()) onPlay(fid, name) }
             },
@@ -391,6 +394,15 @@ private fun injectRuntimeCss(view: WebView) {
         /* 播放页底部控件行同理 */
         .player-bottom {
           padding-bottom: calc(8px + env(safe-area-inset-bottom, 20px)) !important;
+        }
+        /*
+         * 语义文字色：设计稿只有 `.ok-txt`（成功绿），
+         * 缺「警告/未配置」那一档。数据接真之后经常需要表达
+         * 「没配置」「测试失败」，补一个跟随主题的 warn 色。
+         */
+        .warn-txt {
+          color: var(--warning, #B45309) !important;
+          font-weight: 600;
         }
         /*
          * ============ 详情页三态互斥（补设计稿的缺口） ============
@@ -1340,6 +1352,390 @@ private fun injectNavTracker(view: WebView) {
               })();
             }
 
+            /* ================= 设置页（settings.html） =================
+             *
+             * 设计稿这几行全是占位：版本 1.8.0、缓存 128MB/1.0GB、
+             * TMDB「已配置」、AI「已配置 · 上次测试通过」、云解压「已关闭」。
+             * 全部换成真值 —— 每项都有真实存储，见 WebData.settings()。
+             */
+            if (/settings\.html/.test(location.pathname)) {
+              try {
+                var st = JSON.parse(AndroidBridge.settings());
+                if (st && st.ok) {
+
+                  /* ---- 版本号 ---- */
+                  var ver = q('.ver');
+                  if (ver && st.version) {
+                    /*
+                     * `.ver` 是「版本号<br>说明」两段。
+                     *
+                     * 不能直接 textContent = … —— 那会把 `<br>` 一起吃掉，
+                     * 两行挤成一行。这里重建：保留原来的说明文字，
+                     * 换掉版本号那一段。
+                     */
+                    var note = '';
+                    var pieces = (ver.innerHTML || '').split(/<br\s*\/?>/i);
+                    if (pieces.length > 1) {
+                      note = pieces.slice(1).join(' ');
+                    }
+                    ver.innerHTML = 'SoPlayer ' + st.version +
+                      (note ? '<br>' + note : '');
+                  }
+
+                  /* ---- 播放缓存 ---- */
+                  var cu = q('.cache-used');
+                  var ce = q('.cache-empty');
+                  var cached = st.cache && st.cache.usedBytes > 0;
+                  if (cu) {
+                    cu.textContent = cached
+                      ? ('\u5df2\u7528 ' + st.cache.usedText + ' \u00b7 \u4e0a\u9650 ' + st.cache.capacityText)
+                      : '';
+                    cu.style.display = cached ? '' : 'none';
+                  }
+                  if (ce) {
+                    ce.style.display = cached ? 'none' : '';
+                    if (!cached) ce.textContent = '\u770b\u8fc7\u7684\u7247\u6bb5\u4f1a\u7f13\u5b58\u5230\u672c\u5730\uff0c\u91cd\u770b\u79d2\u5f00';
+                  }
+                  // 没有缓存时「清空」按钮禁用
+                  var clrBtn = q('label[for="cache-clr"]');
+                  if (clrBtn && !cached) {
+                    clrBtn.style.opacity = '.4';
+                    clrBtn.style.pointerEvents = 'none';
+                  }
+
+                  /* ---- TMDB 凭证 ---- */
+                  var tmdbSum = q('.fold:has(#fd-tmdb) .sum-s') || qa('.sum-s')[0];
+                  if (tmdbSum) {
+                    if (st.tmdb && st.tmdb.configured) {
+                      /*
+                       * kindLabel 本身就带括号（「API 密钥（v3）」），
+                       * 外面**不要再套一层**，否则变成「已配置（API 密钥（v3））」。
+                       */
+                      tmdbSum.innerHTML = '<span class="ok-txt">\u5df2\u914d\u7f6e</span> \u00b7 ' +
+                        (st.tmdb.kindLabel || '');
+                    } else {
+                      tmdbSum.innerHTML = '<span class="warn-txt">\u672a\u914d\u7f6e</span> \u00b7 \u586b\u4e0a API key \u624d\u80fd\u8bc6\u522b\u5f71\u7247';
+                    }
+                  }
+
+                  /* ---- AI 功能 ---- */
+                  var folds = qa('.fold');
+                  var aiSum = null;
+                  for (var fi = 0; fi < folds.length; fi++) {
+                    if ((folds[fi].textContent || '').indexOf('AI \u529f\u80fd') >= 0) {
+                      aiSum = folds[fi].querySelector('.sum-s');
+                      break;
+                    }
+                  }
+                  if (aiSum) {
+                    if (st.ai && st.ai.ready) {
+                      var tail;
+                      if (st.ai.lastTestAt > 0) {
+                        tail = st.ai.lastTestOk
+                          ? '<span class="ok-txt">\u5df2\u914d\u7f6e \u00b7 \u4e0a\u6b21\u6d4b\u8bd5\u901a\u8fc7</span>'
+                          : '<span class="warn-txt">\u5df2\u914d\u7f6e \u00b7 \u4e0a\u6b21\u6d4b\u8bd5\u5931\u8d25</span>';
+                      } else {
+                        tail = '<span class="ok-txt">\u5df2\u914d\u7f6e</span> \u00b7 \u5c1a\u672a\u6d4b\u8bd5';
+                      }
+                      aiSum.innerHTML = '\u63a5\u5165\u81ea\u5df1\u7684\u6a21\u578b API\uff0c\u8f85\u52a9\u522e\u524a\u4e0e\u5b57\u5e55\u751f\u6210 \u00b7 ' + tail;
+                    } else {
+                      aiSum.innerHTML = '\u63a5\u5165\u81ea\u5df1\u7684\u6a21\u578b API\uff0c\u8f85\u52a9\u522e\u524a\u4e0e\u5b57\u5e55\u751f\u6210 \u00b7 <span class="warn-txt">\u672a\u914d\u7f6e</span>';
+                    }
+                  }
+
+                  /* ---- 云解压自动清理 ----
+                   *
+                   * 设计稿这行放了**两个并存的 span**：
+                   *   .sum-clean-off  「已关闭 · 仅手动清理」
+                   *   .sum-clean-on   「已开启 · 启动时按台账清理过期目录」
+                   * 它们由 fold 的 :checked 状态互斥显示。
+                   *
+                   * ## 踩过的坑
+                   *
+                   * 我先按真实值显式设了两个 span 的 display ——
+                   * 结果两个都被 CSS 的折叠规则压成 none，`.sum-s` 里
+                   * 剩下的文本节点直接暴露，显示成一串重复的半截话。
+                   *
+                   * 正确做法：**别跟设计稿的状态机较劲**，直接把两个 span
+                   * 都删掉，往 `.sum-s` 里写一段确定的文本。
+                   */
+                  var cOn = q('.sum-clean-on');
+                  var cOff = q('.sum-clean-off');
+                  if (cOn || cOff) {
+                    var host2 = (cOn || cOff).parentElement;
+                    var autoOn = !!(st.archive && st.archive.autoCleanOnStart);
+                    var dName = (st.archive && st.archive.dirName) || '';
+                    if (cOn) cOn.parentNode && cOn.parentNode.removeChild(cOn);
+                    if (cOff) cOff.parentNode && cOff.parentNode.removeChild(cOff);
+                    if (host2) {
+                      host2.textContent = autoOn
+                        ? ('\u5df2\u5f00\u542f \u00b7 \u542f\u52a8\u65f6\u6309\u53f0\u8d26\u6e05\u7406\u8fc7\u671f\u76ee\u5f55 /' + dName)
+                        : ('\u5df2\u5173\u95ed \u00b7 \u4ec5\u624b\u52a8\u6e05\u7406 /' + dName);
+                    }
+                  }
+
+                  /* ---- 开发者模式：按实际是否 debug 包显示 ---- */
+                  var eState = q('.e-state');
+                  if (eState) {
+                    eState.textContent = st.debug ? '\u53ef\u7528' : '\u4ec5\u8c03\u8bd5\u7248';
+                  }
+
+                  /* ---- 缓存清空按钮接真实操作 ---- */
+                  if (clrBtn && cached) {
+                    clrBtn.addEventListener('click', function(ev){
+                      ev.preventDefault();
+                      try { AndroidBridge.clearCache(); } catch (err) {}
+                      if (cu) cu.textContent = '\u5df2\u6e05\u7a7a';
+                      if (ce) ce.style.display = '';
+                      clrBtn.style.opacity = '.4';
+                      clrBtn.style.pointerEvents = 'none';
+                    });
+                  }
+                }
+              } catch (e) {}
+            }
+
+            /* ================= 网盘页存储源（drive.html） =================
+             *
+             * 设计稿写死了 3 个源：夸克 / 家庭 NAS / 办公室共享。
+             * 后两个是**不存在的**（IP、共享名都要么是假的要么没配）。
+             * 真实源只有：夸克（内置，登录即有）+ 用户自己配的 WebDAV/SMB。
+             *
+             * 所以这段要做两件事：
+             *   1. 删掉设计稿的两个假源
+             *   2. 按真实配置重建外层源行，并更新「N 个已接入」计数
+             */
+            if (/drive\.html/.test(location.pathname)) {
+              try {
+                var acc0 = JSON.parse(AndroidBridge.account());
+                var srcs = JSON.parse(AndroidBridge.sources());
+                var list = q('.source-list');
+                if (list) {
+                  list.innerHTML = '';
+
+                  /* 夸克是内置源：只要登录就该出现 */
+                  if (acc0 && acc0.ok && acc0.loggedIn) {
+                    var quarkRow = document.createElement('a');
+                    quarkRow.className = 'source';
+                    quarkRow.href = 'drive-files.html?fid=0&src=quark';
+                    quarkRow.innerHTML =
+                      '<div class="mark quark">\u5938</div>' +
+                      '<div class="body"><div class="name">\u5938\u514b\u7f51\u76d8</div>' +
+                      '<div class="addr"></div></div>' +
+                      '<span class="state on"><span class="dot"></span>\u5df2\u8fde\u63a5</span>' +
+                      '<svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" ' +
+                      'stroke="currentColor" stroke-width="2.1" stroke-linecap="round" ' +
+                      'stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
+                    q('.addr', quarkRow).textContent =
+                      (acc0.nickname || '\u5df2\u767b\u5f55') +
+                      (acc0.memberType ? ' \u00b7 ' + acc0.memberType : '');
+                    list.appendChild(quarkRow);
+                  }
+
+                  /* 用户自建源（WebDAV / SMB） */
+                  var items = (srcs && srcs.ok && srcs.items) ? srcs.items : [];
+                  items.forEach(function(s){
+                    var a = document.createElement('a');
+                    a.className = 'source';
+                    /*
+                     * 已启用的源直接进目录；未启用的跳连接页修复。
+                     * 别让用户点一个连不上的源还以为能看。
+                     */
+                    a.href = s.enabled
+                      ? ('drive-files.html?fid=&src=' + encodeURIComponent(s.id))
+                      : ('connect.html?state=' + (s.kind === 'smb' ? 'smb' : 'webdav'));
+
+                    var kindLabel = s.kind === 'smb' ? 'SMB' : 'WebDAV';
+                    a.innerHTML =
+                      '<div class="mark nas">' +
+                      '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+                      'stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
+                      '<rect x="2" y="3" width="20" height="6" rx="2"/>' +
+                      '<rect x="2" y="15" width="20" height="6" rx="2"/>' +
+                      '<path d="M6 6h.01M6 18h.01"/></svg></div>' +
+                      '<div class="body"><div class="name"></div><div class="addr"></div></div>' +
+                      '<span class="state ' + (s.enabled ? 'on' : 'off') + '">' +
+                      '<span class="dot"></span>' + (s.enabled ? '\u5df2\u8fde\u63a5' : '\u672a\u542f\u7528') +
+                      '</span>' +
+                      '<svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" ' +
+                      'stroke="currentColor" stroke-width="2.1" stroke-linecap="round" ' +
+                      'stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
+
+                    q('.name', a).textContent = s.displayName;
+                    q('.addr', a).textContent = kindLabel +
+                      (s.baseUrl ? ' \u00b7 ' + s.baseUrl.replace(/^https?:\/\//, '').replace(/\/$/, '') : '');
+                    list.appendChild(a);
+                  });
+
+                  /* 「N 个已接入」：只数真正可用的 */
+                  var heads = qa('.sec-head');
+                  for (var hi = 0; hi < heads.length; hi++) {
+                    if ((heads[hi].textContent || '').indexOf('\u5b58\u50a8\u6e90') >= 0) {
+                      /*
+                       * 计数写在 h2 后面那个裸 span 里（没有 class），
+                       * 所以按「文本里带『个已接入』」定位，不靠类名。
+                       */
+                      var spans = heads[hi].querySelectorAll('span');
+                      for (var si = 0; si < spans.length; si++) {
+                        if ((spans[si].textContent || '').indexOf('\u5df2\u63a5\u5165') >= 0) {
+                          var enabledCount = (acc0 && acc0.ok && acc0.loggedIn ? 1 : 0) +
+                            items.filter(function(s){ return s.enabled; }).length;
+                          spans[si].textContent = enabledCount + ' \u4e2a\u5df2\u63a5\u5165';
+                          break;
+                        }
+                      }
+                      break;
+                    }
+                  }
+
+                  /* 一个源都没有（没登录且没配）→ 显示空态 */
+                  if (!list.children.length) {
+                    emptyState(list, '\u8fd8\u6ca1\u6709\u8fde\u63a5\u4efb\u4f55\u5b58\u50a8\u6e90\n\u5148\u8fde\u4e0a\u5938\u514b\u7f51\u76d8\u6216\u5bb6\u5ead NAS');
+                  }
+                }
+              } catch (e) {}
+            }
+
+            /* ================= 开发者模式（dev.html） =================
+             *
+             * 设计稿这里是**编出来的一整套诊断数据**：
+             * 「已索引条目 1,284 条（42 目录）」「缓存 3.4 MB」「2 分钟前」
+             * 「48 部 · 264 集」「94.2%」「cursor #91840」「380 ms」
+             * 「SoPlayer 1.8.0」「Android 15 · arm64-v8a」
+             * 以及 6 条假日志。全部换成 RuntimeSnapshot + DevLog 的真值。
+             *
+             * 这是最容易骗人的一页 —— 它长得就像诊断工具，
+             * 显示的却全是假的。诊断数据假 = 排查时被带偏方向。
+             */
+            if (/dev\.html/.test(location.pathname)) {
+              try {
+                var dv = JSON.parse(AndroidBridge.dev());
+                if (dv && dv.ok && dv.snapshot) {
+                  var sn = dv.snapshot;
+
+                  function fmtBytes(b){
+                    if (!b || b <= 0) return '0 B';
+                    if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+                    if (b >= 1024) return (b / 1024).toFixed(0) + ' KB';
+                    return b + ' B';
+                  }
+
+                  /*
+                   * 每个 .kv-row 按「左侧标签」定位后改右侧值。
+                   * 不按行号硬编码 —— 设计稿改动行序时不会错位。
+                   */
+                  function setKv(label, value){
+                    var rows = qa('.kv-row');
+                    for (var i = 0; i < rows.length; i++) {
+                      var k = rows[i].querySelector('.kv-k');
+                      if (k && (k.textContent || '').trim() === label) {
+                        var v = rows[i].querySelector('.kv-v');
+                        if (v) v.textContent = value;
+                        return true;
+                      }
+                    }
+                    return false;
+                  }
+
+                  /* --- 网盘索引 --- */
+                  setKv('\u5df2\u7d22\u5f15\u6761\u76ee',
+                    sn.indexNodes.toLocaleString() + ' \u6761\uff08' + sn.indexDirs + ' \u76ee\u5f55\uff09');
+                  setKv('\u7f13\u5b58\u5927\u5c0f', fmtBytes(sn.indexBytes));
+                  setKv('\u6700\u8fd1\u540c\u6b65', sn.lastSyncedLabel);
+
+                  /* --- 识别结果 --- */
+                  setKv('\u5df2\u5339\u914d\u5f71\u7247',
+                    sn.seriesBindings + ' \u90e8 \u00b7 ' + sn.fileBindings + ' \u96c6');
+                  /*
+                   * 「待整理目录」和「海报缓存命中」没有对应真实指标 ——
+                   * 直接删掉这两行，不保留编出来的数字。
+                   */
+                  var dropLabels = ['\u5f85\u6574\u7406\u76ee\u5f55', '\u6d77\u62a5\u7f13\u5b58\u547d\u4e2d'];
+                  dropLabels.forEach(function(lb){
+                    var rows = qa('.kv-row');
+                    for (var i = 0; i < rows.length; i++) {
+                      var k = rows[i].querySelector('.kv-k');
+                      if (k && (k.textContent || '').trim() === lb) {
+                        rows[i].parentNode.removeChild(rows[i]);
+                        break;
+                      }
+                    }
+                  });
+
+                  /* --- 上次同步走哪条路 --- */
+                  setKv('\u6267\u884c\u8def\u5f84', sn.lastSyncMode + (sn.lastSyncDetail ? ' \u00b7 ' + sn.lastSyncDetail : ''));
+                  var heads3 = qa('.dev-card .c-head');
+                  for (var ci = 0; ci < heads3.length; ci++) {
+                    if ((heads3[ci].textContent || '').indexOf('\u4e0a\u6b21\u540c\u6b65') >= 0) {
+                      var badge = heads3[ci].querySelector('.kv-v');
+                      if (badge) badge.textContent = sn.lastSyncMode || '\u672a\u8fd0\u884c';
+                    }
+                  }
+                  /* 「本次耗时」没有真实计时，删掉 */
+                  var rows2 = qa('.kv-row');
+                  for (var ri = 0; ri < rows2.length; ri++) {
+                    var kk = rows2[ri].querySelector('.kv-k');
+                    if (kk && (kk.textContent || '').trim() === '\u672c\u6b21\u8017\u65f6') {
+                      rows2[ri].parentNode.removeChild(rows2[ri]);
+                      break;
+                    }
+                  }
+
+                  /* --- 设备 --- */
+                  setKv('\u5e94\u7528\u7248\u672c', 'SoPlayer ' + (AndroidBridge.settings &&
+                    (function(){ try { return JSON.parse(AndroidBridge.settings()).version; } catch(e){ return ''; } })() || ''));
+                  /*
+                   * 「系统环境」用真实 UA 拼，不再写死 Android 15 / arm64。
+                   */
+                  var ua = navigator.userAgent || '';
+                  var andMatch = ua.match(/Android\s+([\d.]+)/);
+                  var abi = /arm64|aarch64/i.test(ua) ? 'arm64-v8a' : (/arm/i.test(ua) ? 'armeabi-v7a' : '');
+                  setKv('\u7cfb\u7edf\u73af\u5883',
+                    (andMatch ? 'Android ' + andMatch[1] : '\u672a\u77e5\u7cfb\u7edf') +
+                    (abi ? ' \u00b7 ' + abi : ''));
+
+                  /* --- 日志：用真实 DevLog 渲染 --- */
+                  var logBox = q('.log-lines');
+                  if (logBox) {
+                    logBox.innerHTML = '';
+                    var logs = dv.logs || [];
+                    if (!logs.length) {
+                      emptyState(logBox, '\u6682\u65e0\u65e5\u5fd7\n\u5f00\u542f\u5f00\u53d1\u8005\u6a21\u5f0f\u540e\u624d\u4f1a\u8bb0\u5f55');
+                    } else {
+                      /*
+                       * DevLog 的一行格式是：
+                       *   `2026-11-25 05:02:11.123 I/QuarkSyncEngine: msg`
+                       * 设计稿要的是三段：时间 / 级别 / 正文。
+                       * 拆不开就整行显示，不硬凑。
+                       */
+                      logs.forEach(function(line){
+                        var m = String(line).match(/^(\S+\s+[\d:.]+)\s+([IWEF])\/(.*)$/);
+                        var d = document.createElement('div');
+                        d.className = 'log-line';
+                        if (m) {
+                          var lvl = m[2] === 'I' ? 'INFO' : m[2] === 'W' ? 'WARN' : m[2] === 'E' ? 'ERR' : m[2];
+                          var lvlCls = m[2] === 'W' ? 'lvl-w' : (m[2] === 'E' ? 'lvl-e' : 'lvl-i');
+                          d.innerHTML = '<span class="t"></span><span class="' + lvlCls + '"></span><span></span>';
+                          d.children[0].textContent = m[1];
+                          d.children[1].textContent = lvl;
+                          d.children[2].textContent = m[3];
+                        } else {
+                          d.textContent = String(line);
+                        }
+                        logBox.appendChild(d);
+                      });
+                    }
+                  }
+
+                  /* 状态卡右上角的「正常」按真实开关态 */
+                  var okBadges = qa('.dev-card .c-head .kv-v.ok');
+                  if (okBadges.length && okBadges[0]) {
+                    okBadges[0].textContent = sn.devMode ? '\u8fd0\u884c\u4e2d' : '\u672a\u5f00\u542f';
+                  }
+                }
+              } catch (e) {}
+            }
+
             /* ================= 假数据清洗 =================
              *
              * 设计稿里还有一批写死的东西，接真实数据后它们会「露馅」：
@@ -1511,6 +1907,12 @@ class WebBridge(
     private val onImageUrl: (String, String) -> String = { _, _ -> "" },
     /** 首页 hero「继续观看」。 */
     private val onHero: () -> String = { "{}" },
+    /** 设置页全部状态。 */
+    private val onSettings: () -> String = { "{}" },
+    /** 清空播放缓存。 */
+    private val onClearCache: () -> Long = { 0L },
+    /** 开发者模式数据。 */
+    private val onDev: () -> String = { "{}" },
     /** 播放：fid + 显示名。原生侧负责取地址、找字幕、开播放页。 */
     private val onPlay: (String, String) -> Unit = { _, _ -> },
     /** 列目录：目录 fid + 资源源 id。结果通过页面的 window.__onDir 回调。 */
@@ -1569,6 +1971,18 @@ class WebBridge(
     /** 首页 hero「继续观看」：从播放进度推出来的那一集。 */
     @android.webkit.JavascriptInterface
     fun hero(): String = onHero()
+
+    /** 设置页全部状态（版本/缓存/TMDB/AI/云解压）。 */
+    @android.webkit.JavascriptInterface
+    fun settings(): String = onSettings()
+
+    /** 清空播放缓存，返回清掉的字节数（页面据此更新显示）。 */
+    @android.webkit.JavascriptInterface
+    fun clearCache(): Long = onClearCache()
+
+    /** 开发者模式：运行时快照 + 日志。 */
+    @android.webkit.JavascriptInterface
+    fun dev(): String = onDev()
 
     /**
      * 列目录（**异步**）。
@@ -1636,3 +2050,4 @@ class WebBridge(
         const val JS_NAME = "AndroidBridge"
     }
 }
+

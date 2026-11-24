@@ -508,6 +508,32 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
      * @param displayName 列表里显示的名字。null 时用文件名
      */
 
+    /**
+     * Web 页面用的搜索：跑真实搜索并返回 hits。
+     *
+     * ## 和 runSearch() 的区别
+     *
+     * `runSearch()` 是给旧 Compose 搜索页的 —— 它边搜边写
+     * `viewModel.searchState`，UI 靠重组刷新。
+     * Web 页面拿不到 Compose state，需要一次性的结果 JSON，
+     * 所以这里复用同一个底层客户端（`kuakeku.search`，流式回调），
+     * 等它跑完再返回。
+     *
+     * @return 搜索结果列表（与旧页面同一份数据）
+     */
+    suspend fun searchForWeb(keyword: String): List<SearchHit> {
+        val term = keyword.trim()
+        if (term.isEmpty()) return emptyList()
+        // 先给缓存（如果命中）—— 用户立刻看到东西，而不是干等 20 秒
+        val cached = SearchCache.load(context, term)
+        if (cached != null && cached.hits.isNotEmpty()) {
+            // 后台继续刷新，本次先用缓存返回
+            scope.launch { runCatching { kuakeku.search(term) { } } }
+            return cached.hits
+        }
+        return kuakeku.search(term) { }
+    }
+
     suspend fun playVideo(
         fid: String,
         siblings: List<DriveEntry>?,
@@ -702,6 +728,25 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                                 webData.dirJson(fid, sourceId, entries)
                             } catch (e: Exception) {
                                 webData.dirError(e.message ?: "列目录失败")
+                            }
+                            deliver(json)
+                        }
+                    },
+                    /*
+                     * 搜索：页面提交关键词 → 原生走真实搜索 → 结果推回去。
+                     *
+                     * 这里不走 `runSearch()` —— 那个是给旧 Compose 搜索页用的，
+                     * 直接改 `viewModel.searchState`。Web 页面要的是 JSON，
+                     * 所以复用同一套底层（SearchCache + searchPhases），
+                     * 只把出口换成 deliver。
+                     */
+                    onSearch = { keyword, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val json = try {
+                                val hits = searchForWeb(keyword)
+                                webData.searchJson(keyword, hits)
+                            } catch (e: Exception) {
+                                webData.searchError(e.message ?: "搜索失败")
                             }
                             deliver(json)
                         }

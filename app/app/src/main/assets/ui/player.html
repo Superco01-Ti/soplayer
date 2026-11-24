@@ -1,0 +1,1029 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="teal" data-state="playing">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="dsh-design" content="app">
+<meta name="dsh-states" content="playing:播放中, controls:显示控件, paused:已暂停, buffering:缓冲中, locked:屏幕已锁定, error:播放出错, quality:画质抽屉, episodes:选集抽屉">
+<title>播放 · SoPlayer</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+  /* ============================================================
+     播放页
+
+     ## 这页是照着原生 VlcPlayerScreen 画的，不是凭空设计
+
+     原生播放器已经跑稳了很久，功能比一般播放器多不少。这里
+     把它的**真实功能与参数**原样搬过来，数值都能在代码里对上：
+
+     | 行为 | 真实值 | 出处 |
+     |---|---|---|
+     | 快进/快退步长 | **10 秒** | VlcPlayerScreen「+10秒 / -10秒」|
+     | 倍速档位 | 0.5 / 0.75 / 1 / 1.25 / 1.5 / 2 / 3 | `PLAYBACK_RATES` |
+     | 长按倍速 | 按住 **450ms** → **2.0x** | `PlayerConfig.longPressRate` |
+     | 双击窗口 | 300ms | `doubleTapWindowMs` |
+     | 控件自动隐藏 | **5 秒** | `controlBarHideMs` |
+     | 双指缩放上限 | 5x | `zoomMax` |
+     | 面板底色 | 黑 65%（0xA6）| `panelBgAlpha` |
+
+     ## 为什么颜色写死
+
+     别的页面背景是 `--bg`（主题底色），这页背景是**视频画面**。
+     半透明黑 + 白字是唯一在任意画面（雪地、夜戏、纯白棚拍）
+     上都读得清的组合。`Theme.kt` 里对 VlcPlayerScreen 有同样约定。
+
+     ## 功能清单（对齐原生的 11 个控件）
+
+     返回 · 播放/暂停 · ±10秒 · 全屏 · 倍速 · 字幕 · 音轨
+     · 选集 · 画质 · 亮度 · 音量 · 锁屏
+
+     另有：杜比视界标记、双指缩放提示、长按倍速提示。
+     ============================================================ */
+
+  html, body { height: 100%; background: #000; }
+  body { overflow: hidden; }
+
+  .screen.player {
+    position: relative;
+    width: 100%;
+    max-width: none;
+    height: 100vh;
+    background: #000;
+    color: #fff;
+    display: block;
+    overflow: hidden;
+  }
+
+  /* ---------- 1. 视频画面 ---------- */
+  .video-surface {
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(120% 90% at 30% 20%, #2C3A4A 0%, transparent 60%),
+      radial-gradient(100% 80% at 78% 82%, #4A3A2A 0%, transparent 58%),
+      linear-gradient(160deg, #1A222C 0%, #0A0E12 100%);
+  }
+  /*
+   * 占位提示只在「没有真实画面」时出现。
+   *
+   * 设计稿预览时它是必要的（否则整屏纯黑不知道这是播放页）；
+   * 接上 LibVLC 的真画面之后，这个 div 会被原生 Surface 盖住。
+   * 给 `[data-state]` 留一个开关：真实播放时设 `data-video="real"`
+   * 就可以用 CSS 把它关掉，不用改 HTML。
+   */
+  .video-placeholder {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: var(--fs-caption);
+    color: rgba(255,255,255,.22);
+    letter-spacing: .12em;
+    pointer-events: none;
+  }
+  [data-video="real"] .video-placeholder { display: none; }
+
+  /* ---------- 2. 上下遮罩 ---------- */
+  .scrim-top, .scrim-bottom {
+    position: absolute;
+    left: 0; right: 0;
+    pointer-events: none;
+    z-index: 1;
+  }
+  .scrim-top {
+    top: 0;
+    height: 152px;
+    background: linear-gradient(to bottom, rgba(0,0,0,.74) 0%, rgba(0,0,0,.34) 52%, transparent 100%);
+  }
+  .scrim-bottom {
+    bottom: 0;
+    height: 224px;
+    background: linear-gradient(to top, rgba(0,0,0,.88) 0%, rgba(0,0,0,.54) 44%, transparent 100%);
+  }
+
+  /* ---------- 3. 控件层 ---------- */
+  .ctl {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+  }
+
+  /* --- 顶部：返回 + 标题 + 杜比视界 + 锁屏 --- */
+  /* 顶部栏要给系统通知栏让位。
+   *
+   * ## 为什么不能只靠 safe-area-inset-top
+   *
+   * 那个变量只在「WebView 报告了安全区」时才有值 —— 沉浸式全屏下
+   * （本页就是这样）WebView 常常报 0，于是返回箭头和标题会直接压到
+   * 系统的时钟/信号图标上，两者叠在一起谁也看不清。
+   *
+   * 所以给一个**保底的 28px**：绝大多数 Android 状态栏在 24–30px 之间，
+   * 28 能盖住；真的拿到 safe-area 值时它更大，会覆盖掉兜底值。
+   */
+  .player-top {
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 10px 8px 8px;
+    padding-top: calc(10px + env(safe-area-inset-top, 28px));
+  }
+  .p-btn {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px; height: 44px;
+    border-radius: 50%;
+    color: #fff;
+    text-decoration: none;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .p-btn:active { background: rgba(255,255,255,.14); }
+
+  .player-titles {
+    flex: 1;
+    min-width: 0;
+    padding: 0 4px;
+  }
+  .title-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .player-titles .t {
+    font-size: var(--fs-label);
+    font-weight: var(--fw-semibold);
+    color: #fff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 1.25;
+  }
+  /* 杜比视界标记（原生有 DolbyVisionMark 组件） */
+  .dv-mark {
+    flex-shrink: 0;
+    font-size: 9px;
+    font-weight: var(--fw-bold);
+    letter-spacing: .04em;
+    padding: 1px 5px;
+    border-radius: 3px;
+    color: #0A0E12;
+    background: linear-gradient(135deg, #E8C77A, #C99A3B);
+  }
+  .player-titles .s {
+    margin-top: 2px;
+    font-size: var(--fs-caption);
+    color: rgba(255,255,255,.60);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* --- 中央：±10 秒 + 播放 --- */
+  .player-center {
+    position: absolute;
+    top: 50%;
+    left: 0; right: 0;
+    transform: translateY(-50%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 44px;
+  }
+  .seek-btn {
+    position: relative;
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1px;
+    width: 60px; height: 60px;
+    border-radius: 50%;
+    color: rgba(255,255,255,.94);
+    background: transparent;
+    border: none;
+    cursor: pointer;
+  }
+  .seek-btn:active { background: rgba(255,255,255,.12); }
+  /* 步长数字压在箭头图形中间，和原生「-10秒 / +10秒」一致 */
+  .seek-btn .n {
+    font-size: 9px;
+    font-weight: var(--fw-bold);
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    margin-top: -1px;
+  }
+  .play-big {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 68px; height: 68px;
+    border-radius: 50%;
+    background: rgba(255,255,255,.96);
+    color: #0A0E12;
+    border: none;
+    cursor: pointer;
+    box-shadow: 0 6px 22px rgba(0,0,0,.42);
+  }
+  .play-big:active { transform: scale(.96); }
+
+  /* --- 底部：进度 + 时间 + 控件行 --- */
+  .player-bottom {
+    position: absolute;
+    bottom: 0; left: 0; right: 0;
+    padding: 0 14px 8px;
+    /* 同理给系统导航条留退避：手势条/三键导航会盖住最下面一排控件 */
+    padding-bottom: calc(8px + env(safe-area-inset-bottom, 20px));
+  }
+
+  .timeline { padding: 10px 0 4px; cursor: pointer; }
+  .tl-track {
+    height: 26px;
+    display: flex;
+    align-items: center;
+  }
+  .tl-rail {
+    position: relative;
+    width: 100%;
+    height: 3px;
+    border-radius: 2px;
+    background: rgba(255,255,255,.26);
+  }
+  .tl-buf {
+    position: absolute; left: 0; top: 0; bottom: 0;
+    width: 62%;
+    border-radius: 2px;
+    background: rgba(255,255,255,.22);
+  }
+  .tl-played {
+    position: absolute; left: 0; top: 0; bottom: 0;
+    width: 34%;
+    border-radius: 2px;
+    background: #fff;
+  }
+  .tl-knob {
+    position: absolute;
+    left: 34%; top: 50%;
+    width: 12px; height: 12px;
+    margin-left: -6px; margin-top: -6px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 4px rgba(0,0,0,.44);
+  }
+
+  .time-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: var(--fs-caption);
+    color: rgba(255,255,255,.80);
+    font-variant-numeric: tabular-nums;
+    margin-bottom: 2px;
+  }
+
+  /* --- 控件行：6 项 ---
+   *
+   * 6 项均分一行，每项窄。图标 18 + 文字 10px 是下限 ——
+   * 再小就点不准（触控目标要 44×44，这里靠 min-height 和 flex:1 撑住宽度）。
+   */
+  .ctl-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0;
+    padding: 0 2px;
+  }
+  .ctl-item {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-height: 48px;
+    padding: 4px 1px;
+    border-radius: var(--radius-sm);
+    color: rgba(255,255,255,.80);
+    text-decoration: none;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+  }
+  .ctl-item:active { background: rgba(255,255,255,.12); }
+  .ctl-item .lbl {
+    font-size: 10px;
+    line-height: 1;
+    /* 不要 nowrap：6 项均分 390px，每项只有 ~58px 可用。
+       「倍速」两个字 + padding 在 nowrap 下会把整行撑破，
+       导致最右边的「全屏」被裁掉。 */
+    white-space: normal;
+    text-align: center;
+  }
+  .ctl-item.on { color: #fff; }
+  .ctl-item.on .lbl { font-weight: var(--fw-semibold); }
+  /* 倍速显示当前值 */
+  .ctl-item .val {
+    font-size: 12px;
+    font-weight: var(--fw-bold);
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+  }
+
+  /* ---------- 控件隐藏（纯观看） ---------- */
+  .player-top, .player-center, .player-bottom,
+  .scrim-top, .scrim-bottom {
+    transition: opacity 200ms var(--ease);
+  }
+  [data-state="playing"] .player-top,
+  [data-state="playing"] .player-center,
+  [data-state="playing"] .player-bottom,
+  [data-state="playing"] .scrim-top,
+  [data-state="playing"] .scrim-bottom {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* 播放/暂停图标切换 */
+  .ic-play { display: none; }
+  [data-state="paused"] .ic-play { display: block; }
+  [data-state="paused"] .ic-pause { display: none; }
+  /* 控件隐藏时中央按钮也不显示，避免挡画面 */
+  [data-state="playing"] .player-center { opacity: 0; }
+
+  /* ---------- 缓冲中 ---------- */
+  .buffering-badge {
+    position: absolute;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    display: none;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 16px;
+    border-radius: var(--radius-pill);
+    background: rgba(0,0,0,.66);
+    color: #fff;
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-semibold);
+    z-index: 3;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .spinner {
+    width: 15px; height: 15px;
+    border: 2px solid rgba(255,255,255,.28);
+    border-top-color: #fff;
+    border-radius: 50%;
+    animation: spin .8s linear infinite;
+  }
+  [data-state="buffering"] .buffering-badge { display: flex; }
+  [data-state="buffering"] .player-center { display: none; }
+
+  /* ---------- 屏幕锁定 ---------- */
+  /*
+   * 原生有「屏幕已锁定」提示。锁定时只留一个解锁入口，
+   * 其余控件全部禁触 —— 防误触是锁屏的全部意义。
+   */
+  .locked-hint {
+    position: absolute;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    z-index: 6;
+  }
+  [data-state="locked"] .locked-hint { display: flex; }
+  [data-state="locked"] .player-top,
+  [data-state="locked"] .player-center,
+  [data-state="locked"] .player-bottom { opacity: 0; pointer-events: none; }
+  .unlock-btn {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 88px; height: 88px;
+    border-radius: 50%;
+    background: rgba(0,0,0,.62);
+    border: 1px solid rgba(255,255,255,.18);
+    color: #fff;
+    font-size: var(--fs-caption);
+    cursor: pointer;
+  }
+
+  /* ---------- 播放出错 ---------- */
+  .error-panel {
+    position: absolute;
+    inset: 0;
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sp-3);
+    padding: 0 var(--sp-8);
+    text-align: center;
+    background: rgba(10,14,18,.90);
+    z-index: 7;
+  }
+  [data-state="error"] .error-panel { display: flex; }
+  .error-panel .ic {
+    width: 52px; height: 52px;
+    border-radius: 50%;
+    background: rgba(255,107,107,.16);
+    color: #FF6B6B;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .error-panel .et {
+    font-size: var(--fs-body);
+    font-weight: var(--fw-semibold);
+    color: #fff;
+  }
+  .error-panel .es {
+    font-size: var(--fs-caption);
+    color: rgba(255,255,255,.62);
+    line-height: var(--lh-relaxed);
+    max-width: 270px;
+  }
+  .ebtns {
+    display: flex;
+    gap: var(--sp-2);
+    margin-top: var(--sp-2);
+  }
+  .err-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 100px;
+    min-height: 44px;
+    padding: 0 16px;
+    border-radius: var(--radius-md);
+    font-size: var(--fs-label);
+    font-weight: var(--fw-semibold);
+    text-decoration: none;
+    background: rgba(255,255,255,.14);
+    color: #fff;
+    border: none;
+    cursor: pointer;
+  }
+  .err-btn.primary { background: #fff; color: #0A0E12; }
+
+  /* ---------- 抽屉（画质 / 选集 / 倍速共用） ---------- */
+  .sheet {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    z-index: 7;
+    max-height: 64%;
+    display: none;
+    flex-direction: column;
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+    background: #14181E;
+  }
+  [data-state="quality"] .sheet-quality,
+  [data-state="episodes"] .sheet-episodes { display: flex; }
+  [data-state="quality"] .sheet-backdrop,
+  [data-state="episodes"] .sheet-backdrop { display: block; }
+
+  .sheet-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: 6;
+    background: rgba(0,0,0,.52);
+    display: none;
+  }
+  .grabber {
+    width: 34px; height: 4px;
+    border-radius: 2px;
+    background: rgba(255,255,255,.24);
+    margin: 8px auto 4px;
+    flex-shrink: 0;
+  }
+  .sheet-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 16px 10px;
+    flex-shrink: 0;
+  }
+  .sheet-head .t {
+    font-size: var(--fs-label);
+    font-weight: var(--fw-semibold);
+    color: #fff;
+  }
+  .sheet-head .n {
+    font-size: var(--fs-caption);
+    color: rgba(255,255,255,.56);
+  }
+  .sheet-body {
+    overflow-y: auto;
+    padding: 0 12px 16px;
+    padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* 画质抽屉：列表项 */
+  .q-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 52px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    color: rgba(255,255,255,.86);
+    text-decoration: none;
+    cursor: pointer;
+  }
+  .q-item:active { background: rgba(255,255,255,.08); }
+  .q-item .q-main { flex: 1; min-width: 0; }
+  .q-item .q-t {
+    font-size: var(--fs-label);
+    font-weight: var(--fw-medium);
+    color: #fff;
+  }
+  .q-item .q-s {
+    margin-top: 2px;
+    font-size: var(--fs-caption);
+    color: rgba(255,255,255,.56);
+    font-variant-numeric: tabular-nums;
+  }
+  .q-item .q-tag {
+    flex-shrink: 0;
+    font-size: 10px;
+    font-weight: var(--fw-semibold);
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(255,255,255,.12);
+    color: rgba(255,255,255,.72);
+  }
+  .q-item.cur .q-t { color: #fff; font-weight: var(--fw-semibold); }
+  .q-item.cur .q-tag { background: #fff; color: #0A0E12; }
+  .q-check {
+    flex-shrink: 0;
+    width: 18px;
+    color: #fff;
+    display: none;
+  }
+  .q-item.cur .q-check { display: block; }
+
+  /* 选集抽屉：5 列网格 */
+  .eps-grid {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 8px;
+  }
+  .ep-cell {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    border-radius: var(--radius-sm);
+    background: rgba(255,255,255,.08);
+    color: rgba(255,255,255,.86);
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-semibold);
+    font-variant-numeric: tabular-nums;
+    text-decoration: none;
+    border: none;
+    cursor: pointer;
+  }
+  .ep-cell.cur { background: #fff; color: #0A0E12; }
+
+  /* 倍速抽屉：一行一个档位 */
+  .rate-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 48px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    color: rgba(255,255,255,.86);
+    font-size: var(--fs-label);
+    text-decoration: none;
+    cursor: pointer;
+  }
+  .rate-item:active { background: rgba(255,255,255,.08); }
+  .rate-item.cur { color: #fff; font-weight: var(--fw-semibold); }
+  .rate-item .r-check { display: none; }
+  .rate-item.cur .r-check { display: block; }
+
+  /* ---------- 手势操作提示（双指缩放 / 长按倍速） ---------- */
+  .gesture-toast {
+    position: absolute;
+    top: 84px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-radius: var(--radius-pill);
+    background: rgba(0,0,0,.72);
+    color: #fff;
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-semibold);
+    white-space: nowrap;
+    z-index: 5;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 160ms var(--ease);
+  }
+  /* 长按倍速时显示「2.0x」 */
+  [data-state="boost"] .gesture-toast { opacity: 1; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .player-top, .player-center, .player-bottom,
+    .scrim-top, .scrim-bottom, .gesture-toast { transition: none; }
+    .spinner { animation: none; }
+  }
+
+  /* ============================================================
+     横屏（全屏）
+
+     ## 横屏和竖屏真正的差别在哪
+
+     原生播放器的控件缩放是 `屏幕短边 / 315` 夹在 0.9–1.5
+     （`PlayerConfig.controlBarScale`）。旋转屏幕时**短边不变**
+     （394dp 还是 394dp），所以图标大小不用变。
+
+     真正变的是**可用宽度**：竖屏 394、横屏 853，多出一倍多。
+     如果控件继续用 `space-between` 铺满 853px，
+     六个按钮会散到屏幕两端，手指根本够不着中间 ——
+     这才是横屏必须单独处理的理由。
+
+     ## 三条调整
+
+     1. 底部控件行**聚拢居中**并限宽，不再贴两边
+     2. 上下遮罩变薄：横屏画面高只有 394dp，原厚度会吃掉画面
+     3. 抽屉改为右侧滑出的窄面板（横屏下方空间太矮，底部弹层会顶到画面）
+
+     ## 刘海屏
+
+     横屏时安全区在**左右两侧**（`safe-area-inset-left/right`），
+     不在顶部。所以横屏下顶部的兜底退避要减少 —— 系统状态栏在横屏
+     通常被隐藏或变得很矮，留 28px 会白白浪费画面。
+     ============================================================ */
+  @media (orientation: landscape) {
+
+    /* 顶部：横屏系统栏很矮或隐藏，退避减少到 8px */
+    .player-top {
+      padding: 6px 12px 6px;
+      padding-top: calc(6px + env(safe-area-inset-top, 8px));
+      /* 左右让开横屏刘海 */
+      padding-left: calc(12px + env(safe-area-inset-left, 0px));
+      padding-right: calc(12px + env(safe-area-inset-right, 0px));
+    }
+    .player-titles .t { font-size: 14px; }
+    .player-titles .s { font-size: 11px; }
+
+    /* 遮罩变薄：横屏画面高只有 ~394dp */
+    .scrim-top { height: 96px; }
+    .scrim-bottom { height: 132px; }
+
+    /* 中央按钮：横屏保持紧凑 */
+    .player-center { gap: 56px; }
+    .play-big { width: 60px; height: 60px; }
+    .seek-btn { width: 54px; height: 54px; }
+
+    /*
+     * 底部：聚拢居中、限宽。
+     *
+     * 853px 全铺会让 6 个按钮散到两边，拇指够不着。
+     * 收成 520px 居中，差不多是双手握持时两个拇指的可达范围。
+     */
+    .player-bottom {
+      padding-left: calc(16px + env(safe-area-inset-left, 0px));
+      padding-right: calc(16px + env(safe-area-inset-right, 0px));
+      padding-bottom: calc(6px + env(safe-area-inset-bottom, 6px));
+      max-width: 620px;
+      margin: 0 auto;
+      left: 50%;
+      right: auto;
+      transform: translateX(-50%);
+      width: 100%;
+    }
+    .ctl-row {
+      max-width: 520px;
+      margin: 0 auto;
+    }
+    .timeline { padding: 6px 0 2px; }
+    .tl-track { height: 22px; }
+
+    /* 横屏控件行高度略收，给画面多留一行像素 */
+    .ctl-item {
+      min-height: 44px;
+      padding: 2px 1px;
+      gap: 2px;
+    }
+    .ctl-item .lbl { font-size: 9px; }
+    .ctl-item .val { font-size: 11px; }
+
+    /* 手势提示下移，避免和顶部标题撞 */
+    .gesture-toast { top: 52px; }
+
+    /*
+     * 抽屉：改为右侧窄面板。
+     *
+     * 横屏屏幕高只有 394dp，底部弹层即使 64% 也只有 252dp，
+     * 选集网格会滚得很憋屈；从右侧滑出能用满整个高度。
+     */
+    .sheet {
+      top: 0;
+      bottom: 0;
+      left: auto;
+      right: 0;
+      width: 340px;
+      max-width: 62%;
+      max-height: none;
+      border-radius: var(--radius-lg) 0 0 var(--radius-lg);
+      transform: translateX(100%);
+      transition: transform 220ms var(--ease);
+    }
+    [data-state="quality"] .sheet-quality,
+    [data-state="episodes"] .sheet-episodes {
+      transform: translateX(0);
+    }
+    /* 竖屏那条 display 规则在横屏下不要重复触发 */
+    .sheet .grabber {
+      width: 4px;
+      height: 34px;
+      margin: auto 4px auto 6px;
+      align-self: flex-start;
+    }
+    .sheet-head {
+      padding-top: calc(10px + env(safe-area-inset-top, 0px));
+    }
+    .sheet-body {
+      padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    }
+    /* 横屏抽屉里选集改 4 列（面板窄） */
+    .eps-grid { grid-template-columns: repeat(4, 1fr); }
+
+    /* 错误面板横屏下文字不要太宽 */
+    .error-panel .es { max-width: 380px; }
+  }
+
+  /*
+   * 超矮屏（横屏 + 小屏手机，高 ≤ 360dp）：
+   * 进一步压缩上下留白，保证画面是主角。
+   */
+  @media (orientation: landscape) and (max-height: 360px) {
+    .scrim-top { height: 76px; }
+    .scrim-bottom { height: 108px; }
+    .player-titles .s { display: none; }
+    .ctl-item { min-height: 40px; }
+    .play-big { width: 52px; height: 52px; }
+  }
+</style>
+</head>
+<body>
+<div class="screen player">
+
+  <div class="video-surface"></div>
+  <div class="video-placeholder">视频画面</div>
+
+  <div class="scrim-top"></div>
+  <div class="scrim-bottom"></div>
+
+  <!-- 长按倍速提示 -->
+  <div class="gesture-toast">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"/>
+    </svg>
+    <span>2.0× 长按加速中</span>
+  </div>
+
+  <div class="ctl">
+
+    <!-- 顶部 -->
+    <div class="player-top">
+      <a class="p-btn" href="detail.html" data-back aria-label="返回">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="m15 18-6-6 6-6"/>
+        </svg>
+      </a>
+      <div class="player-titles">
+        <div class="title-line">
+          <span class="t">谷雨</span>
+          <!-- 原生有 DolbyVisionMark：只有真的 DV 片源才显示 -->
+          <span class="dv-mark">DOLBY VISION</span>
+        </div>
+        <div class="s">第 20 集 · 4K HDR · 5.1 声道</div>
+      </div>
+      <!-- 锁屏（原生 LockButton） -->
+      <button class="p-btn" aria-label="锁定屏幕">
+        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="4.5" y="10.5" width="15" height="10" rx="2.2"/>
+          <path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/>
+        </svg>
+      </button>
+    </div>
+
+    <!-- 中央：±10 秒 + 播放/暂停 -->
+    <div class="player-center">
+      <button class="seek-btn" aria-label="快退 10 秒">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M11 5 4 12l7 7"/>
+          <path d="M20 5l-7 7 7 7"/>
+        </svg>
+        <span class="n">10</span>
+      </button>
+
+      <button class="play-big" aria-label="播放/暂停">
+        <svg class="ic-pause" width="25" height="25" viewBox="0 0 24 24" fill="currentColor">
+          <rect x="6.2" y="4.5" width="3.8" height="15" rx="1.2"/>
+          <rect x="14" y="4.5" width="3.8" height="15" rx="1.2"/>
+        </svg>
+        <svg class="ic-play" width="25" height="25" viewBox="0 0 24 24" fill="currentColor">
+          <path d="M8 4.8v14.4a1 1 0 0 0 1.53.85l11-7.2a1 1 0 0 0 0-1.7l-11-7.2A1 1 0 0 0 8 4.8z"/>
+        </svg>
+      </button>
+
+      <button class="seek-btn" aria-label="快进 10 秒">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M13 5l7 7-7 7"/>
+          <path d="M4 5l7 7-7 7"/>
+        </svg>
+        <span class="n">10</span>
+      </button>
+    </div>
+
+    <!-- 底部 -->
+    <div class="player-bottom">
+      <div class="timeline">
+        <div class="tl-track">
+          <div class="tl-rail">
+            <div class="tl-buf"></div>
+            <div class="tl-played"></div>
+            <div class="tl-knob"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="time-row">
+        <span>31:42</span>
+        <span>-1:32:18</span>
+      </div>
+
+      <div class="ctl-row">
+        <!-- 倍速：显示当前值 1.0×，点开抽屉选档 -->
+        <button class="ctl-item on" aria-label="播放速度">
+          <span class="val">1.0×</span>
+          <span class="lbl">倍速</span>
+        </button>
+
+        <!-- 字幕 -->
+        <button class="ctl-item on" aria-label="字幕">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2.5" y="5" width="19" height="14" rx="2.5"/>
+            <path d="M6.5 15h4M13.5 15h4"/>
+          </svg>
+          <span class="lbl">字幕</span>
+        </button>
+
+        <!-- 音轨 -->
+        <button class="ctl-item" aria-label="音轨">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 18V5l12-2v13"/>
+            <circle cx="6" cy="18" r="3"/>
+            <circle cx="18" cy="16" r="3"/>
+          </svg>
+          <span class="lbl">音轨</span>
+        </button>
+
+        <!-- 选集 -->
+        <button class="ctl-item" aria-label="选集">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="7" rx="1.5"/>
+            <rect x="14" y="3" width="7" height="7" rx="1.5"/>
+            <rect x="3" y="14" width="7" height="7" rx="1.5"/>
+            <rect x="14" y="14" width="7" height="7" rx="1.5"/>
+          </svg>
+          <span class="lbl">选集</span>
+        </button>
+
+        <!-- 画质（原生 QualityDrawer） -->
+        <button class="ctl-item on" aria-label="画质">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/>
+            <circle cx="12" cy="12" r="3.4"/>
+          </svg>
+          <span class="lbl">画质</span>
+        </button>
+
+        <!-- 全屏 -->
+        <button class="ctl-item" aria-label="全屏">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/>
+          </svg>
+          <span class="lbl">全屏</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 缓冲中 -->
+    <div class="buffering-badge">
+      <span class="spinner"></span>
+      <span>缓冲中…</span>
+    </div>
+
+    <!-- 屏幕已锁定 -->
+    <div class="locked-hint">
+      <button class="unlock-btn">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="4.5" y="10.5" width="15" height="10" rx="2.2"/>
+          <path d="M8 10.5V7a4 4 0 0 1 7.5-2"/>
+        </svg>
+        <span>点击解锁</span>
+      </button>
+    </div>
+
+    <!-- 播放出错（文案对齐原生真实原因） -->
+    <div class="error-panel">
+      <div class="ic">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 8v5M12 17h.01"/>
+          <path d="M10.3 3.9 2.6 17.1A1.9 1.9 0 0 0 4.3 20h15.4a1.9 1.9 0 0 0 1.7-2.9L13.7 3.9a1.9 1.9 0 0 0-3.4 0z"/>
+        </svg>
+      </div>
+      <div class="et">VLC 播放出错</div>
+      <div class="es">
+        本地代理启动失败，这段暂时播不了。<br>可以回列表换个来源再试。
+      </div>
+      <div class="ebtns">
+        <a class="err-btn" href="detail.html" data-back>返回列表</a>
+        <button class="err-btn primary">换个来源</button>
+      </div>
+    </div>
+
+    <!-- 抽屉 -->
+    <div class="sheet-backdrop"></div>
+
+    <!-- 画质抽屉 -->
+    <div class="sheet sheet-quality">
+      <div class="grabber"></div>
+      <div class="sheet-head">
+        <span class="t">画质</span>
+        <span class="n">按网速自动切换</span>
+      </div>
+      <div class="sheet-body">
+        <a class="q-item cur" href="player.html">
+          <div class="q-main">
+            <div class="q-t">原画 2160p</div>
+            <div class="q-s">3840×2160 · 12.4 Mbps · HDR10</div>
+          </div>
+          <span class="q-tag">当前</span>
+          <svg class="q-check" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m5 12 5 5L20 7"/>
+          </svg>
+        </a>
+        <a class="q-item" href="player.html">
+          <div class="q-main">
+            <div class="q-t">高清 1080p</div>
+            <div class="q-s">1920×1080 · 5.8 Mbps</div>
+          </div>
+          <span class="q-tag">省流量</span>
+        </a>
+        <a class="q-item" href="player.html">
+          <div class="q-main">
+            <div class="q-t">标清 720p</div>
+            <div class="q-s">1280×720 · 2.6 Mbps</div>
+          </div>
+          <span class="q-tag">弱网</span>
+        </a>
+      </div>
+    </div>
+
+    <!-- 选集抽屉 -->
+    <div class="sheet sheet-episodes">
+      <div class="grabber"></div>
+      <div class="sheet-head">
+        <span class="t">选择集数</span>
+        <span class="n">共 30 集</span>
+      </div>
+      <div class="sheet-body">
+        <div class="eps-grid">
+          <a class="ep-cell" href="player.html">16</a>
+          <a class="ep-cell" href="player.html">17</a>
+          <a class="ep-cell" href="player.html">18</a>
+          <a class="ep-cell" href="player.html">19</a>
+          <a class="ep-cell cur" href="player.html">20</a>
+          <a class="ep-cell" href="player.html">21</a>
+          <a class="ep-cell" href="player.html">22</a>
+          <a class="ep-cell" href="player.html">23</a>
+          <a class="ep-cell" href="player.html">24</a>
+          <a class="ep-cell" href="player.html">25</a>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+</body>
+</html>

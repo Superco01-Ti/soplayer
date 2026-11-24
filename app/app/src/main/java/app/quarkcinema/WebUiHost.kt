@@ -53,6 +53,12 @@ fun WebUiHost(
      */
     onListDir: (fid: String, sourceId: String, deliver: (String) -> Unit) -> Unit =
         { _, _, deliver -> deliver("{}") },
+    /**
+     * 搜索（关键词，回填）。原生跑完流式搜索后调「回填」，
+     * 这里推给页面的 `window.__onSearch`。
+     */
+    onSearch: (keyword: String, deliver: (String) -> Unit) -> Unit =
+        { _, deliver -> deliver("{}") },
     onPageChanged: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -161,6 +167,17 @@ fun WebUiHost(
                         val arg = jsString(json)
                         webRef.value?.evaluateJavascript(
                             "window.__onDir && window.__onDir($arg);",
+                            null,
+                        )
+                    }
+                }
+            },
+            onSearch = { keyword ->
+                onSearch(keyword) { json ->
+                    mainHandler.post {
+                        val arg = jsString(json)
+                        webRef.value?.evaluateJavascript(
+                            "window.__onSearch && window.__onSearch($arg);",
                             null,
                         )
                     }
@@ -324,10 +341,56 @@ private fun injectRuntimeCss(view: WebView) {
         }
         html, body { height: 100%; overflow: hidden; }
         .statusbar { display: none !important; }
-        /* 系统状态栏是透明的，页面内容会顶到它下面。
-           给顶栏让出高度，否则标题被时间和信号图标压住。 */
-        .page-head, .subhead, .searchbar-wrap {
-          margin-top: env(safe-area-inset-top, 24px) !important;
+        /*
+         * ============ 系统栏退避（重要） ============
+         *
+         * ## 为什么要在这里做
+         *
+         * 设计稿每页都自带一个假状态栏（「16:33 / 5G / 80」），
+         * 上面那行已经把它藏了 —— 真机上系统状态栏才是真的。
+         * 但**藏掉之后，原来被它占着的高度就空不出来了**：
+         * 页面顶部内容（返回箭头、页面标题、播放器片名）会直接顶到
+         * 系统的时钟和信号图标上，两者叠在一起谁也读不清。
+         *
+         * ## 为什么不能只靠 safe-area-inset-*
+         *
+         * 沉浸式全屏下 WebView 常把 `env(safe-area-inset-top)` 报成 0。
+         * 所以每个值都给**像素兜底**：Android 状态栏通常 24–30px、
+         * 导航条约 20–48px，取 28 / 20 能盖住绝大多数机器；
+         * 真拿到安全区值时它更大，自动覆盖兜底值。
+         *
+         * ## 覆盖哪些
+         *
+         * 所有可能的「顶栏」与「底栏」类名一次列全 ——
+         * 漏一个就会在下一次新页面上重现同样的问题。
+         */
+        .page-head,
+        .subhead,
+        .searchbar-wrap,
+        .detail-top,
+        .lib-head {
+          margin-top: env(safe-area-inset-top, 28px) !important;
+        }
+        /* 播放页顶栏是 absolute，margin 不生效，要用 padding */
+        .player-top {
+          margin-top: 0 !important;
+          padding-top: calc(10px + env(safe-area-inset-top, 28px)) !important;
+        }
+        /* 分享页顶栏同理 */
+        .share-head {
+          margin-top: 0 !important;
+          padding-top: calc(8px + env(safe-area-inset-top, 28px)) !important;
+        }
+        /* 底部：tabbar / 固定操作栏都要让开导航条 */
+        .tabbar {
+          padding-bottom: env(safe-area-inset-bottom, 20px) !important;
+        }
+        .save-bar {
+          padding-bottom: calc(10px + env(safe-area-inset-bottom, 20px)) !important;
+        }
+        /* 播放页底部控件行同理 */
+        .player-bottom {
+          padding-bottom: calc(8px + env(safe-area-inset-bottom, 20px)) !important;
         }
         /*
          * 真实剧照压字：加深设计稿已有的 `--media-mask`。
@@ -946,6 +1009,130 @@ private fun injectNavTracker(view: WebView) {
               }
             }
 
+            /* ================= 搜索首页「最近在看」（index.html） =================
+             *
+             * 设计稿写死《伟大的长征》第 14 集。这里换成 hero() 算出来的那一集
+             * —— 和媒体库 hero 用同一份数据，两处不会打架。
+             * 没有任何观看记录时整块隐藏（不显示一部用户没看过的片）。
+             */
+            if (/index\.html/.test(location.pathname)) {
+              try {
+                var ri = JSON.parse(AndroidBridge.hero());
+                var resume = q('.resume');
+                if (resume) {
+                  if (ri && ri.ok && ri.hasProgress) {
+                    var tn = q('.n', resume);
+                    if (tn) tn.textContent = ri.title;
+                    var tp = q('.p', resume);
+                    if (tp) {
+                      var leftMin = ri.durationMs > 0
+                        ? Math.max(0, Math.round((ri.durationMs - ri.positionMs) / 60000))
+                        : 0;
+                      tp.textContent = '\u7b2c ' + ri.resumeEpisode + ' \u96c6' +
+                        (leftMin > 0 ? ' \u00b7 \u8fd8\u5269 ' + leftMin + ' \u5206\u949f' : '');
+                    }
+                    resume.href = 'detail.html?work=' + ri.tmdbId;
+                    // 缩略图
+                    var rthumb = q('.thumb', resume);
+                    var rurl = AndroidBridge.imageUrl(ri.backdropPath || '', 'small');
+                    if (rthumb && rurl) {
+                      rthumb.style.backgroundImage = 'url("' + rurl + '")';
+                      rthumb.style.backgroundSize = 'cover';
+                      rthumb.style.backgroundPosition = 'center';
+                    }
+                  } else {
+                    /*
+                     * 没看过任何东西 → 整块撤掉。
+                     *
+                     * 留着它只会显示一部用户没看过的片子，
+                     * 点进去还得再找一遍 —— 不如不显示。
+                     */
+                    resume.parentNode && resume.parentNode.removeChild(resume);
+                  }
+                }
+              } catch (e) {}
+            }
+
+            /* ================= 搜索结果（search.html） =================
+             *
+             * 用户在搜索框回车 → `AndroidBridge.search(词)` → 原生跑真实搜索
+             * → 回调 `window.__onSearch(json)` 渲染。
+             *
+             * 设计稿的 `.hit` 是分享结果卡片（标题 + 文件数 + 大小）。
+             * 真实的 SearchHit 只有标题和分享链接 —— 文件数/大小要打开
+             * 分享才知道，所以那两段按需隐藏，不编假数字。
+             */
+            window.__onSearch = function(json){
+              var d;
+              try { d = JSON.parse(json); } catch (e) { return; }
+              if (!d) return;
+
+              var host = q('.results-only .scroll, .results-only');
+              if (!host) return;
+
+              // 清掉设计稿的假结果
+              [].slice.call(host.querySelectorAll('.hit, .blk, .group-label')).forEach(function(n){
+                n.parentNode && n.parentNode.removeChild(n);
+              });
+
+              if (!d.ok) {
+                var errBox = document.createElement('div');
+                errBox.className = 'empty-only';
+                errBox.textContent = '\u641c\u7d22\u51fa\u9519\uff1a' + (d.error || '\u672a\u77e5');
+                host.appendChild(errBox);
+                return;
+              }
+
+              if (!d.hits || !d.hits.length) {
+                var empty = document.createElement('div');
+                empty.className = 'empty-only';
+                empty.textContent = '\u6ca1\u627e\u5230\u300c' + d.keyword + '\u300d\u7684\u8d44\u6e90';
+                host.appendChild(empty);
+                return;
+              }
+
+              var label = document.createElement('div');
+              label.className = 'group-label';
+              label.textContent = '\u627e\u5230 ' + d.count + ' \u4e2a\u7ed3\u679c';
+              host.appendChild(label);
+
+              d.hits.forEach(function(h){
+                var a = document.createElement('a');
+                a.className = 'hit';
+                a.href = 'javascript:void(0)';
+                a.dataset.kind = 'share';
+                a.innerHTML =
+                  '<div class="thumb ico">' +
+                  '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+                  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+                  '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>' +
+                  '</svg></div>' +
+                  '<div class="body"><div class="name"></div><div class="sub"></div></div>';
+                q('.name', a).textContent = h.title;
+                var sub = q('.sub', a);
+                if (sub) {
+                  /*
+                   * 副信息只放真实已知的：是不是精选。
+                   * 不编「62 个文件 · 218 GB」—— 那是打开分享才有的事实。
+                   */
+                  sub.textContent = h.curated ? '\u7cbe\u9009\u8d44\u6e90' : '';
+                }
+                /*
+                 * 点结果 → 打开分享的目录列表（交给原生解析 shareUrl）。
+                 * 这里先用 drive-files 页，分享解析等桥接补 `openShare`。
+                 */
+                a.addEventListener('click', function(ev){
+                  ev.preventDefault();
+                  try { AndroidBridge.navigate('drive-files.html?share=' + encodeURIComponent(h.shareUrl)); }
+                  catch (err) {}
+                });
+                host.appendChild(a);
+              });
+
+              // 切到「有结果」状态
+              document.documentElement.setAttribute('data-state', 'results');
+            };
+
             /* ================= 假数据清洗 =================
              *
              * 设计稿里还有一批写死的东西，接真实数据后它们会「露馅」：
@@ -1016,6 +1203,22 @@ private fun injectNavTracker(view: WebView) {
              */
             try { AndroidBridge.navigate(href); }
             catch (err) { location.href = href; }
+          }, true);
+
+          /*
+           * 搜索框：回车提交。
+           *
+           * 设计稿的搜索框是 `input.searchfield`，按回车没有行为
+           * （那是静态稿）。这里接上真实搜索。
+           */
+          document.addEventListener('keydown', function(e){
+            if (!e.target || !e.target.classList) return;
+            if (!e.target.classList.contains('searchfield')) return;
+            if (e.key !== 'Enter') return;
+            var kw = (e.target.value || '').trim();
+            if (!kw) return;
+            e.preventDefault();
+            try { AndroidBridge.search(kw); } catch (err) {}
           }, true);
 
           /*
@@ -1105,6 +1308,8 @@ class WebBridge(
     private val onPlay: (String, String) -> Unit = { _, _ -> },
     /** 列目录：目录 fid + 资源源 id。结果通过页面的 window.__onDir 回调。 */
     private val onListDir: (String, String) -> Unit = { _, _ -> },
+    /** 搜索：关键词。结果通过页面 window.__onSearch 回调。 */
+    private val onSearch: (String) -> Unit = {},
 ) {
     /** 页面报上来的导航深度：0 = 在某个 Tab 根页，>0 = 进了子页。 */
     @Volatile
@@ -1179,6 +1384,17 @@ class WebBridge(
     @android.webkit.JavascriptInterface
     fun listDir(fid: String, sourceId: String) {
         onListDir(fid, sourceId)
+    }
+
+    /**
+     * 搜索（**异步**）。结果通过 `window.__onSearch(json)` 回调。
+     *
+     * 和 [listDir] 一样：搜索是网络往返 + 流式聚合（上游要 20 多秒），
+     * 不能在 JS 线程上同步等。
+     */
+    @android.webkit.JavascriptInterface
+    fun search(keyword: String) {
+        onSearch(keyword)
     }
 
     /**

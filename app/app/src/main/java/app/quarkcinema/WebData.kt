@@ -259,6 +259,36 @@ class WebData(
         put("error", message)
     }.toString()
 
+    /**
+     * 搜索结果 → JSON。
+     *
+     * 字段对齐真实的 [SearchHit]（title / shareUrl / shareId / curated）。
+     * 设计稿里的 `.hit` 还有「62 个文件 · 218 GB」这类副信息 ——
+     * 那是打开分享之后才知道的，搜索结果里没有，页面按需隐藏。
+     */
+    fun searchJson(keyword: String, hits: List<SearchHit>): String =
+        JSONObject().apply {
+            put("ok", true)
+            put("keyword", keyword)
+            put("count", hits.size)
+            put("hits", JSONArray().also { arr ->
+                hits.forEach { h ->
+                    arr.put(JSONObject().apply {
+                        put("title", h.title)
+                        put("shareUrl", h.shareUrl)
+                        put("shareId", h.shareId)
+                        put("curated", h.curated)
+                    })
+                }
+            })
+        }.toString()
+
+    /** 搜索失败的响应。 */
+    fun searchError(message: String): String = JSONObject().apply {
+        put("ok", false)
+        put("error", message)
+    }.toString()
+
     private fun err(t: Throwable): String = JSONObject().apply {
         put("ok", false)
         put("error", t.message ?: t::class.java.simpleName)

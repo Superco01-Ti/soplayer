@@ -244,17 +244,54 @@ fun AiConfigSection(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    provider = p
-                                    showProviderMenu = false
-                                    if (p != AiConfig.Provider.CUSTOM) {
-                                        baseUrl = p.baseUrl
-                                        protocol = p.protocol
-                                        efforts = defaultEffortsOf(p.protocol)
-                                        effortAuto = true
-                                        effortText = AiConfig.pickDefaultEffort(efforts)
+                                    /*
+                                     * 切供应商的完整流程（真机 bug 的核心修复）。
+                                     *
+                                     * ## 必须先把当前这家存回去
+                                     *
+                                     * 用户可能改了 key / 模型但**还没点保存**。
+                                     * 直接切走的话，那些输入只活在 Compose 的
+                                     * remember 状态里，一切换就丢 —— 而旧代码
+                                     * 还会因为共用同一个存储槽，把下一家的空值
+                                     * 覆盖上去，于是「切回来 key 就没了」。
+                                     *
+                                     * 所以：先把内存里的值落到**旧供应商**名下。
+                                     */
+                                    val prev = provider
+                                    if (p != prev) {
+                                        config.currentProvider = prev
+                                        config.baseUrl = baseUrl.ifBlank { config.baseUrl }
+                                        config.apiKey = apiKey
+                                        config.model = model
+                                        config.protocol = protocol
                                     }
+
+                                    // 切到新供应商
+                                    provider = p
+                                    config.currentProvider = p
+                                    showProviderMenu = false
+
+                                    /*
+                                     * 读回这家自己的配置。
+                                     *
+                                     * 没配置过（首次选它）就是空串 +
+                                     * 预设地址，用户接着填即可。
+                                     */
+                                    baseUrl = config.baseUrl
+                                    protocol = config.protocol
+                                    apiKey = config.apiKey
+                                    model = config.model
+
+                                    // 思考档位跟着协议走
+                                    efforts = defaultEffortsOf(config.protocol)
+                                    effortAuto = true
+                                    effortText = AiConfig.pickDefaultEffort(efforts)
+
                                     // 换服务商后模型列表作废
                                     modelOptions = emptyList()
+                                    // 测试结论也作废（那是别的供应商的）
+                                    testMsg = null
+                                    testOk = null
                                 }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -584,13 +621,14 @@ fun AiConfigSection(
     }
 }
 
-/** 按地址反推是哪家服务商。 */
-private fun detectProvider(baseUrl: String): AiConfig.Provider {
-    if (baseUrl.isBlank()) return AiConfig.Provider.DEEPSEEK
-    return AiConfig.Provider.entries.firstOrNull {
-        it != AiConfig.Provider.CUSTOM && it.baseUrl.isNotBlank() && it.baseUrl == baseUrl
-    } ?: AiConfig.Provider.CUSTOM
-}
+/**
+ * 按地址反推是哪家服务商。
+ *
+ * 实现收在 [AiConfig.detectProvider] —— 配置层也要用它
+ * （旧版本没存供应商名时靠 baseUrl 反推），两处共用一份。
+ */
+private fun detectProvider(baseUrl: String): AiConfig.Provider =
+    AiConfig.detectProvider(baseUrl)
 
 private fun defaultEffortsOf(protocol: AiConfig.Protocol): List<String> = when (protocol) {
     AiConfig.Protocol.OPENAI -> listOf("minimal", "low", "medium", "high")

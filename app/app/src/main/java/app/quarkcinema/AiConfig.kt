@@ -29,15 +29,56 @@ class AiConfig(context: Context) {
 
     private val prefs = context.getSharedPreferences("ai_config", Context.MODE_PRIVATE)
 
+    // ============================================================ 供应商隔离
+
+    /**
+     * 当前供应商。
+     *
+     * 读：优先取存下来的名字；没有（旧版本）就按 baseUrl 反推。
+     */
+    var currentProvider: Provider
+        get() {
+            val saved = prefs.getString(KEY_CURRENT_PROVIDER, "").orEmpty()
+            if (saved.isNotBlank()) {
+                Provider.entries.firstOrNull { it.name == saved }?.let { return it }
+            }
+            return detectProvider(baseUrl)
+        }
+        set(v) = prefs.edit { putString(KEY_CURRENT_PROVIDER, v.name) }
+
+    /**
+     * 读「当前供应商」的某项配置，读不到就回落到全局旧值。
+     *
+     * ## 为什么保留全局回落
+     *
+     * 从旧版本升级上来的用户，值还躺在全局槽位里。第一次读时
+     * 用全局值兜住，等用户保存一次就自动搬到按供应商的槽位。
+     *
+     * 这样升级无感：不会因为换了存储结构就把用户的 key 弄丢。
+     */
+    private fun readIsolated(field: String, legacyKey: String): String {
+        val p = currentProvider.name
+        val isolated = prefs.getString(perProviderKey(p, field), null)
+        if (isolated != null) return isolated
+        return prefs.getString(legacyKey, "").orEmpty()
+    }
+
+    private fun writeIsolated(field: String, value: String) {
+        val p = currentProvider.name
+        prefs.edit { putString(perProviderKey(p, field), value) }
+    }
+
     // ============================================================ 连接
 
     /** 接口协议。 */
     var protocol: Protocol
-        get() = when (prefs.getString(KEY_PROTOCOL, null)) {
+        get() = when (readIsolated("protocol", KEY_PROTOCOL)) {
             "anthropic" -> Protocol.ANTHROPIC
-            else -> Protocol.OPENAI
+            "openai" -> Protocol.OPENAI
+            // 没存过（新装的）→ 按预设给
+            else -> currentProvider.protocol
         }
-        set(v) = prefs.edit { putString(KEY_PROTOCOL, v.id) }
+        set(v) = writeIsolated("protocol", v.id)
 
     /**
      * API 基础地址。
@@ -55,8 +96,11 @@ class AiConfig(context: Context) {
      */
     var baseUrl: String
         get() {
-            val saved = prefs.getString(KEY_BASE_URL, "").orEmpty()
-            if (saved.isBlank()) return protocol.defaultBaseUrl
+            val saved = readIsolated("base_url", KEY_BASE_URL)
+            if (saved.isBlank()) {
+                // 没有自己的值 → 用预设（CUSTOM 时为空，让用户自己填）
+                return currentProvider.baseUrl.ifBlank { protocol.defaultBaseUrl }
+            }
             /*
              * 读的时候顺手迁移旧值。
              *
@@ -65,22 +109,30 @@ class AiConfig(context: Context) {
              */
             return migrateLegacyBaseUrl(saved)
         }
-        set(v) = prefs.edit { putString(KEY_BASE_URL, v.trim().trimEnd('/')) }
+        set(v) = writeIsolated("base_url", v.trim().trimEnd('/'))
 
-    /** API Key。 */
+    /**
+     * API Key。
+     *
+     * 按供应商隔离 —— 来回切换供应商不会互相覆盖（真机 bug：
+     * 切走再切回，原来的 key 变成空串）。
+     */
     var apiKey: String
-        get() = prefs.getString(KEY_API_KEY, "").orEmpty()
-        set(v) = prefs.edit { putString(KEY_API_KEY, v.trim()) }
+        get() = readIsolated("api_key", KEY_API_KEY)
+        set(v) = writeIsolated("api_key", v.trim())
 
     /**
      * 模型 id。
      *
      * 不做预设列表 —— 模型迭代太快，写死的列表半年就过期。
      * 用户自己填，填错时连通性测试会明确报错（404 或 invalid model）。
+     *
+     * 同样按供应商隔离：DeepSeek 填 `deepseek-chat`、
+     * Kimi 填 `moonshot-v1-8k`，各自独立。
      */
     var model: String
-        get() = prefs.getString(KEY_MODEL, "").orEmpty()
-        set(v) = prefs.edit { putString(KEY_MODEL, v.trim()) }
+        get() = readIsolated("model", KEY_MODEL)
+        set(v) = writeIsolated("model", v.trim())
 
     /** 是否已配置到可以用的程度。 */
     val isReady: Boolean
@@ -148,18 +200,32 @@ class AiConfig(context: Context) {
 
     // ============================================================ 连通性测试
 
-    /** 上一次连通性测试的结果。 */
+    /**
+     * 上一次连通性测试的结果。
+     *
+     * 按供应商隔离：在 A 家测通了，切到 B 家不该显示「测试通过」——
+     * 那是 A 的结论，B 的 key 可能根本填错了。
+     */
     var lastTestOk: Boolean
-        get() = prefs.getBoolean(KEY_TEST_OK, false)
-        set(v) = prefs.edit { putBoolean(KEY_TEST_OK, v) }
+        get() = prefs.getBoolean(
+            perProviderKey(currentProvider.name, "test_ok"),
+            prefs.getBoolean(KEY_TEST_OK, false),
+        )
+        set(v) = prefs.edit { putBoolean(perProviderKey(currentProvider.name, "test_ok"), v) }
 
     var lastTestMessage: String
-        get() = prefs.getString(KEY_TEST_MSG, "").orEmpty()
-        set(v) = prefs.edit { putString(KEY_TEST_MSG, v) }
+        get() = prefs.getString(
+            perProviderKey(currentProvider.name, "test_msg"),
+            prefs.getString(KEY_TEST_MSG, ""),
+        ).orEmpty()
+        set(v) = prefs.edit { putString(perProviderKey(currentProvider.name, "test_msg"), v) }
 
     var lastTestAt: Long
-        get() = prefs.getLong(KEY_TEST_AT, 0L)
-        set(v) = prefs.edit { putLong(KEY_TEST_AT, v) }
+        get() = prefs.getLong(
+            perProviderKey(currentProvider.name, "test_at"),
+            prefs.getLong(KEY_TEST_AT, 0L),
+        )
+        set(v) = prefs.edit { putLong(perProviderKey(currentProvider.name, "test_at"), v) }
 
     // ============================================================ 枚举
 
@@ -229,6 +295,60 @@ class AiConfig(context: Context) {
         private const val KEY_TEST_OK = "test_ok"
         private const val KEY_TEST_MSG = "test_message"
         private const val KEY_TEST_AT = "test_at"
+
+        /**
+         * 当前选中的供应商（[Provider.name]）。
+         *
+         * 有了它才能知道「现在这套 key/baseUrl/model 属于谁」，
+         * 也才能在切换时把上一家的配置存回去。
+         */
+        private const val KEY_CURRENT_PROVIDER = "current_provider"
+
+        /**
+         * 按供应商隔离的前缀。
+         *
+         * 最终存成 `p:<供应商名>:api_key` 这种形式。
+         *
+         * ## 为什么必须隔离（Master 报的真机 bug）
+         *
+         * 早先 key / baseUrl / model / protocol 都是**全局单份**。
+         * 用户切到别的供应商、点了保存，`save()` 就把那一家（往往
+         * 还没填 key）的值写进同一个槽位 —— 再切回 DeepSeek 时
+         * key 已经变成空串，只能重填。
+         *
+         * 真机证据（切回后）：
+         * ```
+         * api_key = ""      ← 被覆盖成空
+         * model   = ""      ← 同样被冲掉
+         * test_ok = true    ← 说明之前明明测通过
+         * ```
+         *
+         * 隔离后每家各存一份，来回切互不影响。
+         */
+        private const val PREFIX = "p:"
+
+        /** 存到 prefs 里用的键。 */
+        internal fun perProviderKey(provider: String, field: String): String =
+            "$PREFIX$provider:$field"
+
+        /**
+         * 按地址反推是哪家服务商。
+         *
+         * ## 为什么放在配置层而不是 UI
+         *
+         * `currentProvider` 的兜底逻辑要用它（旧版本没存供应商名，
+         * 只能靠已经存下的 baseUrl 反推）。UI 也应该用它，
+         * 不该各写一份 —— 两份判断迟早会分叉。
+         *
+         * 空地址当 DeepSeek：那是绝大多数用户的第一选择，
+         * 也是旧版本的隐含默认。
+         */
+        fun detectProvider(baseUrl: String): Provider {
+            if (baseUrl.isBlank()) return Provider.DEEPSEEK
+            return Provider.entries.firstOrNull {
+                it != Provider.CUSTOM && it.baseUrl.isNotBlank() && it.baseUrl == baseUrl
+            } ?: Provider.CUSTOM
+        }
 
         /** 保守的上下文默认值。够跑一轮刮削，又不会被大多数模型拒绝。 */
         const val DEFAULT_CONTEXT = 32_000

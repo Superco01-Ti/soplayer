@@ -123,6 +123,64 @@ class WebData(
             JSONObject().apply {
                 put("ok", true)
                 put("work", w.toJson())
+                /*
+                 * 季集列表：详情页的选集区靠它渲染。
+                 *
+                 * ## 为什么必须给
+                 *
+                 * 设计稿详情页的选集区是写死的假集数（「第 1 期 · 选人环节 上」）。
+                 * 不给真实季集，用户看到的永远是设计稿那几条假数据 ——
+                 * 而真实作品可能有 124 集。
+                 *
+                 * 结构：providers[] → seasons[] → episodes[]
+                 * （provider 是「从哪个源播」，同一源多个目录已合并）
+                 */
+                put("providers", JSONArray().also { parr ->
+                    w.seasonGroups().forEach { sg ->
+                        parr.put(JSONObject().apply {
+                            put("provider", sg.source.provider)
+                            put("dirName", sg.source.dirName)
+                            put("episodeCount", sg.source.episodeCount)
+                            put("seasons", JSONArray().also { sarr ->
+                                sg.seasons.forEach { se ->
+                                    sarr.put(JSONObject().apply {
+                                        put("season", se.season)
+                                        put("episodes", JSONArray().also { earr ->
+                                            se.episodes.forEach { ep ->
+                                                earr.put(JSONObject().apply {
+                                                    put("episode", ep.episode)
+                                                    put("title", ep.title ?: "")
+                                                    put("variants", JSONArray().also { varr ->
+                                                        ep.variants.forEach { v ->
+                                                            varr.put(JSONObject().apply {
+                                                                put("fileFid", v.fileFid)
+                                                                put("fileName", v.fileName)
+                                                                /*
+                                                                 * 质量标签要拼成人看的字符串。
+                                                                 *
+                                                                 * 不能直接 put(v.quality.toString()) ——
+                                                                 * 那是 data class 的调试输出
+                                                                 * （`QualityTags(resolution=4K, hdr=null, …)`），
+                                                                 * 塞进界面就是一串代码。
+                                                                 * 只取分辨率 + HDR，拼成「4K · 杜比视界」。
+                                                                 */
+                                                                val qParts = mutableListOf<String>()
+                                                                v.quality.resolution?.let { qParts.add(it) }
+                                                                v.quality.hdr?.let { qParts.add(it) }
+                                                                put("quality", qParts.joinToString(" · "))
+                                                                put("isArchive", v.isArchive)
+                                                            })
+                                                        }
+                                                    })
+                                                })
+                                            }
+                                        })
+                                    })
+                                }
+                            })
+                        })
+                    }
+                })
             }.toString()
         }
     }.getOrElse { err(it) }
@@ -324,6 +382,8 @@ private fun MediaLibrary.Work.toJson(): JSONObject = JSONObject().apply {
     put("seasonCount", meta.seasonCount ?: 0)
     put("isMovie", isMovie)
     put("isTv", isTv)
+    /* 综艺是 isTv 的子集（真人秀），详情页要靠它切 variety 那套布局 */
+    put("isVariety", isVariety)
     /* 设计稿卡片右上角「N 版」= 资源条数 */
     put("sourceCount", sources.size)
     put("sources", JSONArray().also { arr ->

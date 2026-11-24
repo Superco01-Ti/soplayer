@@ -393,6 +393,37 @@ private fun injectRuntimeCss(view: WebView) {
           padding-bottom: calc(8px + env(safe-area-inset-bottom, 20px)) !important;
         }
         /*
+         * ============ 详情页三态互斥（补设计稿的缺口） ============
+         *
+         * ## 设计稿缺了什么
+         *
+         * detail.html 有 tv / movie / variety 三套内容，靠
+         * `<html data-state>` 切换。但它只写了「显示当前态」：
+         *   [data-state="variety"] .variety-only { display: block }
+         * **没写「隐藏另外两态」**。
+         *
+         * 结果是：综艺作品下 `.tv-only` 那 6 条假剧集行照样渲染，
+         * 屏幕上一半是《披荆斩棘》一半是别的剧本名。
+         *
+         * 这里按状态把**非当前态的列表类元素**压掉。
+         * 只针对 `.ep-list` / `.seasons` / `.eps-grid` 这些结构性容器，
+         * 不碰行内的 `<span class="tv-only">`（那些靠设计稿自己的规则）。
+         */
+        [data-state="tv"] .ep-list.variety-only,
+        [data-state="tv"] .ep-list.movie-only,
+        [data-state="tv"] .seasons.variety-only,
+        [data-state="tv"] .eps-grid.variety-only,
+        [data-state="variety"] .ep-list.tv-only,
+        [data-state="variety"] .ep-list.movie-only,
+        [data-state="variety"] .seasons.tv-only,
+        [data-state="variety"] .eps-grid.tv-only,
+        [data-state="movie"] .ep-list.tv-only,
+        [data-state="movie"] .ep-list.variety-only,
+        [data-state="movie"] .seasons.tv-only,
+        [data-state="movie"] .eps-grid.tv-only {
+          display: none !important;
+        }
+        /*
          * 真实剧照压字：加深设计稿已有的 `--media-mask`。
          *
          * ## 为什么是改变量，不是加新遮罩
@@ -675,8 +706,31 @@ private fun injectNavTracker(view: WebView) {
               return null;
             }
 
+            /*
+             * 清空容器并显示空态。
+             *
+             * ## 为什么这个函数是必须的
+             *
+             * 设计稿里每页都塞了假卡片（为了在设计台里看得出效果）。
+             * 如果真实数据为空时我们「跳过不处理」，那些假卡片就会
+             * 原样留在屏幕上 —— 用户看到 12 部不存在的片子，点下去
+             * 还没反应（href 被 cleanFakes 清了）。
+             *
+             * 所以规矩是：**拿到真实数据就必然覆盖，空也是真实的空**。
+             * 宁可显示「还没有内容」，也不能显示别人的假内容。
+             */
+            function emptyState(host, text){
+              if (!host) return;
+              host.innerHTML = '';
+              var e = document.createElement('div');
+              e.className = 'empty-only';
+              e.style.cssText = 'padding:32px 16px;text-align:center;color:var(--text-dim);font-size:13px;line-height:1.6;';
+              e.textContent = text;
+              host.appendChild(e);
+            }
+
             function fillRailSection(section, works){
-              if (!section || !works || !works.length) return;
+              if (!section) return;
               /*
                * 卡片容器。
                *
@@ -693,13 +747,29 @@ private fun injectNavTracker(view: WebView) {
                * 早先版本只删了 parentNode === 自己的，漏掉了嵌套情况。
                */
               var firstCard = box.querySelector('a.mini, a.gcard, .mini, .gcard');
-              if (!firstCard) return;
+              if (!firstCard) {
+                // 连模板卡片都没有：整个轨道就没得填
+                if (!works || !works.length) return;
+                return;
+              }
               var parent = firstCard.parentNode;
               [].slice.call(parent.children).forEach(function(n){
-                if (n.matches && n.matches('a.mini, a.gcard, .mini, .gcard')) {
+                if (n.matches && n.matches('a.mini, a.gcard, .mini, .gcard, .empty-only')) {
                   parent.removeChild(n);
                 }
               });
+              /*
+               * 真实数据为空 → 清掉假卡片、显示空态。
+               *
+               * 早先是 `if (!works.length) return`，结果假卡片原样留着 ——
+               * 「其他」分类真实是 0 条，页面上却摆着 4 张不存在的片。
+               */
+              if (!works || !works.length) {
+                emptyState(parent, '这个分类下还没有内容');
+                var c0 = section.querySelector('.rail-head .n, .rail-title .n, header .n, .count');
+                if (c0) c0.textContent = '0';
+                return;
+              }
               works.forEach(function(w){ parent.appendChild(posterCard(w, 'mini')); });
               /*
                * 顺带把轨道标题上的计数改对（设计稿写死「剧集 14」）。
@@ -800,14 +870,20 @@ private fun injectNavTracker(view: WebView) {
             if (isAll) {
               try {
                 var c3 = JSON.parse(AndroidBridge.catalog());
+                var pick = null;
                 if (c3 && c3.ok) {
-                  var pick = /all-tv/.test(location.pathname) ? c3.tvShows
-                           : /all-movie/.test(location.pathname) ? c3.movies
-                           : c3.variety;
-                  var grid = q('.grid');
-                  if (grid && pick && pick.length) {
+                  pick = /all-tv/.test(location.pathname) ? c3.tvShows
+                       : /all-movie/.test(location.pathname) ? c3.movies
+                       : c3.variety;
+                }
+                var grid = q('.grid');
+                if (grid) {
+                  if (pick && pick.length) {
                     grid.innerHTML = '';
                     pick.forEach(function(w){ grid.appendChild(posterCard(w, 'gcard')); });
+                  } else {
+                    // 真实数据为空 → 清掉设计稿假卡片，显示空态
+                    emptyState(grid, '这个分类下还没有内容\n去「网盘」里刮削一次试试');
                   }
                 }
               } catch (e) {}
@@ -817,11 +893,17 @@ private fun injectNavTracker(view: WebView) {
             if (/other\.html/.test(location.pathname)) {
               try {
                 var c4 = JSON.parse(AndroidBridge.others());
-                if (c4 && c4.ok) {
-                  var g2 = q('.grid');
-                  if (g2 && c4.items && c4.items.length) {
+                var g2 = q('.grid');
+                if (g2) {
+                  if (c4 && c4.ok && c4.items && c4.items.length) {
                     g2.innerHTML = '';
                     c4.items.forEach(function(w){ g2.appendChild(posterCard(w, 'gcard')); });
+                  } else {
+                    /*
+                     * 真实数据为空 → 必须清掉设计稿的 12 张假卡片。
+                     * 之前是「空就跳过」，于是 12 部不存在的片子留在页面上。
+                     */
+                    emptyState(g2, '还没有非影视视频\n媒体库扫到的其他视频会出现在这里');
                   }
                 }
               } catch (e) {}
@@ -1004,6 +1086,96 @@ private fun injectNavTracker(view: WebView) {
                         } catch (err) {}
                       });
                     }
+
+                    /*
+                     * ============ 选集列表（真实季集） ============
+                     *
+                     * ## 为什么这段是必须的
+                     *
+                     * 设计稿详情页的选集区是**写死的假集数**
+                     * （「第 1 期 · 选人环节 上」「42 分钟」）。真实作品
+                     * 可能有 124 集 —— 不重渲染的话，用户看到的永远是
+                     * 设计稿那几条，点进去还是假锚点。
+                     *
+                     * ## 状态要对上
+                     *
+                     * detail.html 有三态：tv / movie / variety，
+                     * 靠 `<html data-state>` + CSS 决定显示哪一套列表。
+                     * 不设状态就会停在设计稿的默认值（tv），
+                     * 于是综艺作品看到的是剧集那套假数据。
+                     */
+                    document.documentElement.setAttribute(
+                      'data-state',
+                      w.isMovie ? 'movie' : (w.isVariety ? 'variety' : 'tv')
+                    );
+
+                    var providers = d.providers || [];
+                    if (providers.length) {
+                      // 取第一个源的第一季做默认展示
+                      var sg = providers[0];
+                      var eps = [];
+                      (sg.seasons || []).forEach(function(se){
+                        (se.episodes || []).forEach(function(ep){ eps.push(ep); });
+                      });
+                      eps.sort(function(a,b){ return a.episode - b.episode; });
+
+                      var stateCls = w.isMovie ? 'movie' : (w.isVariety ? 'variety' : 'tv');
+                      var list = q('.ep-list.' + stateCls + '-only') || q('.ep-list');
+
+                      if (list) {
+                        list.innerHTML = '';
+                        if (!eps.length) {
+                          emptyState(list, '这个来源下还没识别出集数');
+                        } else {
+                          eps.forEach(function(ep){
+                            var a = document.createElement('a');
+                            a.className = 'ep-row';
+                            a.href = 'javascript:void(0)';
+                            var qi = '';
+                            if (ep.variants && ep.variants.length) {
+                              var v0 = ep.variants[0];
+                              qi = v0.isArchive ? '云解压' : '';
+                              if (v0.quality) qi = (qi ? qi + ' · ' : '') + v0.quality;
+                            }
+                            a.innerHTML =
+                              '<div class="still"><span class="badge-num"></span></div>' +
+                              '<div class="body"><div class="t"></div>' +
+                              '<div class="s"><span class="q"></span></div></div>';
+                            q('.badge-num', a).textContent = String(ep.episode);
+                            /*
+                             * 标题回退。
+                             *
+                             * 转义层级注意：这段 JS 在 Kotlin 三引号字符串里，
+                             * Unicode 转义要写**单反斜杠**（U+7B2C / U+96C6），
+                             * 写成双反斜杠会变成字面量 `\u7b2c`，界面上直接
+                             * 显示成这串字符。
+                             */
+                            q('.t', a).textContent =
+                              ep.title && ep.title.length ? ep.title : ('\u7b2c ' + ep.episode + ' \u96c6');
+                            var qEl = q('.q', a);
+                            if (qEl) qEl.textContent = qi;
+
+                            /*
+                             * 点集数 → 直接播这一集。
+                             * fid 来自该集第一个变体（真实文件 id）。
+                             */
+                            a.addEventListener('click', function(ev){
+                              ev.preventDefault();
+                              var v = ep.variants && ep.variants[0];
+                              if (v && v.fileFid) {
+                                try { AndroidBridge.play(v.fileFid, w.title + ' E' + ep.episode); }
+                                catch (err) {}
+                              }
+                            });
+                            list.appendChild(a);
+                          });
+                        }
+                      }
+
+                      // 集数标题上的计数也改对
+                      var cntEl = q('.section-eps .n, .ep-count');
+                      if (cntEl) cntEl.textContent = String(eps.length);
+                    }
                   }
                 } catch (e) {}
               }
@@ -1132,6 +1304,41 @@ private fun injectNavTracker(view: WebView) {
               // 切到「有结果」状态
               document.documentElement.setAttribute('data-state', 'results');
             };
+
+            /* ================= 搜索页初始态清洗 =================
+             *
+             * 设计稿 search.html 预置了 8 条假结果（「全 60 集」「62 个文件 ·
+             * 218 GB」），为的是在设计台里看得出效果。但真机上用户一进搜索页
+             * 还没搜，看到的就是这批别人的片 —— 必须清掉。
+             *
+             * 只在「没有真实结果」时清：真的搜过之后 __onSearch 会重写整块。
+             * 用户历史词（hist-chip）保留 —— 那是他自己的。
+             */
+            if (/search\.html/.test(location.pathname)) {
+              (function cleanSearchFakes(){
+                var host = q('.results-only .scroll, .results-only');
+                if (!host) return;
+                /*
+                 * 有没有 page 带着 ?state=results 来？
+                 * 带了说明是从搜索结果跳回来的，但静态 HTML 里那些
+                 * 结果仍然是假的（真实结果在跳转后丢了）——
+                 * 所以照样清，让用户重新搜。
+                 */
+                var fakes = [].slice.call(host.querySelectorAll('.hit'));
+                if (fakes.length) {
+                  fakes.forEach(function(n){ n.parentNode && n.parentNode.removeChild(n); });
+                  var gl = host.querySelector('.group-label');
+                  if (gl) gl.parentNode.removeChild(gl);
+                  /*
+                   * 清完之后如果页面还处在 results 态，会显示一片空白 ——
+                   * 切成空态，提示用户输入关键词。
+                   */
+                  if (document.documentElement.getAttribute('data-state') === 'results') {
+                    document.documentElement.setAttribute('data-state', 'default');
+                  }
+                }
+              })();
+            }
 
             /* ================= 假数据清洗 =================
              *

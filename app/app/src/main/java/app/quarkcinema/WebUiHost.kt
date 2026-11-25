@@ -74,26 +74,20 @@ fun WebUiHost(
      */
     fun loadPage(wv: WebView, href: String, state: String? = null) {
         val page = href.substringAfter(ASSET_BASE).substringBefore('?').substringBefore('#')
+        /*
+         * href 的 query 必须显式传给 HTML ——
+         * loadDataWithBaseURL 后 location.search 是空的（实测），
+         * 靠 historyUrl 带 query 不解决问题。脚本统一读 window.__QUERY__。
+         */
+        val query = href.substringAfter('?', "").substringBefore('#')
         val ctx = wv.context.applicationContext
-        val html = BridgeAssets.inlineHtml(ctx, ASSET_BASE + page)
+        val html = BridgeAssets.inlineHtml(ctx, ASSET_BASE + page, query)
         if (html == null) {
             wv.loadUrl(resolveAssetUrl(href))
             return
         }
-        val baseUrl = ASSET_BASE
-        /*
-         * baseURL 要带一个唯一的历史项，否则 WebView 把多次
-         * loadDataWithBaseURL 当成同一页，返回键语义会乱。
-         */
-        /*
-         * historyUrl 要保留 href 的完整 query ——
-         * detail.html?work=xxx / drive-files.html?src=xxx&fid=xxx
-         * 这些参数页面脚本靠 location.search 读，丢了就渲染错内容。
-         */
-        val suffix = href.substringAfter(ASSET_BASE).substringAfter('?')
-            .let { if (it == href) "" else "?$it" }
-        val historyUrl = baseUrl + page + suffix
-        wv.loadDataWithBaseURL(baseUrl, html, "text/html", "utf-8", historyUrl)
+        val historyUrl = ASSET_BASE + page + if (query.isBlank()) "" else "?$query"
+        wv.loadDataWithBaseURL(ASSET_BASE, html, "text/html", "utf-8", historyUrl)
     }
 
     fun navigateOrBack(fallbackHref: String, tryHistoryBack: Boolean) {
@@ -221,9 +215,20 @@ fun WebUiHost(
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
-                        view?.let {
-                            historyState.intValue = if (it.canGoBack() && !isRootAssetUrl(url)) 1 else 0
-                        }
+                        /*
+                         * depth 由页面脚本 bridge-core.js 权威上报
+                         * （syncDepth → AndroidBridge.setDepth → onDepthChanged）。
+                         * 它读 window.__PAGE__ 判断当前是不是根页，准确。
+                         *
+                         * 这里**绝不能**用 WebView 的 canGoBack() 覆盖它 ——
+                         * tab 切换走 loadDataWithBaseURL 会累积历史，
+                         * 根页上 canGoBack() 也是 true，覆盖了就把
+                         * BackHandler 误开，返回退到「刚才点过的根页」，
+                         * 要退完整栈才出桌面（Master 报的现象）。
+                         *
+                         * 也不要用这里的 url 判断：loadDataWithBaseURL 的
+                         * onPageFinished url 有时只有 baseURL，取不到页面名。
+                         */
                         url?.let(onPageChanged)
                     }
 
@@ -296,7 +301,7 @@ private object BridgeAssets {
      *
      * @return 内联后的 HTML 文本；读取失败返回 null（走原始字节流，退化为无桥接）。
      */
-    fun inlineHtml(context: Context, url: String?): String? {
+    fun inlineHtml(context: Context, url: String?, query: String = ""): String? {
         val name = pageBaseName(url)
         val assetPath = url.orEmpty()
             .substringAfter(ASSET_BASE)
@@ -328,7 +333,7 @@ private object BridgeAssets {
              * （file:///android_asset/ui/），页面名丢失。注入 __PAGE__
              * 让 bridge-core.js 的 page() 能拿到真实页面名。
              */
-            append("<script>window.__PAGE__ = ${jsString(name)};</script>\n")
+            append("<script>window.__PAGE__ = ${jsString(name)}; window.__QUERY__ = ${jsString(query)};</script>\n")
             if (core.isNotEmpty()) {
                 append("<script>\ntry {\n$core\n} catch (e) { console.error('bridge-core', e); }\n</script>\n")
             }

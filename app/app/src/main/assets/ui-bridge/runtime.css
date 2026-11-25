@@ -113,7 +113,15 @@ html, body {
 }
 .search-real-input::-webkit-search-cancel-button { display: none; }
 
-.empty-only {
+/*
+ * 运行时动态空态专用 class。
+ *
+ * 早先用 .empty-only 是错的 —— 那是设计稿 search.html 里
+ * 「搜索首页」容器的 class（[data-state=default] 控制显隐），
+ * 给它加 padding/居中/字号不仅污染设计稿容器，还把「最近搜索」
+ * 整块往下推了 122px。两者必须分开。
+ */
+.so-empty {
   padding: 36px 16px;
   text-align: center;
   color: var(--text-dim);

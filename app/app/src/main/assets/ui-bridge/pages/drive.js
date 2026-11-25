@@ -162,7 +162,7 @@
   var VIDEO_EXT = /\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|rmvb|mpg|mpeg|3gp|iso)$/i;
   var AUDIO_EXT = /\.(mp3|flac|aac|wav|m4a|ogg|ape|opus)$/i;
 
-  var dp = new URLSearchParams(location.search);
+  var dp = B.query();
   var src = dp.get('src') || 'quark';
   var curFid = dp.get('fid') || '0';
   var curNameParam = dp.get('name') || '';

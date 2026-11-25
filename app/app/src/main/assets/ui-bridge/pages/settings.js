@@ -121,7 +121,7 @@
   var badge = B.q('.head-badge');
   if (badge) badge.textContent = sn.devMode ? '\u8fd0\u884c\u4e2d' : '\u672a\u5f00\u542f';
 
-  var spDev = new URLSearchParams(location.search);
+  var spDev = B.query();
   var reqState = spDev.get('state');
   var tabState = (reqState === 'logs' || reqState === 'files' || reqState === 'debug' || reqState === 'status')
     ? reqState

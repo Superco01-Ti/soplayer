@@ -50,6 +50,34 @@
   }
 
   function ensureViewportAndTheme() {
+    /*
+     * ============ URL ?state= → data-state（通用机制） ============
+     *
+     * 设计稿靠 `<html data-state="X">` + CSS 切各种子态（连接页的
+     * webdav/smb、刮削的 setup/running/done、网盘的 rename 弹层…）。
+     * 设计台自己有 stateScript() 读 ?state= 写到 data-state，
+     * 但我们的 App 内联时没有这步 —— 于是点「添加 WebDAV/SMB」
+     * 跳到 connect.html?state=webdav，页面却停在默认 connect 态，
+     * 弹出了夸克登录。
+     *
+     * 这里补上同一机制：读 URL 的 state，校验它是 dsh-states 声明过的值，
+     * 再写进 data-state。一处修复所有带 dsh-states 的页。
+     */
+    try {
+      var qs = window.__QUERY__ || location.search.replace(/^\?/, '');
+      var st = new URLSearchParams(qs).get('state');
+      if (st && /^[A-Za-z0-9_-]{1,32}$/.test(st)) {
+        var metaStates = q('meta[name="dsh-states"]');
+        var declared = (metaStates && metaStates.getAttribute('content') || '')
+          .split(/[,，;；\n]+/)
+          .map(function (x) { return (x.trim().split(/[:：]/)[0] || '').trim(); });
+        if (!declared.length || declared.indexOf(st) >= 0) {
+          document.documentElement.setAttribute('data-state', st);
+          window.__dshState = st;
+        }
+      }
+    } catch (e) {}
+
     var m = q('meta[name="viewport"]');
     if (!m) {
       m = document.createElement('meta');
@@ -75,7 +103,7 @@
     if (!host) return;
     host.innerHTML = '';
     var e = document.createElement('div');
-    e.className = 'empty-only';
+    e.className = 'so-empty';
     e.textContent = text;
     host.appendChild(e);
   }
@@ -227,6 +255,13 @@
     q: q,
     qa: qa,
     page: function () { return pageName(location.pathname); },
+    /*
+     * loadDataWithBaseURL 下 location.search 是空的，页面参数由原生
+     * 注入到 window.__QUERY__。所有页面脚本统一从这里读参数。
+     */
+    query: function () {
+      return new URLSearchParams(window.__QUERY__ || location.search.replace(/^\?/, ''));
+    },
     hasBridge: hasBridge,
     fmtBytes: fmtBytes,
     fmtFileSize: fmtFileSize,

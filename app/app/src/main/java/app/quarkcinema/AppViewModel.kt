@@ -450,11 +450,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val crumbs = crumbsOf(current)
         if (crumbs != null && crumbs.isNotEmpty()) return true
 
-        // 搜索页是根，没有退路
+        /*
+         * 四个 Tab 根页（搜索/媒体库/网盘总览/设置）都是根，没有退路 ——
+         * 返回键应交系统退出 App，不能注册 BackHandler 吞掉。
+         *
+         * 这里必须与 onBackPressed 逐项一致。曾漏了 Library：
+         * canGoBack=true 但 onBackPressed=false，BackHandler 吃掉了事件
+         * 却什么都不退，用户要按很多次才偶然出桌面。
+         */
         return when (current) {
-            is Screen.Search, is Screen.Accounts, is Screen.Settings -> false
+            is Screen.Search, is Screen.Accounts, is Screen.Settings,
+            is Screen.Library -> false
             is Screen.Files, is Screen.Drive, is Screen.Play,
-            is Screen.Library, is Screen.WorkDetail, is Screen.DevMode, is Screen.OtherMedia -> true
+            is Screen.WorkDetail, is Screen.DevMode, is Screen.OtherMedia -> true
         }
     }
 

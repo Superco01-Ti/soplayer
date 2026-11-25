@@ -20,7 +20,7 @@
 
     var parent = firstCard.parentNode;
     [].slice.call(parent.children).forEach(function (n) {
-      if (n.matches && n.matches('a.mini, a.gcard, .mini, .gcard, .empty-only')) {
+      if (n.matches && n.matches('a.mini, a.gcard, .mini, .gcard, .empty-only, .so-empty')) {
         parent.removeChild(n);
       }
     });

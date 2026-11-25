@@ -2,15 +2,12 @@
   var B = window.SoBridge;
   if (!B || !B.hasBridge()) return;
 
-  var dp = new URLSearchParams(location.search);
-  var wid = dp.get('work');
-  if (!wid || !/^\d+$/.test(wid)) {
-    /*
-     * 没有 work 参数（深链丢失 / 直接打开）时，设计稿里的假标题、
-     * 假选集、假演员还在 DOM 里。cleanFakes 只清假链接，清不掉它们。
-     * 这里盖一层全屏空态，明确告诉用户「没选作品」，
-     * 而不是让人看见一部根本不存在的《伟大的长征》。
-     */
+  /*
+   * 盖一层全屏空态，挡住设计稿里写死的假标题 / 假选集 / 假演员。
+   * cleanFakes 只清假链接，清不掉假文本，必须靠这层遮罩。
+   */
+  function showBlank(msg) {
+    if (B.q('.detail-blank')) return; // 幂等，别叠两层
     var screen = B.q('.screen') || document.body;
     var blank = document.createElement('div');
     blank.className = 'detail-blank';
@@ -20,12 +17,18 @@
       'gap:14px;text-align:center;padding:24px;box-sizing:border-box;';
     blank.innerHTML =
       '<div style="font-size:15px;color:var(--text-dim,#888);line-height:1.7;white-space:pre-line">' +
-      '\u6ca1\u6709\u9009\u4e2d\u4f5c\u54c1\n\u8bf7\u4ece\u6d77\u62a5\u5899\u70b9\u4e00\u90e8\u7247\u5b50\u8fdb\u5165' + '</div>' +
+      msg + '</div>' +
       '<a href="home.html" data-back style="color:var(--accent,#7c5cff);font-size:14px;' +
       'text-decoration:none;padding:10px 18px;border:1px solid currentColor;border-radius:999px">' +
       '\u8fd4\u56de\u6d77\u62a5\u5899</a>';
     screen.appendChild(blank);
     B.cleanFakes();
+  }
+
+  var dp = B.query();
+  var wid = dp.get('work');
+  if (!wid || !/^\d+$/.test(wid)) {
+    showBlank('\u6ca1\u6709\u9009\u4e2d\u4f5c\u54c1\n\u8bf7\u4ece\u6d77\u62a5\u5899\u70b9\u4e00\u90e8\u7247\u5b50\u8fdb\u5165');
     return;
   }
 
@@ -424,8 +427,16 @@
       } else {
         renderEpisodesForSeason(curWork, { season: 1, episodes: [] });
       }
+    } else {
+      /*
+       * 有 work 参数但后端没这部作品（清数据 / 深链过期）——
+       * 不能让设计稿的假标题假演员留在页面上装成真作品。
+       */
+      showBlank('\u627e\u4e0d\u5230\u8fd9\u90e8\u4f5c\u54c1\n\u53ef\u80fd\u8fd8\u6ca1\u522e\u524a\uff0c\u6216\u6570\u636e\u5df2\u88ab\u6e05\u7406');
     }
-  } catch (e) {}
+  } catch (e) {
+    showBlank('\u8bfb\u53d6\u4f5c\u54c1\u4fe1\u606f\u5931\u8d25\n\u8bf7\u7a0d\u540e\u91cd\u8bd5');
+  }
 
   B.cleanFakes();
 })();

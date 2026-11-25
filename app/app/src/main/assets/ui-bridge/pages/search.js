@@ -120,7 +120,7 @@
     if (!resHost) return;
     resHost.innerHTML = '';
     var div = document.createElement('div');
-    div.className = 'empty-only';
+    div.className = 'so-empty';
     div.style.display = 'block';
     div.textContent = text;
     resHost.appendChild(div);
@@ -282,7 +282,7 @@
     });
   };
 
-  var sp = new URLSearchParams(location.search);
+  var sp = B.query();
   var qParam = (sp.get('q') || '').trim();
   renderHistory(loadHistory());
 

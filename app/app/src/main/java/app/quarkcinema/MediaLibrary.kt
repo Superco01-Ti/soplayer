@@ -531,6 +531,22 @@ class MediaLibrary(
     private val metaCache = HashMap<Int, Meta>()
     private var metaLoaded = false
 
+    /*
+     * 用户手动指定的分类（tmdbId → "movie" / "tv" / "variety" / "other"）。
+     *
+     * ## 为什么单独存，不寄生在 Meta 里（真机 bug）
+     *
+     * 早先 manualCategory 存在 Meta 里，于是：
+     * · 纠错一部**元信息还没缓存**的作品时，metaCache 里没有它 →
+     *   setManualCategory 直接 return（静默失败，分类不生效）
+     * · 补一条占位 Meta 又会**污染元信息**（标题/海报/简介被清空）
+     *
+     * 手动分类是**用户决定**，和 TMDB 拉回来的元信息是两回事。
+     * 分开存，两边互不干扰。
+     */
+    private val manualCategories = HashMap<Int, String>()
+    private var manualLoaded = false
+
     /**
      * 读一条元信息。
      *
@@ -553,9 +569,26 @@ class MediaLibrary(
         return metaCache[tmdbId]
     }
 
+    /**
+     * 写入元信息。
+     *
+     * ## 为什么保留已有的 manualCategory
+     *
+     * 用户手动指定的分类是**用户决定**，不是 TMDB 说的。
+     * 重新识别（[ScrapeRunner] 拉回详情后 putMeta）会整体覆盖 Meta，
+     * 而新拉的详情里没有 manualCategory（[metaOf] 不带这个字段）——
+     * 不保留的话，用户纠错定的「综艺」会被一次重新识别抹掉。
+     *
+     * 只有显式传 null 想清除时才清除（改回「自动判断」）。
+     */
     fun putMeta(m: Meta) {
         ensureMetaLoaded()
-        metaCache[m.tmdbId] = m
+        val old = metaCache[m.tmdbId]
+        metaCache[m.tmdbId] = if (old != null && old.manualCategory != null && m.manualCategory == null) {
+            m.copy(manualCategory = old.manualCategory)
+        } else {
+            m
+        }
         persistMeta()
     }
 
@@ -565,17 +598,79 @@ class MediaLibrary(
      * @param category "movie" / "tv" / "variety" / "other"；
      *        null = 回到 TMDB 自动判断
      *
-     * ## 为什么存在元信息里
+     * ## 存哪儿
      *
-     * 分类是**这部作品**的属性，不是某个目录的。同一部剧可能有
-     * 三个目录（不同画质），用户纠错一次应该三个都变 ——
+     * **独立表** `manual_categories.json`（tmdbId → category）。
+     * Meta 里那份只是兼容镜像，判定分类时以独立表为准
+     * （见 [manualCategoryOf]）。
+     *
+     * 分类是**这部作品**的属性，不是某个目录的 —— 同一部剧可能有
+     * 三个目录（不同画质），用户纠错一次应该三个都变，
      * 存在 tmdbId 维度正好。
      */
     fun setManualCategory(tmdbId: Int, category: String?) {
+        ensureManualLoaded()
+        if (category.isNullOrBlank()) {
+            manualCategories.remove(tmdbId)
+        } else {
+            manualCategories[tmdbId] = category
+        }
+        persistManualCategories()
+        /*
+         * 同步写进 Meta（如果有）—— 兼容旧数据读法，
+         * 但**不再依赖它**：Meta 里没有这部作品也照样生效。
+         */
         ensureMetaLoaded()
-        val m = metaCache[tmdbId] ?: return
-        metaCache[tmdbId] = m.copy(manualCategory = category)
-        persistMeta()
+        metaCache[tmdbId]?.let { m ->
+            metaCache[tmdbId] = m.copy(manualCategory = category)
+            persistMeta()
+        }
+    }
+
+    /**
+     * 读这部作品的手动分类（null = 用自动判断）。
+     *
+     * 新表优先；没有再退回 Meta 里的（旧数据）。
+     */
+    fun manualCategoryOf(tmdbId: Int): String? {
+        ensureManualLoaded()
+        manualCategories[tmdbId]?.let { return it }
+        ensureMetaLoaded()
+        return metaCache[tmdbId]?.manualCategory
+    }
+
+    private fun ensureManualLoaded() {
+        if (manualLoaded) return
+        manualLoaded = true
+        try {
+            val f = File(dir, "manual_categories.json")
+            if (!f.exists()) return
+            val root = JSONObject(f.readText())
+            val arr = root.optJSONArray("items") ?: return
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optInt("tmdbId", 0)
+                val cat = o.optString("category", "")
+                if (id > 0 && cat.isNotBlank()) manualCategories[id] = cat
+            }
+        } catch (e: Exception) {
+            log?.invoke("读手动分类失败：${e.message}")
+        }
+    }
+
+    private fun persistManualCategories() {
+        try {
+            if (!dir.exists()) dir.mkdirs()
+            val arr = JSONArray()
+            for ((id, cat) in manualCategories) {
+                arr.put(JSONObject().put("tmdbId", id).put("category", cat))
+            }
+            File(dir, "manual_categories.json").writeText(
+                JSONObject().put("items", arr).toString()
+            )
+        } catch (e: Exception) {
+            log?.invoke("写手动分类失败：${e.message}")
+        }
     }
 
     // ============================================================ 聚合
@@ -882,8 +977,11 @@ class MediaLibrary(
             /*
              * manualCategory 优先于自动判断 —— 手动纠错的结果要尊重。
              * 综艺从剧集里分出来（TMDB type=Reality 或 genre 10764）。
+             *
+             * 走 manualCategoryOf 而不是 m.manualCategory：
+             * 手动分类存在独立表里，不依赖元信息缓存有没有这条作品。
              */
-            val category = m.manualCategory
+            val category = manualCategoryOf(tmdbId)
             when {
                 category == "movie" || (category == null && m.mediaType == 2) -> movies.add(work)
                 category == "variety" || (category == null && m.mediaType == 3 && m.isVariety) ->

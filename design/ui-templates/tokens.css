@@ -206,6 +206,49 @@ body {
   flex-direction: column;
 }
 
+/* ============================================================
+   隐藏开关控件（label 用来切换它）
+
+   ## 为什么必须钉在左上角（真机 bug）
+
+   这些 checkbox 是给 label 当开关用的，本身不可见。
+   **点 label 时浏览器会把焦点移到 checkbox**，
+   而浏览器为了让聚焦元素「滚进视野」会去滚祖先容器。
+
+   `.screen` 虽然是 `overflow: hidden`，但它仍是**可编程滚动**的容器 ——
+   于是浏览器把 `.screen` 滚了几百像素，
+   页面内容被顶上去，下方露出一大片空白（真机复现：点「拉取列表」后界面塌了）。
+
+   ## 修法
+   钉死 `top/left` —— 绝对定位元素一旦指定了 inset，
+   就不再用「静态位置」，浏览器聚焦它时无需滚动。
+
+   （`position: absolute` + `top: 0; left: 0` 相对于最近的
+   relative 祖先 `.screen`，正好落在容器左上角，看不见也不影响布局。）
+   ============================================================ */
+.hid-ctrl {
+  position: absolute;
+  top: 0;
+  left: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/*
+ * 同类隐藏开关 —— 各页自己起的名字，但毛病一样：
+ * 绝对定位 + 不可见 + 被 label 当开关用。
+ * 点 label 浏览器会把焦点移过去，浏览器为把它「滚进视野」
+ * 去滚 `.screen`（overflow:hidden 也拦不住程序性滚动），
+ * 结果页面被顶上去、下方露一大片空白。
+ *
+ * 统一钉在左上角：指定了 inset 就不再用静态位置，聚焦时无需滚动。
+ * 写在这里是为了让所有页共用一份（各页自己的定义已删）。
+ */
+:is(.syn-toggle, .season-inp, .src-inp, .mode-inp, .dir-inp, .hist-clear-chk) {
+  top: 0;
+  left: 0;
+}
+
 /* 状态栏 */
 .statusbar {
   display: flex;

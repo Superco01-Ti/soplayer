@@ -51,6 +51,30 @@
 
   function ensureViewportAndTheme() {
     /*
+     * ============ .screen 滚动复位（真机 bug 的兜底） ============
+     *
+     * 点 label 切换隐藏开关时，浏览器把焦点移到那个隐藏 checkbox，
+     * 为了让它「滚进视野」去滚祖先容器 —— `.screen` 虽是
+     * `overflow: hidden`，仍可被程序性滚动，于是页面被顶上去，
+     * 下方露出一大片空白。
+     *
+     * 根因已在 tokens.css 修掉（隐藏控件钉在左上角），
+     * 这里再兜一层：任何时候发现 .screen 被滚了就复位。
+     * 双保险 —— CSS 治本，JS 兜底。
+     */
+    try {
+      var scr = q('.screen');
+      if (scr) {
+        if (scr.scrollTop !== 0) scr.scrollTop = 0;
+        if (scr.scrollLeft !== 0) scr.scrollLeft = 0;
+        /* 焦点事件也会触发滚动，再兜一次 */
+        document.addEventListener('focusin', function () {
+          if (scr.scrollTop !== 0) scr.scrollTop = 0;
+        });
+      }
+    } catch (e2) {}
+
+    /*
      * ============ URL ?state= → data-state（通用机制） ============
      *
      * 设计稿靠 `<html data-state="X">` + CSS 切各种子态（连接页的

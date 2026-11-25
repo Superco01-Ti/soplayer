@@ -625,7 +625,7 @@
         B.q('.meta', a).textContent = sz || '\u89c6\u9891';
         a.addEventListener('click', function (ev) {
           ev.preventDefault();
-          try { AndroidBridge.play(v.fid, v.name || ''); } catch (err) {}
+          try { AndroidBridge.play(v.fid, v.name || '', false); } catch (err) {}
         });
         /* 视频也能重命名 */
         bindLongPress(a, v.fid, v.name || '');
@@ -651,7 +651,7 @@
         B.q('.meta', a).textContent = sz || '\u97f3\u9891';
         a.addEventListener('click', function (ev) {
           ev.preventDefault();
-          try { AndroidBridge.play(au.fid, au.name || ''); } catch (err) {}
+          try { AndroidBridge.play(au.fid, au.name || '', false); } catch (err) {}
         });
         box.appendChild(a);
       });
@@ -782,3 +782,4 @@
 
   B.cleanFakes();
 })();
+

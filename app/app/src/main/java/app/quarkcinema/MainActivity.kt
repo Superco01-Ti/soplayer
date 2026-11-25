@@ -559,6 +559,79 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
      */
 
     /**
+     * 压缩包 → 云解压 → 返回可播的产物 fid。
+     *
+     * ## 这是播放链路里的无感自动环节
+     *
+     * 上游把剧集打包成压缩包是常态（不是例外），
+     * 而压缩包不能直接播 —— VLC 不认 zip/rar 里的视频流。
+     * 所以用户点某一集时，这里自动走一遍云解压，
+     * 拿产物里的真实视频继续播。用户全程无感。
+     *
+     * ## 产物落在哪
+     *
+     * `/SoPlay云解压`（根目录下的专用目录）——
+     * 用户一眼能看出「这些是 App 产生的」。
+     * 同时记进账本，设置页开了「自动清理」的话下次启动会清掉。
+     *
+     * ## 挑哪个产物
+     *
+     * 一个压缩包通常就是一集（上游按集打包），
+     * 但保险起见按**集号**匹配：解压出多个视频时，
+     * 挑集号与当前这集一致的那个。
+     * 匹配不上就取第一个 —— 宁可播错一集，也不能播不了。
+     *
+     * @param archiveFid 压缩包 fid
+     * @param displayName 当前集的标题（用来对集号）
+     * @return 产物里可播视频的 fid
+     */
+    suspend fun extractForPlay(archiveFid: String, displayName: String?): String {
+        val cookie = store.cookie
+        if (cookie.isBlank()) throw IllegalStateException("请先登录夸克网盘")
+
+        /* 压缩包名：优先用页面给的标题，退回 fid（错误提示用得上） */
+        val archiveName = displayName?.substringBefore(" E")?.trim().orEmpty().ifBlank { archiveFid }
+
+        val ledger = ArchiveLedger(context)
+        val svc = ArchiveService(context, quark, ledger)
+
+        busyText = "正在云解压…"
+        val videos = svc.extractAndFindVideo(
+            cookie = cookie,
+            archiveFid = archiveFid,
+            archiveName = archiveName,
+            onProgress = { stage -> busyText = stage },
+        )
+
+        if (videos.isEmpty()) {
+            throw IllegalStateException("解压完成，但里面没找到可播放的视频")
+        }
+        if (videos.size == 1) return videos[0].fid
+
+        /*
+         * 多个产物：按集号挑。
+         *
+         * 标题形如「剧名 E12」→ 取 12；
+         * 产物名形如「12.mp4」/「剧名.S01.E12.mkv」→ 也解析出 12。
+         */
+        val wantEpisode = displayName?.substringAfterLast(" E", "")?.trim()?.toIntOrNull()
+        val picked = if (wantEpisode != null) {
+            videos.firstOrNull { v ->
+                val ep = NameParser.parseFile(v.name).episode
+                ep == wantEpisode
+            }
+        } else {
+            null
+        }
+        if (picked != null) {
+            Log.i("Archive", "云解压产物 ${videos.size} 个，按集号 $wantEpisode 选中 ${picked.name}")
+            return picked.fid
+        }
+
+        Log.w("Archive", "云解压产物 ${videos.size} 个，集号对不上（想要 $wantEpisode），取第一个")
+        return videos[0].fid
+    }
+    /**
      * Web 页面用的搜索：跑真实搜索并返回 hits。
      *
      * ## 和 runSearch() 的区别
@@ -598,12 +671,53 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
          * 而用户上一跳根本不是那里。
          */
         origin: PlayOrigin? = null,
+        /**
+         * 这是不是压缩包。
+         *
+         * ## 为什么需要这个参数
+         *
+         * 压缩包**不能直接播**（VLC 不认 zip/rar 里的视频流），
+         * 必须先云解压成真实文件。
+         *
+         * 页面侧本来就有这个信息（[MediaLibrary.EpisodeVariant.isArchive]
+         * 一路传到 episodes JSON），传过来省一次网络往返 ——
+         * 靠后端查文件名判断的话，播放前要多等一次 /file/info。
+         */
+        isArchive: Boolean = false,
     ) {
         busyText = "正在获取播放地址…"
         transientError = null
         try {
             val source = registry.get(sourceId)
                 ?: throw IllegalStateException("资源源不可用：$sourceId")
+
+            /*
+             * ============ 压缩包 → 云解压 → 播产物 ============
+             *
+             * 上游把剧集打包成压缩包（这是常态，不是例外），
+             * 直接播压缩包等于播了个寂寞。
+             *
+             * 这里做的是**无感的自动环节**：用户点某一集，
+             * 该集是压缩包 → 自动云解压 → 拿产物里的视频 → 继续播。
+             *
+             * 解压产物落在 /SoPlay云解压（专用目录），
+             * 并记进账本 —— 设置页开了「自动清理」的话，
+             * 下次启动会清掉（见 ArchiveService.cleanAll）。
+             */
+            var playFid = fid
+            if (isArchive) {
+                /*
+                 * 云解压是**夸克专属**能力（/archive/unarchive 是夸克的接口）。
+                 * 外部源（WebDAV/SMB）走不了 —— 它们的 fid 是路径，
+                 * 拿路径去请求夸克必然失败。
+                 *
+                 * 显式拦一道，不靠「外部源恰好不会传 isArchive」这种巧合。
+                 */
+                if (sourceId != SourceRegistry.QUARK_ID) {
+                    throw IllegalStateException("这个存储不支持云解压")
+                }
+                playFid = extractForPlay(fid, displayName)
+            }
 
             /*
              * 夸克要单独找字幕：session.cookie 含合并过的 __puus，
@@ -615,10 +729,10 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
             val name: String
             if (sourceId == SourceRegistry.QUARK_ID) {
                 val cookie = store.cookie
-                val base = quark.createPlaySession(cookie, fid)
+                val base = quark.createPlaySession(cookie, playFid)
                 busyText = "正在加载字幕…"
-                val n = displayName ?: quark.fileNameOf(cookie, fid)
-                val peers = siblings ?: quark.siblingsOf(cookie, fid)
+                val n = displayName ?: quark.fileNameOf(cookie, playFid)
+                val peers = siblings ?: quark.siblingsOf(cookie, playFid)
                 val subs = try {
                     quark.findSubtitlesFor(
                         cookie = base.cookie, videoName = n,
@@ -642,6 +756,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
             transientError = e.message ?: "播放失败"
         }
     }
+
 
     /**
      * 用户在选集面板里选定了具体文件 → 播放。
@@ -761,13 +876,14 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             deliver(json)
                         }
                     },
-                    onPlay = { fid, name ->
+                    onPlay = { fid, name, isArchive ->
                         scope.launch {
                             playVideo(
                                 fid = fid,
                                 siblings = null,
                                 displayName = name.ifBlank { null },
                                 origin = PlayOrigin.FromLibrary(null),
+                                isArchive = isArchive,
                             )
                         }
                     },

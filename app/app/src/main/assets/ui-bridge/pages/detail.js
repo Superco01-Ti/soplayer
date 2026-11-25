@@ -246,7 +246,7 @@
             ev.preventDefault();
             var v = ep.variants && ep.variants[0];
             if (v && v.fileFid) {
-              try { AndroidBridge.play(v.fileFid, w.title + ' E' + ep.episode); } catch (err) {}
+              try { AndroidBridge.play(v.fileFid, w.title + ' E' + ep.episode, !!v.isArchive); } catch (err) {}
             }
           });
           list.appendChild(a);
@@ -266,7 +266,7 @@
           ev.preventDefault();
           var v = ep.variants && ep.variants[0];
           if (v && v.fileFid) {
-            try { AndroidBridge.play(v.fileFid, w.title + ' E' + ep.episode); } catch (err) {}
+            try { AndroidBridge.play(v.fileFid, w.title + ' E' + ep.episode, !!v.isArchive); } catch (err) {}
           }
         });
         grid.appendChild(c);
@@ -287,7 +287,11 @@
         var fid = (firstV && firstV.fileFid) || (w.sources && w.sources[0] && w.sources[0].dirFid);
         var title = firstEp ? (w.title + ' E' + firstEp.episode) : w.title;
         if (fid) {
-          try { AndroidBridge.play(fid, title); } catch (err) {}
+          /*
+           * 压缩包要传 isArchive —— 后端据此自动云解压再播。
+           * 目录级回退（sources[0].dirFid）不是压缩包，传 false。
+           */
+          try { AndroidBridge.play(fid, title, !!(firstV && firstV.isArchive)); } catch (err) {}
         }
       };
     }
@@ -440,3 +444,4 @@
 
   B.cleanFakes();
 })();
+

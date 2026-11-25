@@ -41,7 +41,7 @@ fun WebUiHost(
     data: WebData? = null,
     /** 杂项能力（AI 配置 / 自建源 / 缩略图 / 搜索历史）。 */
     support: WebSupport? = null,
-    onPlay: (String, String) -> Unit = { _, _ -> },
+    onPlay: (String, String, Boolean) -> Unit = { _, _, _ -> },
     onListDir: (fid: String, sourceId: String, deliver: (String) -> Unit) -> Unit =
         { _, _, deliver -> deliver("{}") },
     onSearch: (keyword: String, deliver: (String) -> Unit) -> Unit =
@@ -240,8 +240,8 @@ fun WebUiHost(
             onLoadSeasonRequest = { tmdbId, season ->
                 onLoadSeason(tmdbId, season) { json -> evalCallback("__onSeasonEpisodes", json) }
             },
-            onPlay = { fid, name ->
-                mainHandler.post { if (fid.isNotBlank()) onPlay(fid, name) }
+            onPlay = { fid, name, isArchive ->
+                mainHandler.post { if (fid.isNotBlank()) onPlay(fid, name, isArchive) }
             },
             onListDir = { fid, sourceId ->
                 onListDir(fid, sourceId) { json -> evalCallback("__onDir", json) }
@@ -542,7 +542,7 @@ class WebBridge(
     private val onSaveContext: () -> String = { "{}" },
     private val onSaveFoldersRequest: (String) -> Unit = {},
     private val onLoadSeasonRequest: (Int, Int) -> Unit = { _, _ -> },
-    private val onPlay: (String, String) -> Unit = { _, _ -> },
+    private val onPlay: (String, String, Boolean) -> Unit = { _, _, _ -> },
     private val onListDir: (String, String) -> Unit = { _, _ -> },
     private val onSearch: (String) -> Unit = {},
     /* ---- 全量适配新增 ---- */
@@ -669,8 +669,15 @@ class WebBridge(
     @JavascriptInterface
     fun search(keyword: String) = onSearch(keyword)
 
+/**
+     * 播放某个文件。
+     *
+     * @param isArchive 这是压缩包 → 播放前自动云解压（无感）。
+     *   页面侧本来就有这个信息（episodes JSON 里的 variants[].isArchive）。
+     */
     @JavascriptInterface
-    fun play(fid: String, name: String) = onPlay(fid, name)
+    fun play(fid: String, name: String, isArchive: Boolean) =
+        onPlay(fid, name, isArchive)
 
     @JavascriptInterface
     fun getTheme(): String = onGetTheme()

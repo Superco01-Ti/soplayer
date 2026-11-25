@@ -151,9 +151,78 @@
     return b + ' B';
   }
 
+  /**
+   * 画海报块（背景图 + 角标）。
+   *
+   * 重建卡片和**原地更新**共用这一份 —— 刮削过程中元信息陆续到位，
+   * 海报从占位渐变变成真图、评分角标冒出来，两处各写一遍必然走样。
+   */
+  function paintPoster(p, w) {
+    var img = '';
+    if (hasBridge()) {
+      try { img = AndroidBridge.imageUrl(w.posterPath || '', 'small'); } catch (e) {}
+    }
+    /*
+     * 用 `background` 简写一次设完。
+     *
+     * 不能「先设 backgroundImage 再 background = '' 清占位渐变」——
+     * `background` 是简写属性，赋值会把 backgroundImage/Size/Position
+     * 一起重置，结果海报图被自己清掉（踩过）。
+     */
+    p.style.background = img
+      ? 'url("' + img + '") center / cover no-repeat'
+      : 'linear-gradient(160deg,#3A1A4A,#1A0B22)';
+
+    /* 角标整体重画：刮削前没有评分，补完才有 */
+    [].slice.call(p.querySelectorAll('.badge')).forEach(function (b) { b.remove(); });
+    if (w.sourceCount > 1) {
+      var b1 = document.createElement('span');
+      b1.className = 'badge badge-accent';
+      b1.textContent = w.sourceCount + '\u7248';
+      p.appendChild(b1);
+    }
+    if (w.voteAverage > 0) {
+      var b2 = document.createElement('span');
+      b2.className = 'badge badge-score';
+      b2.textContent = w.voteAverage.toFixed(1);
+      p.appendChild(b2);
+    }
+  }
+
+  /** 卡片副标题（年份 · 集数 / 电影）。 */
+  function cardSubText(w) {
+    var bits = [];
+    if (w.year) bits.push(w.year);
+    if (w.episodeCount > 0) bits.push(w.episodeCount + ' \u96c6');
+    else if (w.isMovie) bits.push('\u7535\u5f71');
+    return bits.join(' \u00b7 ');
+  }
+
+  /**
+   * 原地更新一张已有的卡片。
+   *
+   * 只改图、角标、文字，**不动 DOM 结构** —— 滚动位置和已解码的图都保住。
+   * 刮削补元信息时会反复刷新海报墙，重建 DOM 会让横向轨跳回开头、图闪一下。
+   */
+  function updateCard(card, w) {
+    var p = card.querySelector('.poster');
+    if (p) paintPoster(p, w);
+    var t = card.querySelector('.t');
+    if (t) t.textContent = w.title || '';
+    var s = card.querySelector('.s');
+    if (s) s.textContent = cardSubText(w);
+  }
+
   function posterCard(w, cls) {
     var a = document.createElement('a');
     a.className = cls || 'gcard';
+    /*
+     * 记下这部作品的 id。
+     *
+     * 刮削补元信息时会反复重绘海报墙 —— 靠它判断「还是不是同一批作品」，
+     * 是的话原地更新图片/文字，不重建 DOM（否则滚动位置会被重置、图会闪）。
+     */
+    if (w.tmdbId && w.tmdbId > 0) a.dataset.tmdb = String(w.tmdbId);
     if (w.tmdbId && w.tmdbId > 0) {
       a.href = 'detail.html?work=' + w.tmdbId;
     } else if (w.sources && w.sources[0] && w.sources[0].dirFid) {
@@ -170,30 +239,7 @@
 
     var p = document.createElement('div');
     p.className = 'poster';
-    var img = '';
-    if (hasBridge()) {
-      try { img = AndroidBridge.imageUrl(w.posterPath || '', 'small'); } catch (e) {}
-    }
-    if (img) {
-      p.style.backgroundImage = 'url("' + img + '")';
-      p.style.backgroundSize = 'cover';
-      p.style.backgroundPosition = 'center';
-    } else {
-      p.style.background = 'linear-gradient(160deg,#3A1A4A,#1A0B22)';
-    }
-
-    if (w.sourceCount > 1) {
-      var b1 = document.createElement('span');
-      b1.className = 'badge badge-accent';
-      b1.textContent = w.sourceCount + '\u7248';
-      p.appendChild(b1);
-    }
-    if (w.voteAverage > 0) {
-      var b2 = document.createElement('span');
-      b2.className = 'badge badge-score';
-      b2.textContent = w.voteAverage.toFixed(1);
-      p.appendChild(b2);
-    }
+    paintPoster(p, w);
     a.appendChild(p);
 
     var t = document.createElement('div');
@@ -203,11 +249,7 @@
 
     var s = document.createElement('div');
     s.className = 's';
-    var bits = [];
-    if (w.year) bits.push(w.year);
-    if (w.episodeCount > 0) bits.push(w.episodeCount + ' \u96c6');
-    else if (w.isMovie) bits.push('\u7535\u5f71');
-    s.textContent = bits.join(' \u00b7 ');
+    s.textContent = cardSubText(w);
     a.appendChild(s);
     return a;
   }
@@ -314,6 +356,7 @@
     fmtFileSize: fmtFileSize,
     emptyState: emptyState,
     posterCard: posterCard,
+    updateCard: updateCard,
     cleanFakes: cleanFakes
   };
 })();

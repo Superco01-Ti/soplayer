@@ -12,6 +12,19 @@
     return null;
   }
 
+  /**
+   * 填充一个横排。
+   *
+   * ## 同一批作品就原地更新，不重建 DOM
+   *
+   * 刮削补元信息时这个函数会被反复调用（每补完一部就来一次）。
+   * 每次都 `removeChild` + `appendChild` 的话：
+   *   · 横向轨的滚动位置跳回开头
+   *   · 已加载的海报重新解码，闪一下
+   *
+   * 所以先看「是不是还是这一批」——数量和 tmdbId 序列都对得上，
+   * 就只改图/角标/文字（[SoBridge.updateCard]）；对不上才重建。
+   */
   function fillRailSection(section, works) {
     if (!section) return;
     var box = section.querySelector('.rail-track, .rail-scroll, .scroll-x, .rail-body') || section;
@@ -19,10 +32,30 @@
     if (!firstCard) return;
 
     var parent = firstCard.parentNode;
-    [].slice.call(parent.children).forEach(function (n) {
-      if (n.matches && n.matches('a.mini, a.gcard, .mini, .gcard, .empty-only, .so-empty')) {
-        parent.removeChild(n);
+    var live = [].slice.call(parent.children).filter(function (n) {
+      return n.matches && n.matches('a.mini, a.gcard, .mini, .gcard');
+    });
+
+    /* —— 同一批作品：原地更新 —— */
+    var same = works && works.length > 0 && live.length === works.length;
+    if (same) {
+      for (var i = 0; i < works.length; i++) {
+        var cardId = live[i].dataset ? live[i].dataset.tmdb : null;
+        var want = works[i].tmdbId && works[i].tmdbId > 0 ? String(works[i].tmdbId) : null;
+        if (cardId !== want) { same = false; break; }
       }
+    }
+    if (same) {
+      works.forEach(function (w, k) { B.updateCard(live[k], w); });
+      var cntSame = section.querySelector('.rail-head .n, .rail-title .n, header .n, .count');
+      if (cntSame) cntSame.textContent = String(works.length);
+      return;
+    }
+
+    /* —— 不是同一批：清掉重建 —— */
+    live.forEach(function (n) { parent.removeChild(n); });
+    [].slice.call(parent.children).forEach(function (n) {
+      if (n.matches && n.matches('.empty-only, .so-empty')) parent.removeChild(n);
     });
 
     if (!works || !works.length) {
@@ -42,18 +75,48 @@
     if (cnt) cnt.textContent = String(works.length);
   }
 
+  /**
+   * 拉一次目录数据，重绘首页的四个横排。
+   *
+   * 抽成函数是因为它要被反复调用 —— 刮削过程中每补完一条元信息
+   * 前端就会收到状态推送，那时就把已经拿到的海报显示出来
+   * （而不是等整轮刮削结束）。
+   *
+   * 重绘本身是**原地更新**（见 [fillRailSection]），
+   * 所以反复调用不会让横向轨跳回开头、也不会让已加载的图闪。
+   */
+  function renderHomeRails() {
+    if (B.page() !== 'home.html') return;
+    try {
+      var cat = JSON.parse(AndroidBridge.catalog());
+      if (!cat || !cat.ok) return;
+      fillRailSection(railByLabel('\u5267\u96c6'), cat.tvShows);
+      fillRailSection(railByLabel('\u7535\u5f71'), cat.movies);
+      fillRailSection(railByLabel('\u7efc\u827a'), cat.variety);
+      fillRailSection(railByLabel('\u5176\u4ed6'), cat.others);
+    } catch (e) {}
+  }
+
+  /**
+   * 节流版重绘。
+   *
+   * 一轮刮削会推几十上百次状态（每部作品一次）。
+   * 每次都全量重拉 catalog 再重绘，既浪费又会让滚动卡顿 ——
+   * 收成「最多每 600ms 画一次」，观感上还是连续冒出来的。
+   */
+  var railRefreshTimer = null;
+  function scheduleRailRefresh(delayMs) {
+    if (railRefreshTimer) return;
+    railRefreshTimer = setTimeout(function () {
+      railRefreshTimer = null;
+      renderHomeRails();
+    }, typeof delayMs === 'number' ? delayMs : 600);
+  }
+
   var page = B.page();
 
   if (page === 'home.html') {
-    try {
-      var cat = JSON.parse(AndroidBridge.catalog());
-      if (cat && cat.ok) {
-        fillRailSection(railByLabel('\u5267\u96c6'), cat.tvShows);
-        fillRailSection(railByLabel('\u7535\u5f71'), cat.movies);
-        fillRailSection(railByLabel('\u7efc\u827a'), cat.variety);
-        fillRailSection(railByLabel('\u5176\u4ed6'), cat.others);
-      }
-    } catch (e) {}
+    renderHomeRails();
 
     try {
       var h = JSON.parse(AndroidBridge.hero());
@@ -238,6 +301,18 @@
       var s1 = B.q('.scrape-bar .lbl-run.done-sub, .scrape-bar .s.lbl-done');
       if (s1) s1.textContent = d.text || '\u5df2\u66f4\u65b0\u5a92\u4f53\u5e93';
       /*
+       * 结束这一轮就立刻按最终数据重绘一次。
+       *
+       * 刮削过程中是节流的（见 [scheduleRailRefresh]），
+       * 最后一次节流可能还没跑到就结束了 —— 这里补一次，
+       * 保证用户看到的是刮削后的完整结果，不用手动刷新页面。
+       */
+      if (railRefreshTimer) {
+        clearTimeout(railRefreshTimer);
+        railRefreshTimer = null;
+      }
+      renderHomeRails();
+      /*
        * 完成提示自动收起。
        *
        * 刮削是后台任务，完成后进度条没有继续留着的理由 ——
@@ -251,6 +326,16 @@
 
     /* running / proposing */
     root.setAttribute('data-state', d.phase === 'proposing' ? 'setup' : 'running');
+    /*
+     * 流式输出：刮削进行中就按已拿到的数据重绘。
+     *
+     * 后端每补完一条元信息就推一次状态（`fillMissingMeta` 的进度回调），
+     * 这时 `catalog()` 里那部作品的海报/评分已经有了 ——
+     * 立刻画出来，用户看到海报一张张冒出来，而不是干等进度条。
+     *
+     * 节流 600ms：一轮刮削可能推上百次，不节流会卡。
+     */
+    if (d.phase === 'running') scheduleRailRefresh();
     /* 重新开跑时取消上一轮的「完成自动收起」 */
     if (window.__scrapeDoneTimer) {
       clearTimeout(window.__scrapeDoneTimer);

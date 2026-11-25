@@ -197,6 +197,8 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
      * ScrapeStore 的内存缓存，每次重组新建一份等于把缓存全丢掉。
      */
     val webData = remember(viewModel) { WebData(viewModel) }
+    /* 转存业务流程（解析分享 → 挑源条目 → saveToDrive），和 UI 解耦 */
+    val saveService = remember(viewModel, quark) { SaveService(quark, viewModel) }
 
     val scope = rememberCoroutineScope()
 
@@ -799,6 +801,26 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             originLabel = "来自夸克云搜索",
                             shareUrl = shareUrl,
                         )
+                    },
+                    /*
+                     * 执行转存。
+                     *
+                     * 走 SaveService（解析分享 → 挑源条目 → saveToDrive），
+                     * 结果交给 deliver 推给页面切 done/failed 态。
+                     */
+                    onDoSaveRequest = { deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val targetFid = viewModel.saveTargetFid
+                            val targetName = viewModel.saveTargetName
+                            val json = try {
+                                val cookie = store.cookie
+                                val saved = saveService.save(cookie, targetFid)
+                                webData.saveResult(saved, targetFid, targetName)
+                            } catch (e: Exception) {
+                                webData.saveError(e.message ?: "转存失败")
+                            }
+                            deliver(json)
+                        }
                     },
                 )
             }

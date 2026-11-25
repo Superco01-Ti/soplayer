@@ -416,6 +416,21 @@ class WebData(
                 put("sizeBytes", p.sizeBytes)
                 put("originLabel", p.originLabel)
             }
+            /*
+             * 当前选中的目标目录。
+             *
+             * 页面底部「转存到 XX ›」要显示真实目录名，点它跳网盘那一层。
+             * 早先页面只能拿到 entryName，目标路径是设计稿写死的假值。
+             *
+             * fid="0" 是网盘根目录，名字用「我的网盘」（夸克根目录本身没有名字）。
+             */
+            val targetFid = viewModel.saveTargetFid
+            val targetName = viewModel.saveTargetName
+            put("target", JSONObject().apply {
+                put("fid", targetFid)
+                put("name", targetName.ifBlank { if (targetFid == "0") "我的网盘" else targetFid })
+                put("href", "drive-files.html?src=quark&fid=$targetFid")
+            })
         }.toString()
     }.getOrElse { err(it) }
 
@@ -428,11 +443,16 @@ class WebData(
     suspend fun saveFolders(fid: String): String = runCatching {
         val store = CookieStore(viewModel.getApplication())
         val all = QuarkApi().listAll(store.cookie, fid)
+        /*
+         * 记录当前目标目录 —— 页面底部「转存到 XX ›」靠它显示真实路径，
+         * 执行转存时也用它当 toPdirFid。
+         */
+        val dirs = all.filter { it.isDir }.sortedBy { it.name.lowercase() }
         JSONObject().apply {
             put("ok", true)
             put("fid", fid)
             put("items", JSONArray().also { arr ->
-                all.filter { it.isDir }.sortedBy { it.name.lowercase() }.forEach { e ->
+                dirs.forEach { e ->
                     arr.put(JSONObject().apply {
                         put("fid", e.fid)
                         put("name", e.name)
@@ -442,6 +462,33 @@ class WebData(
             })
         }.toString()
     }.getOrElse { err(it) }
+
+    /**
+     * 转存结果 → JSON。
+     *
+     * 成功给 `savedName` + 目标路径（页面切 done 态显示「已存到 XX」）；
+     * 失败给 `error`（页面切 failed 态显示真实原因）。
+     */
+    fun saveResult(savedName: String?, targetFid: String, targetName: String): String =
+        JSONObject().apply {
+            if (savedName != null) {
+                put("ok", true)
+                put("savedName", savedName)
+                put("target", JSONObject().apply {
+                    put("fid", targetFid)
+                    put("name", targetName.ifBlank { if (targetFid == "0") "我的网盘" else targetFid })
+                    put("href", "drive-files.html?src=quark&fid=$targetFid")
+                })
+            } else {
+                put("ok", false)
+                put("error", "转存失败")
+            }
+        }.toString()
+
+    fun saveError(message: String): String = JSONObject().apply {
+        put("ok", false)
+        put("error", message)
+    }.toString()
 
     /**
      * 当前目录的面包屑（真实导航路径）。

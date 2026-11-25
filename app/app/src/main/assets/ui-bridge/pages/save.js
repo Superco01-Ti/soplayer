@@ -2,10 +2,78 @@
   var B = window.SoBridge;
   if (!B || !B.hasBridge()) return;
 
+  var root = document.documentElement;
+  var curFid = '0';
+  var curName = '';
+  /* 面包屑路径栈：[[fid, name], …]，根目录是 ["0", "我的网盘"] */
+  var crumbPath = [['0', '\u6211\u7684\u7f51\u76d8']];
+
+  /* ---------- 状态切换 ---------- */
+  function setState(s) {
+    root.setAttribute('data-state', s);
+  }
+
+  /*
+   * 画面包屑：按真实路径逐级渲染，点某一级回退到那层。
+   * 设计稿原来写死「我的网盘 › 影视 › 剧集/电影/纪录片」，那是底稿。
+   */
+  function paintCrumbs() {
+    var nav = B.q('.crumbs');
+    if (!nav) return;
+    nav.innerHTML = '';
+    crumbPath.forEach(function (node, i) {
+      if (i > 0) {
+        var sep = document.createElement('span');
+        sep.className = 'sep';
+        sep.textContent = '\u203a';
+        nav.appendChild(sep);
+      }
+      var a = document.createElement('a');
+      a.className = 'crumb-lbl';
+      a.href = '#';
+      a.textContent = node[1];
+      a.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        /* 回退到这一级：截断路径并拉那一层的目录 */
+        crumbPath = crumbPath.slice(0, i + 1);
+        paintCrumbs();
+        paintTarget(node[0], node[1]);
+        try { AndroidBridge.saveFolders(node[0]); } catch (e) {}
+      });
+      nav.appendChild(a);
+    });
+  }
+
+  /* ---------- 目标路径显示（底部 + done 态） ---------- */
+  function paintTarget(fid, name) {
+    curFid = fid;
+    curName = name;
+    var href = 'drive-files.html?src=quark&fid=' + encodeURIComponent(fid);
+    var link = B.q('.confirm .target-link');
+    if (link) {
+      link.setAttribute('href', href);
+      var sp = B.q('span', link);
+      if (sp) sp.textContent = name;
+    }
+    var saved = B.q('.done-view .saved-link');
+    if (saved) {
+      saved.setAttribute('href', href);
+      saved.textContent = name;
+    }
+  }
+
+  /* ---------- 文件夹列表 ---------- */
   window.__onSaveDirs = function (json) {
     var d;
     try { d = JSON.parse(json); } catch (e) { return; }
-    if (!d || !d.ok) return;
+    if (!d || !d.ok) {
+      var box0 = B.q('.folders');
+      if (box0) {
+        box0.innerHTML = '';
+        B.emptyState(box0, (d && d.error) || '\u8bfb\u53d6\u76ee\u5f55\u5931\u8d25');
+      }
+      return;
+    }
     var box = B.q('.folders');
     if (!box) return;
     box.innerHTML = '';
@@ -31,17 +99,35 @@
       B.q('.meta', lab).textContent = it.itemCount > 0 ? (it.itemCount + ' \u4e2a\u5b50\u9879') : '\u76ee\u5f55';
       lab.addEventListener('click', function (ev) {
         ev.preventDefault();
+        /* 点进子目录：压栈、画面包屑、更新目标路径，再拉那一层 */
+        crumbPath.push([it.fid, it.name]);
+        paintCrumbs();
+        paintTarget(it.fid, it.name);
         try { AndroidBridge.saveFolders(it.fid); } catch (e) {}
       });
       box.appendChild(lab);
     });
   };
 
-  /*
-   * 没有任何待转存上下文时，把设计稿残留的「我的网盘 / 影视」面包屑、
-   * 假文件夹、底部「转存到当前文件夹」路径全部清掉，只留一句空态。
-   * 真实网盘里根本没有「影视」这个目录 —— 这些底稿不该出现在真实场景。
-   */
+  /* ---------- 转存结果（原生异步推回） ---------- */
+  window.__onSaveResult = function (json) {
+    var d;
+    try { d = JSON.parse(json); } catch (e) { return; }
+    if (d && d.ok) {
+      /* 成功：填真实目标路径，切完成态 */
+      if (d.target) paintTarget(d.target.fid, d.target.name);
+      var nm = B.q('.done-view .t');
+      if (nm) nm.textContent = '\u8f6c\u5b58\u5b8c\u6210';
+      setState('done');
+    } else {
+      /* 失败：显示真实原因，切失败态 */
+      var reason = B.q('.failed-view .s');
+      if (reason) reason.textContent = (d && d.error) || '\u8f6c\u5b58\u5931\u8d25\uff0c\u8bf7\u91cd\u8bd5';
+      setState('failed');
+    }
+  };
+
+  /* ---------- 无待转存上下文：只留空态 ---------- */
   function showNoPending() {
     var browse = B.q('.browse-view');
     if (browse) {
@@ -53,27 +139,75 @@
     });
   }
 
+  /* ---------- 入口 ---------- */
   var hasPending = false;
+  var target = null;
   try {
     var sc = JSON.parse(AndroidBridge.saveContext());
-    if (sc && sc.ok && sc.hasPending) {
-      hasPending = true;
-      var tEl = B.q('.txt .t');
-      if (tEl) tEl.textContent = sc.entryName;
-      var sEl = B.q('.txt .s');
-      if (sEl) {
-        var sizeTxt = B.fmtFileSize(sc.sizeBytes);
-        sEl.textContent = (sizeTxt ? sizeTxt + ' \u00b7 ' : '') + (sc.originLabel || '');
+    if (sc && sc.ok) {
+      target = sc.target || null;
+      if (sc.hasPending) {
+        hasPending = true;
+        var tEl = B.q('.txt .t');
+        if (tEl) tEl.textContent = sc.entryName;
+        var sEl = B.q('.txt .s');
+        if (sEl) {
+          var sizeTxt = B.fmtFileSize(sc.sizeBytes);
+          sEl.textContent = (sizeTxt ? sizeTxt + ' \u00b7 ' : '') + (sc.originLabel || '');
+        }
       }
     }
   } catch (e) {}
 
-  if (hasPending) {
-    /* 有上下文才拉真实目录列表重建文件夹选择 */
-    try { AndroidBridge.saveFolders('0'); } catch (e2) {}
-  } else {
+  if (!hasPending) {
     showNoPending();
+    B.cleanFakes();
+    return;
   }
+
+  /* 目标路径先用原生给的当前值，再拉目录（目录回调会按实际点击更新） */
+  if (target) {
+    paintTarget(target.fid, target.name);
+    /* 根目录固定是「我的网盘」；如果原生给的目标不是根，把它接在根后面 */
+    if (target.fid && target.fid !== '0') {
+      crumbPath = [['0', '\u6211\u7684\u7f51\u76d8'], [target.fid, target.name]];
+    }
+  }
+  paintCrumbs();
+
+  /* 「转存到当前文件夹」→ 真转存 */
+  var goBtn = B.q('.confirm .go');
+  if (goBtn) {
+    goBtn.removeAttribute('href');
+    goBtn.style.cursor = 'pointer';
+    goBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      if (goBtn.getAttribute('data-busy') === '1') return; // 防连点
+      goBtn.setAttribute('data-busy', '1');
+      setState('saving');
+      try {
+        AndroidBridge.doSave();
+      } catch (e) {
+        goBtn.removeAttribute('data-busy');
+        setState('browse');
+      }
+    });
+  }
+
+  /* 失败态「重试」→ 再转一次 */
+  var retryBtn = B.q('.failed-view [data-action="retry"]');
+  if (retryBtn) {
+    retryBtn.removeAttribute('href');
+    retryBtn.style.cursor = 'pointer';
+    retryBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      setState('saving');
+      try { AndroidBridge.doSave(); } catch (e) { setState('browse'); }
+    });
+  }
+
+  /* 拉根目录（真实网盘目录） */
+  try { AndroidBridge.saveFolders('0'); } catch (e2) {}
 
   B.cleanFakes();
 })();

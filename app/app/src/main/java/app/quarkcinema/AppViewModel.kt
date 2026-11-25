@@ -703,6 +703,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val shareUrl: String = "",
         /** 原始 fidToken（分享内文件的转存凭证）。 */
         val fidToken: String = "",
+        /**
+         * 分享里要转存的那个条目的 fid。
+         *
+         * 搜索结果只有「分享链接」，具体转存哪个文件/文件夹要解析分享后才知道。
+         * 解析结果放这里，save 页选完目标文件夹后直接用。
+         */
+        val sourceFid: String = "",
     )
 
     fun beginSave(
@@ -711,12 +718,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         originLabel: String = "",
         shareUrl: String = "",
         fidToken: String = "",
+        sourceFid: String = "",
     ) {
-        pendingSave = PendingSave(entryName, sizeBytes, originLabel, shareUrl, fidToken)
+        pendingSave = PendingSave(entryName, sizeBytes, originLabel, shareUrl, fidToken, sourceFid)
     }
 
     fun clearSave() {
         pendingSave = null
+        saveTargetFid = "0"
+        saveTargetName = ""
+    }
+
+    /**
+     * 只清「待转存条目」，保留目标目录。
+     *
+     * 转存成功后调：下次进 save 页不该还显示上一部片子，
+     * 但连续转存同一部剧的多集时，目标目录不该每次重选。
+     */
+    fun clearSavePending() {
+        pendingSave = null
+    }
+
+    /**
+     * 转存目标目录。
+     *
+     * 用户在 save 页点进某个文件夹，就把这里更新成那个目录 ——
+     * 底部「转存到 XX ›」显示的路径、以及真正执行转存时用的 toPdirFid，
+     * 都读这两个值。`"0"` 是网盘根目录。
+     */
+    var saveTargetFid by mutableStateOf("0")
+    var saveTargetName by mutableStateOf("")
+
+    fun setSaveTarget(fid: String, name: String) {
+        saveTargetFid = fid
+        saveTargetName = name
     }
 
     private companion object {

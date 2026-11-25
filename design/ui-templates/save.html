@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="dsh-design" content="app">
-<meta name="dsh-states" content="browse:浏览文件夹, saving:转存中, done:转存完成">
+<meta name="dsh-states" content="browse:浏览文件夹, saving:转存中, done:转存完成, failed:转存失败">
 <title>转存到网盘 · SoPlayer</title>
 <link rel="stylesheet" href="tokens.css">
 <style>
@@ -82,6 +82,11 @@
   .dir-inp { position: absolute; opacity: 0; pointer-events: none; }
   .folders { flex: 1; overflow-y: auto; padding: 0 var(--gutter); min-height: 0; }
   .folder { cursor: pointer; padding: var(--sp-2) 6px; margin: 0 -6px; border-radius: var(--radius-sm); }
+  /*
+   * 面包屑：脚本按真实路径填充，最后一项高亮。
+   * 早先这里是 radio + `#dir-xx:checked ~` 切四档假路径
+   * （我的网盘 / 影视 / 剧集 / 电影 / 纪录片）—— 真实网盘里没有那些目录。
+   */
   .crumbs .crumb-lbl {
     display: inline-flex;
     align-items: center;
@@ -93,28 +98,9 @@
     color: var(--text-dim);
     white-space: nowrap;
     cursor: pointer;
+    text-decoration: none;
   }
-  #dir-media:checked ~ .crumbs label[for="dir-media"],
-  #dir-tv:checked ~ .crumbs .crumb-sub,
-  #dir-movie:checked ~ .crumbs .crumb-sub,
-  #dir-doc:checked ~ .crumbs .crumb-sub { color: var(--text); font-weight: var(--fw-semibold); }
-
-  #dir-tv:checked ~ .folders label[for="dir-tv"],
-  #dir-movie:checked ~ .folders label[for="dir-movie"],
-  #dir-doc:checked ~ .folders label[for="dir-doc"] { background: var(--accent-soft); }
-
-  .confirm .where .p-sub { display: none; }
-  #dir-tv:checked ~ .confirm .where .p-tv,
-  #dir-movie:checked ~ .confirm .where .p-movie,
-  #dir-doc:checked ~ .confirm .where .p-doc { display: inline; }
-  .crumbs .sep-sub,
-  .crumbs .crumb-sub { display: none; }
-  #dir-tv:checked ~ .crumbs .sep-sub,
-  #dir-movie:checked ~ .crumbs .sep-sub,
-  #dir-doc:checked ~ .crumbs .sep-sub { display: inline; }
-  #dir-tv:checked ~ .crumbs .crumb-tv,
-  #dir-movie:checked ~ .crumbs .crumb-movie,
-  #dir-doc:checked ~ .crumbs .crumb-doc { display: inline-flex; }
+  .crumbs .crumb-lbl:last-child { color: var(--text); font-weight: var(--fw-semibold); }
 
   /* 底部确认条 */
   .confirm {
@@ -136,6 +122,28 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  /*
+   * 目标文件夹可点（跳到网盘那个目录）。
+   * 点击区做到 44px 高：原来只是一行文字，手指点不准。
+   */
+  .confirm .where .target-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    min-height: 44px;
+    margin: -12px 0 -12px -4px;
+    padding: 0 4px;
+    color: var(--accent);
+    text-decoration: none;
+    max-width: 46vw;
+  }
+  .confirm .where .target-link span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .confirm .where .target-link svg { flex-shrink: 0; opacity: .75; }
+  .confirm .where .target-link:active { opacity: .6; }
   .confirm .go {
     flex-shrink: 0;
     display: inline-flex;
@@ -191,6 +199,19 @@
   .done-view .t { font-size: var(--fs-title-s); font-weight: var(--fw-bold); }
   .done-view .s { font-size: var(--fs-label); color: var(--text-dim); line-height: var(--lh-relaxed); }
   .done-view .s b { color: var(--accent); font-weight: var(--fw-semibold); }
+  /* 完成态里的目标文件夹也能点进去看（和底部那个一致）
+     点击区要做到 44px 高：原来 56×34 手指点不准 */
+  .done-view .saved-link {
+    color: var(--accent);
+    font-weight: var(--fw-semibold);
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 2px;
+    margin: -13px 0 -13px -2px;
+  }
+  .done-view .saved-link:active { opacity: .6; }
   .done-actions { display: flex; gap: var(--sp-2); width: 100%; margin-top: var(--sp-4); }
   .done-actions a {
     flex: 1;
@@ -207,6 +228,40 @@
   [data-state="saving"] .backdrop { pointer-events: none; }
   .done-actions .primary { background: var(--accent-solid); color: #fff; }
   .done-actions .ghost { background: var(--surface); color: var(--text); border: 1px solid var(--divider); }
+
+  /* ---------- 失败态 ----------
+     真实转存会失败（分享过期 / 无权限 / 网络断），
+     必须给用户一个「看明白 + 能重试」的落点，而不是卡在 saving 转圈。 */
+  .failed-view { display: none; }
+  [data-state="failed"] .browse-view,
+  [data-state="failed"] .saving-view,
+  [data-state="failed"] .done-view { display: none; }
+  [data-state="failed"] .failed-view { display: flex; }
+  .failed-view {
+    flex: 1;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sp-3);
+    padding: 0 var(--gutter);
+    text-align: center;
+  }
+  /* 警示图标：用危险色描边，和完成态的绿勾拉开 */
+  .failed-view .fail-icon {
+    width: 64px; height: 64px;
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    background: color-mix(in srgb, var(--danger, #e5484d) 12%, transparent);
+    color: var(--danger, #e5484d);
+    margin-bottom: var(--sp-2);
+  }
+  .failed-view .t { font-size: var(--fs-title-s); font-weight: var(--fw-bold); }
+  .failed-view .s {
+    font-size: var(--fs-label); color: var(--text-dim);
+    line-height: var(--lh-relaxed);
+    /* 错误原因可能较长，限制行宽避免一行太长 */
+    max-width: 30em;
+  }
 </style>
 </head>
 <body>
@@ -229,11 +284,6 @@
 
     <!-- ============ 浏览态 ============ -->
     <div class="browse-view">
-      <input type="radio" name="save-dir" id="dir-media" class="dir-inp" checked>
-      <input type="radio" name="save-dir" id="dir-tv" class="dir-inp">
-      <input type="radio" name="save-dir" id="dir-movie" class="dir-inp">
-      <input type="radio" name="save-dir" id="dir-doc" class="dir-inp">
-
       <div class="sheet-head">
         <h2>转存到网盘</h2>
         <div class="entry-name">
@@ -243,92 +293,57 @@
             </svg>
           </div>
           <div class="txt">
-            <div class="t">伟大的长征 2026 全60集 4K 珍藏版</div>
-            <div class="s">128.5 GB · 来自夸克云搜索</div>
+            <div class="t" data-mock-text="save.entry.name">伟大的长征 2026 全60集 4K 珍藏版</div>
+            <div class="s"><span data-mock-text="save.entry.sizeLabel">128.5 GB</span> · <span data-mock-text="save.entry.origin">来自夸克云搜索</span></div>
           </div>
         </div>
       </div>
 
-      <!-- 面包屑（点击上层可回退目标目录） -->
-      <nav class="crumbs">
-        <label class="crumb-lbl" for="dir-media">我的网盘</label>
-        <span class="sep">›</span>
-        <label class="crumb-lbl" for="dir-media">影视</label>
-        <span class="sep sep-sub">›</span>
-        <span class="crumb-lbl crumb-sub crumb-tv">剧集</span>
-        <span class="crumb-lbl crumb-sub crumb-movie">电影</span>
-        <span class="crumb-lbl crumb-sub crumb-doc">纪录片</span>
+      <!--
+        面包屑：真实导航路径由脚本按当前目录填充（data-slot 是渲染锚点）。
+        设计稿原来写死「我的网盘 › 影视 › 剧集/电影/纪录片」靠 radio 切四档假路径 ——
+        真实网盘里没有「影视」这个目录，那是底稿。
+        初始只留根目录一项，进子目录后脚本追加。
+      -->
+      <nav class="crumbs" data-slot="crumbs">
+        <a class="crumb-lbl" href="#" data-fid="0" data-mock-text="save.target.name">我的网盘</a>
       </nav>
 
       <!-- 只列文件夹（后端 FolderPickerSheet 的规则） -->
-      <div class="folders">
-        <label class="folder" for="dir-tv">
-          <div class="ico">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
-            </svg>
-          </div>
-          <div class="body">
-            <div class="name">剧集</div>
-            <div class="meta">24 个文件夹</div>
-          </div>
-          <svg class="arrow" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-            <path d="m9 6 6 6-6 6"/>
-          </svg>
-        </label>
-
-        <label class="folder" for="dir-movie">
-          <div class="ico">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
-            </svg>
-          </div>
-          <div class="body">
-            <div class="name">电影</div>
-            <div class="meta">38 个文件</div>
-          </div>
-          <svg class="arrow" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-            <path d="m9 6 6 6-6 6"/>
-          </svg>
-        </label>
-
-        <label class="folder" for="dir-doc">
-          <div class="ico">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
-            </svg>
-          </div>
-          <div class="body">
-            <div class="name">纪录片</div>
-            <div class="meta">空文件夹</div>
-          </div>
-          <svg class="arrow" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-            <path d="m9 6 6 6-6 6"/>
-          </svg>
-        </label>
-      </div>
+      <!-- 只列文件夹（后端 FolderPickerSheet 的规则）；内容由脚本按真实目录填充 -->
+      <div class="folders" data-slot="folders"></div>
 
       <!-- 底部确认 -->
       <div class="confirm">
         <div class="where">
           <div class="k">转存到</div>
-          <div class="v">我的网盘 / 影视<span class="p-sub p-tv"> / 剧集</span><span class="p-sub p-movie"> / 电影</span><span class="p-sub p-doc"> / 纪录片</span></div>
+          <!--
+            目标文件夹可点：跳到网盘里那个目录，用户能先看看存进去会是什么样。
+            href 跟数据走（mock 的 save.target.href），真实值由桥接按用户选的目录填。
+          -->
+          <a class="v target-link" data-mock-attr="href: save.target.href"
+             href="drive-files.html?src=quark&amp;fid=0">
+            <span data-mock-text="save.target.path">我的网盘</span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                 stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m9 6 6 6-6 6"/>
+            </svg>
+          </a>
         </div>
-        <a class="go" href="save.html?state=saving">
+        <!-- 真实转存由桥接接管点击（执行 saveToDrive），不靠静态跳转 -->
+        <a class="go" data-action="save">
           转存到当前文件夹
         </a>
       </div>
     </div>
 
-    <!-- ============ 转存中态 ============ -->
+    <!-- ============ 转存中态 ============
+         真实转存是后端异步任务，用户只能等 ——
+         这里不该有「完成转存（预览）」这种手动推进的按钮。 -->
     <div class="saving-view">
       <div class="spinner"></div>
       <div class="t">正在转存…</div>
-      <div class="s">转存期间请勿用其他设备操作这个网盘<br>完成后会通知你</div>
-      <div class="done-actions" style="margin-top:var(--sp-3)">
-        <a class="primary" href="save.html?state=done">完成转存（预览）</a>
-        <a class="ghost" href="search.html?state=results">后台运行</a>
-      </div>
+      <div class="s">转存期间请勿用其他设备操作这个网盘<br>完成后会自动跳转</div>
     </div>
 
     <!-- ============ 完成态 ============ -->
@@ -339,10 +354,32 @@
         </svg>
       </div>
       <div class="t">转存完成</div>
-      <div class="s">已存到 <b>我的网盘 / 影视</b><br>去网盘播放，或继续搜索</div>
+      <div class="s">已存到
+        <!-- 完成后也能点进去看：跳到刚存的那个目录 -->
+        <a class="saved-link" data-mock-attr="href: save.saved.href"
+           href="drive-files.html?src=quark&amp;fid=0"
+           data-mock-text="save.saved.path">我的网盘</a>
+        <br>去网盘播放，或继续搜索</div>
       <div class="done-actions">
         <a class="primary" href="drive-files.html">去播放</a>
         <a class="ghost" href="search.html?state=results">继续搜索</a>
+      </div>
+    </div>
+
+    <!-- ============ 失败态 ============
+         分享过期 / 无权限 / 网络断 —— 说清原因，给重试和返回两条路。 -->
+    <div class="failed-view">
+      <div class="fail-icon">
+        <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="9"/>
+          <path d="M12 7v6M12 16.5v.01"/>
+        </svg>
+      </div>
+      <div class="t">转存失败</div>
+      <div class="s" data-mock-text="save.failReason">分享已失效，或这个资源不允许转存</div>
+      <div class="done-actions">
+        <a class="primary" data-action="retry">重试</a>
+        <a class="ghost" href="search.html?state=results">返回</a>
       </div>
     </div>
 

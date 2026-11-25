@@ -48,6 +48,8 @@ fun WebUiHost(
         { _, deliver -> deliver("{}") },
     onLoadSeason: (tmdbId: Int, season: Int, deliver: (String) -> Unit) -> Unit =
         { _, _, deliver -> deliver("{}") },
+    /** 执行转存：异步跑完把结果 JSON 交给 deliver（页面 __onSaveResult）。 */
+    onDoSaveRequest: (deliver: (String) -> Unit) -> Unit = { deliver -> deliver("{}") },
     /**
      * 拉起夸克登录（独立 Activity，结果异步回填）。
      * 登录成功后原生侧刷新账号快照，页面靠 [onAccountChanged] 得知。
@@ -219,6 +221,7 @@ fun WebUiHost(
             },
             onAckScrape = { mainHandler.post { onAckScrape() } },
             onSaveTmdbKey = { key -> data?.saveTmdbKey(key) ?: "{}" },
+            onDoSave = { onDoSaveRequest { json -> evalCallback("__onSaveResult", json) } },
         )
     }
 
@@ -464,6 +467,8 @@ class WebBridge(
     private val onSubscribeScrape: () -> Unit = {},
     private val onAckScrape: () -> Unit = {},
     private val onSaveTmdbKey: (String) -> String = { "{}" },
+    /** 执行转存：异步，结果推给 window.__onSaveResult。 */
+    private val onDoSave: () -> Unit = {},
 ) {
     @Volatile
     var depth: Int = 0
@@ -578,6 +583,15 @@ class WebBridge(
     /** 保存 TMDB 凭证（设置页输入框提交）。返回 `{"ok":…}`。 */
     @JavascriptInterface
     fun saveTmdbKey(key: String): String = onSaveTmdbKey(key)
+
+    /**
+     * 执行转存（save 页点「转存到当前文件夹」）。
+     *
+     * 结果异步推给 `window.__onSaveResult`：
+     * 成功 → 页面切 done 态；失败 → 切 failed 态显示真实原因。
+     */
+    @JavascriptInterface
+    fun doSave() = onDoSave()
 
     companion object {
         const val JS_NAME = "AndroidBridge"

@@ -1,0 +1,21 @@
+{
+  "save": {
+    "entry": {
+      "name": "伟大的长征 2026 全60集 4K 珍藏版",
+      "sizeLabel": "128.5 GB",
+      "origin": "来自夸克云搜索"
+    },
+    "target": {
+      "name": "我的网盘",
+      "path": "我的网盘",
+      "fid": "0",
+      "href": "drive-files.html?src=quark&fid=0"
+    },
+    "saved": {
+      "name": "我的网盘",
+      "path": "我的网盘",
+      "href": "drive-files.html?src=quark&fid=0"
+    },
+    "failReason": "分享已失效，或这个资源不允许转存"
+  }
+}

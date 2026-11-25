@@ -116,7 +116,26 @@
     });
   }
 
-  function showStatus(text) {
+  /*
+   * 「清空」最近搜索。
+   *
+   * 设计稿用 #hist-clear checkbox + CSS 切换（.hist 隐藏、.hist-empty 显示），
+   * 但**没有真的清数据** —— 之前那个 checkbox 只切了样式，历史还在。
+   *
+   * 这里补上真清：前端 sessionStorage + 后端搜索结果缓存。
+   * 两者都清 —— 用户点了「清空」，下次搜同一个词就不该再秒出旧结果。
+   */
+  var histClearChk = document.getElementById('hist-clear');
+  if (histClearChk) {
+    histClearChk.addEventListener('change', function () {
+      if (!histClearChk.checked) return;
+      try { sessionStorage.removeItem(histKey); } catch (e) {}
+      try { AndroidBridge.clearSearchHistory(); } catch (e) {}
+      renderHistory([]);
+    });
+  }
+
+    function showStatus(text) {
     if (!resHost) return;
     resHost.innerHTML = '';
     var div = document.createElement('div');

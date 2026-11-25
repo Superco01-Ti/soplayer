@@ -16,15 +16,127 @@
     return bytes >= 1099511627776 ? 'TB' : 'GB';
   }
 
-  if (page === 'drive.html') {
-    var acc = null;
-    var srcs = [];
-    var cat = null;
-    try { acc = JSON.parse(AndroidBridge.account()); } catch (e) {}
+  /*
+   * 网盘页的账号与源数据。
+   *
+   * 放顶层是因为「停用 / 移除源」之后要能重新渲染列表 ——
+   * 渲染函数在分支外，得能自己拿到最新数据。
+   */
+  var acc = null;
+  var srcs = [];
+
+  /** 重新拉账号和源（源状态变过之后要刷新）。 */
+  function reloadSources() {
+    try { acc = JSON.parse(AndroidBridge.account()); } catch (e) { acc = null; }
     try {
       var sr = JSON.parse(AndroidBridge.sources());
       if (sr && sr.ok && sr.items) srcs = sr.items;
-    } catch (e2) {}
+      else srcs = [];
+    } catch (e2) { srcs = []; }
+  }
+
+  /**
+   * 源列表渲染。
+   *
+   * 抽成函数是因为「停用 / 移除」之后要能重画一遍 ——
+   * 源状态变了，列表得跟着变。
+   */
+  function renderSources() {
+    var srcList = B.q('.source-list');
+    if (!srcList) return;
+    srcList.innerHTML = '';
+    var loggedIn = !!(acc && acc.ok && acc.loggedIn);
+    var totalCount = 0;
+
+    if (loggedIn) {
+      totalCount++;
+      var qaEl = document.createElement('a');
+      qaEl.className = 'source';
+      qaEl.href = 'drive-files.html?src=quark&fid=0&name=' + encodeURIComponent('\u6211\u7684\u7f51\u76d8');
+      var qMeta = (acc.nickname || '\u5df2\u767b\u5f55') +
+        (acc.memberType ? ' \u00b7 ' + acc.memberType : '') +
+        ' \u00b7 \u4e3b\u5b58\u50a8';
+      qaEl.innerHTML =
+        '<div class="mark quark">\u5938</div>' +
+        '<div class="body"><div class="name">\u5938\u514b\u7f51\u76d8</div><div class="addr"></div></div>' +
+        '<span class="state on"><span class="dot"></span>\u5df2\u8fde\u63a5</span>' +
+        '<svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
+      B.q('.addr', qaEl).textContent = qMeta;
+      srcList.appendChild(qaEl);
+    }
+
+    srcs.forEach(function (s) {
+      if (s.enabled) totalCount++;
+      var a = document.createElement('a');
+      a.className = 'source';
+      var kUp = (s.kind || 'webdav').toUpperCase();
+      var sName = s.displayName || kUp;
+      a.href = s.enabled
+        ? ('drive-files.html?src=' + encodeURIComponent(s.id) + '&fid=0&name=' + encodeURIComponent(sName))
+        : ('connect.html?state=' + (s.kind === 'smb' ? 'smb' : 'webdav'));
+      a.innerHTML =
+        '<div class="mark nas"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
+        '<rect x="2" y="3" width="20" height="6" rx="2"/><rect x="2" y="15" width="20" height="6" rx="2"/>' +
+        '<path d="M6 6h.01M6 18h.01"/></svg></div>' +
+        '<div class="body"><div class="name"></div><div class="addr"></div></div>' +
+        '<span class="state ' + (s.enabled ? 'on' : 'off') + '"><span class="dot"></span>' +
+        (s.enabled ? '\u5df2\u8fde\u63a5' : '\u672a\u8fde\u63a5') + '</span>' +
+        /* 「更多」：停用 / 移除。夸克那行不加（内置源关不掉） */
+        '<span class="more-btn" data-src-more="' + esc(s.id) + '" role="button" aria-label="\u6e90\u64cd\u4f5c">' +
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">' +
+        '<circle cx="12" cy="5" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="12" cy="19" r="1.4"/></svg>' +
+        '</span>';
+      B.q('.name', a).textContent = sName;
+      B.q('.addr', a).textContent = kUp + (s.baseUrl ? ' \u00b7 ' + s.baseUrl : '');
+      srcList.appendChild(a);
+    });
+
+    var cntSpan = srcList.previousElementSibling ? B.q('span', srcList.previousElementSibling) : null;
+    if (cntSpan) cntSpan.textContent = totalCount + ' \u4e2a\u5df2\u63a5\u5165';
+  }
+
+  /*
+   * 缩略图。
+   *
+   * ## 为什么是 base64 而不是图片地址
+   *
+   * 夸克的缩略图是两步跳转，CDN 地址里的 auth_key **约 3 小时过期**
+   * —— 直接把地址发给页面，过一会儿列表就全是裂图。
+   * 后端把字节存本地再内联给我们（见 WebSupport.thumbnail）。
+   *
+   * ## 为什么要分发
+   *
+   * 桥接的回调是全局的（window.__onThumb），不带"这是谁的图"。
+   * 所以这里按请求顺序排队，回调来了按序认领。
+   */
+  var thumbQueue = [];
+
+  function requestThumb(fid, holder) {
+    if (!holder) return;
+    thumbQueue.push({ fid: fid, holder: holder });
+    try { AndroidBridge.thumbnail(fid); } catch (e) {}
+  }
+
+  window.__onThumb = function (json) {
+    var d;
+    try { d = JSON.parse(json); } catch (e) { return; }
+    var job = thumbQueue.shift();
+    if (!job) return;
+    var data = d && d.data;
+    if (!data) return; /* 没缩略图 —— 保留渐变占位 */
+    var holder = job.holder;
+    if (!holder || !holder.parentNode) return;
+    var img = document.createElement('img');
+    img.src = 'data:image/jpeg;base64,' + data;
+    img.alt = '';
+    img.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;';
+    /* 缩略图盖在渐变上，播放键浮在上面 */
+    holder.insertBefore(img, holder.firstChild);
+  };
+
+  if (page === 'drive.html') {
+    var cat = null;
+    reloadSources();
     try { cat = JSON.parse(AndroidBridge.catalog()); } catch (e3) {}
 
     var loggedIn = !!(acc && acc.ok && acc.loggedIn);
@@ -102,53 +214,8 @@
       });
     }
 
-    var srcList = B.q('.source-list');
-    if (srcList) {
-      srcList.innerHTML = '';
-      var totalCount = 0;
-
-      if (loggedIn) {
-        totalCount++;
-        var qaEl = document.createElement('a');
-        qaEl.className = 'source';
-        qaEl.href = 'drive-files.html?src=quark&fid=0&name=' + encodeURIComponent('\u6211\u7684\u7f51\u76d8');
-        var qMeta = (acc.nickname || '\u5df2\u767b\u5f55') +
-          (acc.memberType ? ' \u00b7 ' + acc.memberType : '') +
-          ' \u00b7 \u4e3b\u5b58\u50a8';
-        qaEl.innerHTML =
-          '<div class="mark quark">\u5938</div>' +
-          '<div class="body"><div class="name">\u5938\u514b\u7f51\u76d8</div><div class="addr"></div></div>' +
-          '<span class="state on"><span class="dot"></span>\u5df2\u8fde\u63a5</span>' +
-          '<svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
-        B.q('.addr', qaEl).textContent = qMeta;
-        srcList.appendChild(qaEl);
-      }
-
-      srcs.forEach(function (s) {
-        if (s.enabled) totalCount++;
-        var a = document.createElement('a');
-        a.className = 'source';
-        var kUp = (s.kind || 'webdav').toUpperCase();
-        var sName = s.displayName || kUp;
-        a.href = s.enabled
-          ? ('drive-files.html?src=' + encodeURIComponent(s.id) + '&fid=0&name=' + encodeURIComponent(sName))
-          : ('connect.html?state=' + (s.kind === 'smb' ? 'smb' : 'webdav'));
-        a.innerHTML =
-          '<div class="mark nas"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
-          '<rect x="2" y="3" width="20" height="6" rx="2"/><rect x="2" y="15" width="20" height="6" rx="2"/>' +
-          '<path d="M6 6h.01M6 18h.01"/></svg></div>' +
-          '<div class="body"><div class="name"></div><div class="addr"></div></div>' +
-          '<span class="state ' + (s.enabled ? 'on' : 'off') + '"><span class="dot"></span>' +
-          (s.enabled ? '\u5df2\u8fde\u63a5' : '\u672a\u8fde\u63a5') + '</span>' +
-          '<svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
-        B.q('.name', a).textContent = sName;
-        B.q('.addr', a).textContent = kUp + (s.baseUrl ? ' \u00b7 ' + s.baseUrl : '');
-        srcList.appendChild(a);
-      });
-
-      var cntSpan = srcList.previousElementSibling ? B.q('span', srcList.previousElementSibling) : null;
-      if (cntSpan) cntSpan.textContent = totalCount + ' \u4e2a\u5df2\u63a5\u5165';
-    }
+    /* 源列表单独抽成函数 —— 停用/移除后要能重新渲染 */
+    renderSources();
 
     B.cleanFakes();
     return;
@@ -563,6 +630,8 @@
         /* 视频也能重命名 */
         bindLongPress(a, v.fid, v.name || '');
         box.appendChild(a);
+        /* 缩略图：异步拿，拿到再换掉渐变占位 */
+        requestThumb(v.fid, B.q('.thumb', a));
       });
     }
 
@@ -609,5 +678,107 @@
 
   requestDir();
   bindRenameConfirm();
+  /* ============================================================
+     自建源管理：停用 / 启用 / 移除
+
+     「更多」按钮 → 菜单 → 动作。
+     移除是不可逆的（删掉连接配置），所以要二次确认。
+     ============================================================ */
+
+  var curSrc = null;
+
+  function srcMenuState(s) {
+    document.documentElement.setAttribute('data-state', s);
+  }
+
+  function openSrcMenu(id) {
+    var s = null;
+    for (var i = 0; i < srcs.length; i++) {
+      if (srcs[i].id === id) { s = srcs[i]; break; }
+    }
+    if (!s) return;
+    curSrc = s;
+    var title = B.q('[data-slot="src-menu-title"]');
+    if (title) title.textContent = s.displayName || s.id;
+    var sub = B.q('[data-slot="src-menu-sub"]');
+    if (sub) {
+      sub.textContent = (s.kind || '').toUpperCase() + (s.baseUrl ? ' \u00b7 ' + s.baseUrl : '');
+    }
+    var label = B.q('[data-slot="src-toggle-label"]');
+    if (label) {
+      label.textContent = s.enabled ? '\u505c\u7528\u8fd9\u4e2a\u6e90' : '\u542f\u7528\u8fd9\u4e2a\u6e90';
+    }
+    srcMenuState('src-menu');
+  }
+
+  /* 「更多」按钮的点击 —— 委托到容器上绑定 */
+  var srcList2 = B.q('.source-list');
+  if (srcList2) {
+    srcList2.addEventListener('click', function (ev) {
+      var btn = ev.target.closest ? ev.target.closest('[data-src-more]') : null;
+      if (!btn) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      openSrcMenu(btn.getAttribute('data-src-more'));
+    });
+  }
+
+  var srcToggleBtn = B.q('[data-action="src-toggle"]');
+  if (srcToggleBtn) {
+    srcToggleBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      if (!curSrc) return;
+      var res = null;
+      try {
+        res = JSON.parse(AndroidBridge.setSourceEnabled(curSrc.id, !curSrc.enabled));
+      } catch (e) {}
+      if (res && res.ok) {
+        srcMenuState('idle');
+        /* 源状态变了 —— 重新拉数据再画，列表才跟得上 */
+        reloadSources();
+        renderSources();
+      }
+    });
+  }
+
+  var srcRemoveBtn = B.q('[data-action="src-remove"]');
+  if (srcRemoveBtn) {
+    srcRemoveBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      if (!curSrc) return;
+      /* 移除不可逆 —— 二次确认 */
+      var name = curSrc.displayName || curSrc.id;
+      if (!window.confirm('\u786e\u5b9a\u8981\u79fb\u9664\u300c' + name + '\u300d\uff1f\n\u8fde\u63a5\u914d\u7f6e\u4f1a\u88ab\u5220\u6389\uff0c\u53ef\u4ee5\u4e4b\u540e\u91cd\u65b0\u6dfb\u52a0\u3002')) {
+        return;
+      }
+      var res = null;
+      try {
+        res = JSON.parse(AndroidBridge.removeSource(curSrc.id));
+      } catch (e) {}
+      if (res && res.ok) {
+        srcMenuState('idle');
+        reloadSources();
+        renderSources();
+      }
+    });
+  }
+
+  var srcCloseBtn = B.q('[data-action="src-menu-close"]');
+  if (srcCloseBtn) {
+    srcCloseBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      srcMenuState('idle');
+    });
+  }
+
+  /* 点遮罩关菜单 */
+  var srcMask = B.q('.src-menu');
+  if (srcMask) {
+    srcMask.addEventListener('click', function (ev) {
+      if (ev.target !== srcMask) return;
+      srcMenuState('idle');
+    });
+  }
+
   B.cleanFakes();
 })();

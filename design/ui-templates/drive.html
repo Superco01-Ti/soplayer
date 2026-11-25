@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="dsh-design" content="app">
-<meta name="dsh-states" content="connected:已接入, empty:未接入">
+<meta name="dsh-states" content="connected:已接入, empty:未接入, src-menu:源操作菜单">
 <title>网盘 · SoPlayer</title>
 <link rel="stylesheet" href="tokens.css">
 <style>
@@ -210,6 +210,69 @@
   .source .state .dot { width: 7px; height: 7px; border-radius: 50%; }
   .state.on { color: var(--success); } .state.on .dot { background: var(--success); }
   .state.off { color: var(--warning); } .state.off .dot { background: var(--warning); }
+
+  /*
+   * 自建源的「更多」按钮：停用 / 启用 / 移除。
+   *
+   * 夸克本身不显示这按钮 —— 它是内置的、永远在、关不掉。
+   */
+  .source .more-btn {
+    flex-shrink: 0;
+    width: 44px; height: 44px;
+    display: inline-flex; align-items: center; justify-content: center;
+    color: var(--text-dim);
+    text-decoration: none;
+    cursor: pointer;
+    border-radius: var(--radius-sm);
+  }
+  .source .more-btn:active { background: var(--surface-high); }
+
+  /* 自建源操作菜单（点「更多」弹出的） */
+  .src-menu { display: none; }
+  [data-state="src-menu"] .src-menu {
+    position: absolute;
+    inset: 0;
+    z-index: 9;
+    background: rgba(10, 16, 14, .56);
+    backdrop-filter: blur(2px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 var(--sp-6) 110px;
+  }
+  .src-menu-card {
+    position: relative;
+    z-index: 1;
+    width: 100%;
+    background: var(--surface);
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-lg);
+    padding: var(--sp-5);
+  }
+  .src-menu-card h2 { font-size: var(--fs-title-s); font-weight: var(--fw-bold); margin-bottom: 4px; }
+  .src-menu-sub { font-size: var(--fs-caption); color: var(--text-dim); margin-bottom: var(--sp-4); }
+  .src-menu-list { display: flex; flex-direction: column; gap: var(--sp-2); }
+  .src-menu-item {
+    display: flex; align-items: center; gap: var(--sp-3);
+    min-height: 52px; padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--radius-sm);
+    background: var(--surface-high);
+    text-decoration: none; color: inherit; cursor: pointer;
+  }
+  .src-menu-item:active { opacity: .7; }
+  .src-menu-item.danger { color: var(--danger, #E5484D); }
+  .src-menu-item .sm-t { display: block; font-size: var(--fs-label); font-weight: var(--fw-semibold); }
+  .src-menu-item .sm-s { display: block; font-size: var(--fs-caption); color: var(--text-dim); margin-top: 2px; line-height: var(--lh-normal); }
+  .src-menu-item.danger .sm-s { color: inherit; opacity: .75; }
+  /* 次要按钮（取消）—— .cfg-btn 只在 settings.html 里定义，这儿用不了 */
+  .src-menu-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-height: 42px; padding: 0 18px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-high); color: var(--text);
+    font-size: var(--fs-label); font-weight: var(--fw-medium);
+    border: none; cursor: pointer;
+  }
   .source .chev { color: var(--text-dim); flex-shrink: 0; }
 
   .add-source {
@@ -648,6 +711,31 @@
       <span>设置</span>
     </a>
   </nav>
+
+  <!-- ==================== 自建源操作菜单 ==================== -->
+  <div class="src-menu">
+    <div class="src-menu-card">
+      <h2 data-slot="src-menu-title">家庭 NAS</h2>
+      <div class="src-menu-sub" data-slot="src-menu-sub">WebDAV · 192.168.1.10:5005</div>
+      <div class="src-menu-list">
+        <a class="src-menu-item" data-action="src-toggle">
+          <div>
+            <div class="sm-t" data-slot="src-toggle-label">停用这个源</div>
+            <div class="sm-s">停用后媒体库不再显示它的内容，配置还留着</div>
+          </div>
+        </a>
+        <a class="src-menu-item danger" data-action="src-remove">
+          <div>
+            <div class="sm-t">移除这个源</div>
+            <div class="sm-s">删掉连接配置，之后可以重新添加</div>
+          </div>
+        </a>
+      </div>
+      <div style="display:flex;justify-content:flex-end;margin-top:var(--sp-4)">
+        <button class="src-menu-btn" data-action="src-menu-close">取消</button>
+      </div>
+    </div>
+  </div>
 
 </div>
 </body>

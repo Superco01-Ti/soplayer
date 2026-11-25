@@ -39,6 +39,8 @@ fun WebUiHost(
     active: Boolean = true,
     bridge: WebBridge? = null,
     data: WebData? = null,
+    /** 杂项能力（AI 配置 / 自建源 / 缩略图 / 搜索历史）。 */
+    support: WebSupport? = null,
     onPlay: (String, String) -> Unit = { _, _ -> },
     onListDir: (fid: String, sourceId: String, deliver: (String) -> Unit) -> Unit =
         { _, _, deliver -> deliver("{}") },
@@ -59,6 +61,32 @@ fun WebUiHost(
     /** 重命名：结果交给 deliver（页面 __onRenameResult）。 */
     onRenameRequest: (fid: String, newName: String, sourceId: String, deliver: (String) -> Unit) -> Unit =
         { _, _, _, deliver -> deliver("{}") },
+
+    /* ---- 全量适配：杂项能力 ---- */
+    /** 测试 AI 连通性：结果交给 deliver（页面 __onAiTest）。 */
+    onTestAiRequest: (deliver: (String) -> Unit) -> Unit = { deliver -> deliver("{}") },
+    /** 缩略图：结果交给 deliver（页面 __onThumb）。 */
+    onThumbnailRequest: (fid: String, deliver: (String) -> Unit) -> Unit = { _, deliver -> deliver("{}") },
+
+    /* ---- 全量适配：纠错与重新识别 ---- */
+    /** 搜 TMDB 候选：结果交给 deliver（页面 __onCorrectSearch）。 */
+    onCorrectSearchRequest: (keyword: String, deliver: (String) -> Unit) -> Unit =
+        { _, deliver -> deliver("{}") },
+    /** 换 TMDB 归属：结果交给 deliver（页面 __onCorrectResult）。 */
+    onCorrectRebindRequest: (tmdbId: Int, newTmdbId: Int, title: String, mediaType: Int, deliver: (String) -> Unit) -> Unit =
+        { _, _, _, _, deliver -> deliver("{}") },
+    /** 改分类：结果交给 deliver（页面 __onCorrectResult）。 */
+    onCorrectCategoryRequest: (tmdbId: Int, category: String, deliver: (String) -> Unit) -> Unit =
+        { _, _, deliver -> deliver("{}") },
+    /** 降级到「其他视频」：结果交给 deliver（页面 __onCorrectResult）。 */
+    onCorrectMoveOtherRequest: (tmdbId: Int, deliver: (String) -> Unit) -> Unit =
+        { _, deliver -> deliver("{}") },
+    /** 重新识别单部：结果交给 deliver（页面 __onRescanResult）。 */
+    onRescanWorkRequest: (tmdbId: Int, deliver: (String) -> Unit) -> Unit =
+        { _, deliver -> deliver("{}") },
+    /** 「其他视频」条目认领：结果交给 deliver（页面 __onCorrectResult）。 */
+    onClaimOtherRequest: (fid: String, tmdbId: Int, title: String, mediaType: Int, deliver: (String) -> Unit) -> Unit =
+        { _, _, _, _, deliver -> deliver("{}") },
     /**
      * 拉起夸克登录（独立 Activity，结果异步回填）。
      * 登录成功后原生侧刷新账号快照，页面靠 [onAccountChanged] 得知。
@@ -183,6 +211,8 @@ fun WebUiHost(
         }
 
         WebBridge(
+            /* WebBridge 自己不认识 WebView —— 推结果的事交给外面做 */
+            push = { fn, json -> evalCallback(fn, json) },
             onDepthChanged = { d -> mainHandler.post { historyState.intValue = d } },
             onNavigate = { href -> navigateOrBack(href, tryHistoryBack = false) },
             onGoBack = { fallback -> navigateOrBack(fallback, tryHistoryBack = true) },
@@ -240,6 +270,33 @@ fun WebUiHost(
             onRename = { fid, name, src ->
                 onRenameRequest(fid, name, src) { json -> evalCallback("__onRenameResult", json) }
             },
+            /* ---- 全量适配：杂项能力 ---- */
+            onAiConfig = { support?.aiConfig() ?: "{}" },
+            onSaveAiConfig = { p, b, k, m -> support?.saveAiConfig(p, b, k, m) ?: "{}" },
+            onTestAi = { deliver -> onTestAiRequest { json -> deliver(json) } },
+            onExternalSources = { support?.externalSources() ?: "{}" },
+            onSetSourceEnabled = { id, en -> support?.setSourceEnabled(id, en) ?: "{}" },
+            onRemoveSource = { id -> support?.removeSource(id) ?: "{}" },
+            onClearSearchHistory = { support?.clearSearchHistory() ?: "{}" },
+            onThumbnail = { fid, deliver -> onThumbnailRequest(fid) { json -> deliver(json) } },
+            /* ---- 全量适配：纠错与重新识别 ---- */
+            onCorrectSearch = { kw, deliver -> onCorrectSearchRequest(kw) { json -> deliver(json) } },
+            onCorrectRebind = { id, nid, title, mt, deliver ->
+                onCorrectRebindRequest(id, nid, title, mt) { json -> deliver(json) }
+            },
+            onCorrectCategory = { id, cat, deliver ->
+                onCorrectCategoryRequest(id, cat) { json -> deliver(json) }
+            },
+            onCorrectMoveOther = { id, deliver ->
+                onCorrectMoveOtherRequest(id) { json -> deliver(json) }
+            },
+            onRescanWork = { id, deliver ->
+                onRescanWorkRequest(id) { json -> deliver(json) }
+            },
+            onClaimOther = { fid, id, title, mt, deliver ->
+                onClaimOtherRequest(fid, id, title, mt) { json -> deliver(json) }
+            },
+            onOtherMedia = { data?.otherMedia() ?: "{}" },
         )
     }
 
@@ -456,6 +513,13 @@ private object BridgeAssets {
  * 每个方法对应一个真实交互或同步只读快照查询。
  */
 class WebBridge(
+    /**
+     * 把结果推给页面上的 `window.<fn>(json)`。
+     *
+     * 由 effectiveBridge 注入（那边有 evalCallback，能访问 WebView）。
+     * WebBridge 自己只是纯 Kotlin 类，不认识 WebView。
+     */
+    private val push: (String, String) -> Unit = { _, _ -> },
     private val onDepthChanged: (Int) -> Unit = {},
     private val onNavigate: (String) -> Unit = {},
     private val onGoBack: (String) -> Unit = {},
@@ -494,6 +558,43 @@ class WebBridge(
     private val onSaveShareEntry: (String, String) -> Unit = { _, _ -> },
     /** 重命名：异步，结果推给 window.__onRenameResult。 */
     private val onRename: (String, String, String) -> Unit = { _, _, _ -> },
+
+    /* ---- 全量适配：杂项能力（AI 配置 / 自建源 / 缩略图 / 搜索历史） ---- */
+    /** AI 配置现状。同步返回 JSON。 */
+    private val onAiConfig: () -> String = { "{}" },
+    /** 保存 AI 配置。同步返回 JSON。 */
+    private val onSaveAiConfig: (String, String, String, String) -> String = { _, _, _, _ -> "{}" },
+    /** 测试 AI 连通性：异步，结果推给 window.__onAiTest。 */
+    private val onTestAi: (deliver: (String) -> Unit) -> Unit = { deliver -> deliver("{}") },
+    /** 自建源列表。同步返回 JSON。 */
+    private val onExternalSources: () -> String = { "{}" },
+    /** 启用/停用自建源。同步返回 JSON。 */
+    private val onSetSourceEnabled: (String, Boolean) -> String = { _, _ -> "{}" },
+    /** 移除自建源。同步返回 JSON。 */
+    private val onRemoveSource: (String) -> String = { "{}" },
+    /** 清空搜索历史。同步返回 JSON。 */
+    private val onClearSearchHistory: () -> String = { "{}" },
+    /** 视频缩略图：异步，结果推给 window.__onThumb。 */
+    private val onThumbnail: (String, deliver: (String) -> Unit) -> Unit = { _, deliver -> deliver("{}") },
+
+    /* ---- 全量适配：纠错与重新识别 ---- */
+    /** 搜 TMDB 候选：异步，结果推给 window.__onCorrectSearch。 */
+    private val onCorrectSearch: (String, deliver: (String) -> Unit) -> Unit = { _, deliver -> deliver("{}") },
+    /** 换 TMDB 归属：异步，结果推给 window.__onCorrectResult。 */
+    private val onCorrectRebind: (Int, Int, String, Int, deliver: (String) -> Unit) -> Unit =
+        { _, _, _, _, deliver -> deliver("{}") },
+    /** 改分类：异步，结果推给 window.__onCorrectResult。 */
+    private val onCorrectCategory: (Int, String, deliver: (String) -> Unit) -> Unit =
+        { _, _, deliver -> deliver("{}") },
+    /** 降级到「其他视频」：异步，结果推给 window.__onCorrectResult。 */
+    private val onCorrectMoveOther: (Int, deliver: (String) -> Unit) -> Unit = { _, deliver -> deliver("{}") },
+    /** 重新识别单部：异步，结果推给 window.__onRescanResult。 */
+    private val onRescanWork: (Int, deliver: (String) -> Unit) -> Unit = { _, deliver -> deliver("{}") },
+    /** 「其他视频」条目认领成影视：异步，结果推给 window.__onCorrectResult。 */
+    private val onClaimOther: (String, Int, String, Int, deliver: (String) -> Unit) -> Unit =
+        { _, _, _, _, deliver -> deliver("{}") },
+    /** 「其他视频」列表：同步返回 JSON。 */
+    private val onOtherMedia: () -> String = { "{}" },
 ) {
     @Volatile
     var depth: Int = 0
@@ -644,7 +745,84 @@ class WebBridge(
     @JavascriptInterface
     fun rename(fid: String, newName: String, sourceId: String) = onRename(fid, newName, sourceId)
 
+    /* ============ 全量适配：杂项能力 ============ */
+
+    /** AI 配置现状。 */
+    @JavascriptInterface
+    fun aiConfig(): String = onAiConfig()
+
+    /** 保存 AI 配置（provider / baseUrl / apiKey / model）。 */
+    @JavascriptInterface
+    fun saveAiConfig(provider: String, baseUrl: String, apiKey: String, model: String): String =
+        onSaveAiConfig(provider, baseUrl, apiKey, model)
+
+    /** 测试 AI 连通性。结果推 `window.__onAiTest`。 */
+    @JavascriptInterface
+    fun testAi() = onTestAi { json -> push("__onAiTest", json) }
+
+    /** 自建源列表。 */
+    @JavascriptInterface
+    fun externalSources(): String = onExternalSources()
+
+    /** 启用 / 停用自建源。 */
+    @JavascriptInterface
+    fun setSourceEnabled(id: String, enabled: Boolean): String = onSetSourceEnabled(id, enabled)
+
+    /** 移除自建源。 */
+    @JavascriptInterface
+    fun removeSource(id: String): String = onRemoveSource(id)
+
+    /** 清空搜索历史。 */
+    @JavascriptInterface
+    fun clearSearchHistory(): String = onClearSearchHistory()
+
+    /** 视频缩略图（base64）。结果推 `window.__onThumb`。 */
+    @JavascriptInterface
+    fun thumbnail(fid: String) = onThumbnail(fid) { json -> push("__onThumb", json) }
+
+    /* ============ 全量适配：纠错与重新识别 ============ */
+
+    /** 搜 TMDB 候选。结果推 `window.__onCorrectSearch`。 */
+    @JavascriptInterface
+    fun correctSearch(keyword: String) = onCorrectSearch(keyword) { json ->
+        push("__onCorrectSearch", json)
+    }
+
+    /** 换 TMDB 归属。结果推 `window.__onCorrectResult`。 */
+    @JavascriptInterface
+    fun correctRebind(tmdbId: Int, newTmdbId: Int, title: String, mediaType: Int) =
+        onCorrectRebind(tmdbId, newTmdbId, title, mediaType) { json ->
+            push("__onCorrectResult", json)
+        }
+
+    /** 改分类（movie / tv / variety）。结果推 `window.__onCorrectResult`。 */
+    @JavascriptInterface
+    fun correctCategory(tmdbId: Int, category: String) =
+        onCorrectCategory(tmdbId, category) { json -> push("__onCorrectResult", json) }
+
+    /** 降级到「其他视频」。结果推 `window.__onCorrectResult`。 */
+    @JavascriptInterface
+    fun correctMoveOther(tmdbId: Int) =
+        onCorrectMoveOther(tmdbId) { json -> push("__onCorrectResult", json) }
+
+    /** 重新识别单部。结果推 `window.__onRescanResult`。 */
+    @JavascriptInterface
+    fun rescanWork(tmdbId: Int) =
+        onRescanWork(tmdbId) { json -> push("__onRescanResult", json) }
+
+    /** 「其他视频」条目认领成影视。结果推 `window.__onCorrectResult`。 */
+    @JavascriptInterface
+    fun claimOther(fid: String, tmdbId: Int, title: String, mediaType: Int) =
+        onClaimOther(fid, tmdbId, title, mediaType) { json ->
+            push("__onCorrectResult", json)
+        }
+
+    /** 「其他视频」列表。 */
+    @JavascriptInterface
+    fun otherMedia(): String = onOtherMedia()
+
     companion object {
         const val JS_NAME = "AndroidBridge"
     }
 }
+

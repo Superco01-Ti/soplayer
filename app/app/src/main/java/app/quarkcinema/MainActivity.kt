@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -200,6 +199,12 @@ private fun renameErrorText(raw: String?): String {
     }
 }
 
+/** 纠错失败时的统一响应。 */
+private fun correctError(message: String): String = org.json.JSONObject().apply {
+    put("ok", false)
+    put("error", message)
+}.toString()
+
 @Composable
 private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -222,6 +227,35 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
     val webData = remember(viewModel) { WebData(viewModel) }
     /* 转存业务流程（解析分享 → 挑源条目 → saveToDrive），和 UI 解耦 */
     val saveService = remember(viewModel, quark) { SaveService(quark, viewModel) }
+    /* 杂项能力：AI 配置 / 自建源 / 缩略图 / 搜索历史 */
+    val webSupport = remember(viewModel, quark) { WebSupport(viewModel, quark) }
+
+    /**
+     * 按 tmdbId 从媒体库里找作品。
+     *
+     * 纠错的对象就是媒体库里的一部作品 —— 页面传 tmdbId 回来，
+     * 这里再从聚结果里定位到它（含 sources，纠错要改的就是它们）。
+     */
+    fun findWork(tmdbId: Int): MediaLibrary.Work? {
+        val scrape = viewModel.scrape
+        val cat = scrape.library.buildCatalog(
+            bindings = scrape.store.allSeries(),
+            files = scrape.store.allFiles(),
+        )
+        return (cat.movies + cat.tvShows + cat.variety + cat.others)
+            .firstOrNull { it.tmdbId == tmdbId }
+    }
+
+    /* 纠错业务逻辑（纯 Kotlin，与 Composable 共用同一份） */
+    val correctService = remember(viewModel, quark) {
+        CorrectService(
+            components = viewModel.scrape,
+            listDir = { fid ->
+                /* 降级到「其他」前要复核目录里有没有视频 */
+                quark.listDrive(store.cookie, fid)
+            },
+        )
+    }
 
     val scope = rememberCoroutineScope()
 
@@ -716,6 +750,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     startPage = current.webPageName(),
                     bridge = WebBridge(),
                     data = webData,
+                    support = webSupport,
                     onLoadSeason = { tmdbId, season, deliver ->
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                             val json = try {
@@ -931,6 +966,81 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                                 webData.renameError(renameErrorText(e.message))
                             }
                             deliver(json)
+                        }
+                    },
+                    /* ---- 全量适配：杂项能力 ---- */
+                    onTestAiRequest = { deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            deliver(webSupport.testAiConfig())
+                        }
+                    },
+                    onThumbnailRequest = { fid, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            deliver(webSupport.thumbnail(fid))
+                        }
+                    },
+                    /* ---- 全量适配：纠错与重新识别 ---- */
+                    onCorrectSearchRequest = { keyword, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            deliver(correctService.search(keyword))
+                        }
+                    },
+                    onCorrectRebindRequest = { tmdbId, newTmdbId, title, mediaType, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val work = findWork(tmdbId)
+                            if (work == null) {
+                                deliver(correctError("找不到这部作品"))
+                            } else {
+                                deliver(correctService.rebind(work, newTmdbId, title, mediaType))
+                            }
+                        }
+                    },
+                    onCorrectCategoryRequest = { tmdbId, category, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val work = findWork(tmdbId)
+                            if (work == null) {
+                                deliver(correctError("找不到这部作品"))
+                            } else {
+                                deliver(correctService.setCategory(work, category))
+                            }
+                        }
+                    },
+                    onCorrectMoveOtherRequest = { tmdbId, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val work = findWork(tmdbId)
+                            if (work == null) {
+                                deliver(correctError("找不到这部作品"))
+                            } else {
+                                deliver(correctService.moveToOther(work))
+                            }
+                        }
+                    },
+                    onRescanWorkRequest = { tmdbId, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val work = findWork(tmdbId)
+                            if (work == null) {
+                                deliver(correctError("找不到这部作品"))
+                            } else {
+                                viewModel.scrapeRunner.rescanWork(work) { ok ->
+                                    deliver(
+                                        org.json.JSONObject().apply {
+                                            put("ok", ok)
+                                            if (!ok) put("error", "重新识别失败")
+                                        else put("text", "已重新识别")
+                                        }.toString()
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    onClaimOtherRequest = { fid, tmdbId, title, mediaType, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val item = viewModel.scrape.otherMedia.get(fid)
+                            if (item == null) {
+                                deliver(correctError("找不到这条内容"))
+                            } else {
+                                deliver(correctService.claimFromOther(item, tmdbId, title, mediaType))
+                            }
                         }
                     },
                 )

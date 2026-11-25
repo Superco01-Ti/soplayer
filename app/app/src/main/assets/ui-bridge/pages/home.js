@@ -32,7 +32,12 @@
       return;
     }
 
-    works.forEach(function (w) { parent.appendChild(B.posterCard(w, 'mini')); });
+    works.forEach(function (w) {
+      var card = B.posterCard(w, 'mini');
+      /* 长按 → 操作菜单（重新识别 / 手动纠错） */
+      bindWorkLongPress(card, w);
+      parent.appendChild(card);
+    });
     var cnt = section.querySelector('.rail-head .n, .rail-title .n, header .n, .count');
     if (cnt) cnt.textContent = String(works.length);
   }
@@ -302,5 +307,221 @@
     } catch (e4) {}
   }
 
+  /* ============================================================
+     长按海报 → 操作菜单 → 重新识别 / 手动纠错
+
+     机制照抄重构前的 MediaLibraryPage：
+     长按海报 → 弹操作菜单 → 菜单里选动作。
+     弹层用 data-state 切（不进返回栈，关掉还是原来那一屏）。
+     ============================================================ */
+
+  var LONG_PRESS_MS = 550;
+  var curWork = null;      /* 当前操作的作品 */
+  var curWorkMeta = null;  /* 作品元信息 */
+
+  function workMenuState(s) {
+    document.documentElement.setAttribute('data-state', s);
+  }
+
+  function openWorkMenu(w) {
+    curWork = w;
+    curWorkMeta = w;
+    var title = B.q('[data-slot="menu-title"]');
+    if (title) title.textContent = w.title || '';
+    var sub = B.q('[data-slot="menu-sub"]');
+    if (sub) {
+      sub.textContent = '当前识别：TMDB ' + (w.tmdbId || 0) +
+        ' · ' + ((w.sources ? w.sources.length : 0)) + ' 个资源';
+    }
+    workMenuState('menu');
+  }
+
+  function closeWorkMenu() {
+    curWork = null;
+    workMenuState('idle');
+  }
+
+  function bindWorkLongPress(el, w) {
+    var timer = null;
+    var fired = false;
+
+    function clear() {
+      if (timer) { clearTimeout(timer); timer = null; }
+    }
+
+    el.addEventListener('touchstart', function () {
+      fired = false;
+      clear();
+      timer = setTimeout(function () {
+        fired = true;
+        openWorkMenu(w);
+      }, LONG_PRESS_MS);
+    }, { passive: true });
+
+    ['touchend', 'touchcancel', 'touchmove'].forEach(function (ev) {
+      el.addEventListener(ev, clear, { passive: true });
+    });
+
+    /* 长按后的 click 要吞掉，否则会误进详情页 */
+    el.addEventListener('click', function (ev) {
+      if (fired) {
+        fired = false;
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+    }, true);
+
+    el.addEventListener('contextmenu', function (ev) {
+      ev.preventDefault();
+      openWorkMenu(w);
+    });
+  }
+
+  /* ---------- 手动纠错面板 ---------- */
+
+  function openCorrectPanel() {
+    if (!curWork) return;
+    var sub = B.q('[data-slot="correct-sub"]');
+    if (sub) {
+      sub.textContent = '当前：TMDB ' + (curWork.tmdbId || 0) +
+        ' · ' + (curWork.sources ? curWork.sources.length : 0) + ' 个资源';
+    }
+    var kw = document.getElementById('correct-keyword');
+    if (kw) kw.value = curWork.title || '';
+    var res = B.q('[data-slot="correct-results"]');
+    if (res) res.innerHTML = '';
+    var err = B.q('[data-slot="correct-err"]');
+    if (err) { err.textContent = ''; err.classList.remove('show'); }
+    workMenuState('correct');
+  }
+
+  function correctErr(msg) {
+    var err = B.q('[data-slot="correct-err"]');
+    if (!err) return;
+    err.textContent = msg;
+    err.classList.add('show');
+  }
+
+  /* 原生回调：TMDB 候选 */
+  window.__onCorrectSearch = function (json) {
+    var d;
+    try { d = JSON.parse(json); } catch (e) { return; }
+    var res = B.q('[data-slot="correct-results"]');
+    if (!res) return;
+    res.innerHTML = '';
+    if (!d || !d.ok) {
+      correctErr((d && d.error) || '\u641c\u7d22\u5931\u8d25');
+      return;
+    }
+    var items = d.items || [];
+    if (!items.length) {
+      correctErr('\u6ca1\u641c\u5230\uff0c\u6362\u4e2a\u5173\u952e\u8bcd\u8bd5\u8bd5');
+      return;
+    }
+    items.forEach(function (c) {
+      var row = document.createElement('div');
+      row.className = 'correct-result';
+      row.innerHTML = '<div><div class="cr-t"></div><div class="cr-s"></div></div>';
+      row.querySelector('.cr-t').textContent = c.title || '';
+      row.querySelector('.cr-s').textContent =
+        (c.typeLabel || '') + ' · ' + (c.year || '?') + ' · ' + (c.id || '');
+      row.addEventListener('click', function () {
+        try {
+          AndroidBridge.correctRebind(curWork.tmdbId, c.id, c.title || '', c.mediaType || 3);
+        } catch (e) {}
+      });
+      res.appendChild(row);
+    });
+  };
+
+  /* 原生回调：纠错 / 重新识别的结果 */
+  window.__onCorrectResult = function (json) {
+    var d;
+    try { d = JSON.parse(json); } catch (e) { return; }
+    if (d && d.ok) {
+      workMenuState('idle');
+      /* 改完要重新拉媒体库，海报墙得反映出来 */
+      try { AndroidBridge.navigate('home.html'); } catch (e) { location.reload(); }
+    } else {
+      correctErr((d && d.error) || '\u64cd\u4f5c\u5931\u8d25');
+    }
+  };
+
+  window.__onRescanResult = function (json) {
+    var d;
+    try { d = JSON.parse(json); } catch (e) { return; }
+    if (d && d.ok) {
+      workMenuState('idle');
+      try { AndroidBridge.navigate('home.html'); } catch (e) { location.reload(); }
+    } else {
+      workMenuState('menu');
+      correctErr((d && d.error) || '\u91cd\u65b0\u8bc6\u522b\u5931\u8d25');
+    }
+  };
+
+  /* ---------- 菜单与面板的按钮 ---------- */
+
+  var rescanBtn = B.q('[data-action="rescan"]');
+  if (rescanBtn) {
+    rescanBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      if (!curWork) return;
+      try { AndroidBridge.rescanWork(curWork.tmdbId); } catch (e) {}
+    });
+  }
+
+  var correctBtn = B.q('[data-action="correct"]');
+  if (correctBtn) {
+    correctBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      openCorrectPanel();
+    });
+  }
+
+  var correctSearchBtn = B.q('[data-action="correct-search"]');
+  if (correctSearchBtn) {
+    correctSearchBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      var kw = document.getElementById('correct-keyword');
+      var q = kw ? kw.value.trim() : '';
+      if (!q) { correctErr('\u8f93\u5165\u7247\u540d'); return; }
+      var err = B.q('[data-slot="correct-err"]');
+      if (err) { err.textContent = ''; err.classList.remove('show'); }
+      try { AndroidBridge.correctSearch(q); } catch (e) {}
+    });
+  }
+
+  var correctCloseBtn = B.q('[data-action="correct-close"]');
+  if (correctCloseBtn) {
+    correctCloseBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      workMenuState('idle');
+    });
+  }
+
+  /* 改分类 */
+  B.qa('.cat-chip').forEach(function (chip) {
+    chip.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      if (!curWork) return;
+      var cat = chip.getAttribute('data-cat');
+      if (cat === 'other') {
+        try { AndroidBridge.correctMoveOther(curWork.tmdbId); } catch (e) {}
+      } else {
+        try { AndroidBridge.correctCategory(curWork.tmdbId, cat); } catch (e) {}
+      }
+    });
+  });
+
+  /* 点遮罩关掉弹层 */
+  B.qa('.work-menu, .correct-panel').forEach(function (mask) {
+    mask.addEventListener('click', function (ev) {
+      /* 点面板内部不关 */
+      if (ev.target !== mask) return;
+      workMenuState('idle');
+    });
+  });
+
   B.cleanFakes();
 })();
+

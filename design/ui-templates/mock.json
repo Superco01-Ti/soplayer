@@ -37,6 +37,11 @@
     "folderCount": 2,
     "videoCount": 3
   },
+  "work": {
+    "menuTitle": "伟大的长征",
+    "menuSub": "当前识别：TMDB 220850 · 2 个资源",
+    "correctSub": "当前：TMDB 220850 · 2 个资源"
+  },
   "rename": {
     "title": "重命名文件",
     "origName": "伟大的长征.2026.E14.2160p.WEB-DL.H265.mkv",

@@ -1,0 +1,236 @@
+package app.quarkcinema
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * 手动纠错的业务逻辑（**纯 Kotlin，不依赖 Compose**）。
+ *
+ * ## 为什么从 Composable 里抽出来
+ *
+ * 纠错最早写在一个 `@Composable` 弹窗里 —— 逻辑和 UI 缠在一起，
+ * 只能被 Compose 调用。
+ *
+ * 但现在 UI 在 WebView 里（设计台是唯一 UI 源码），
+ * Compose 那套弹窗已经不承载界面了。要让网页能纠错，
+ * 业务逻辑必须能脱离 Compose 调用 —— 这就是本类。
+ *
+ * 那套 Compose 弹窗已随重构删除（无人调用 = 死代码），
+ * 逻辑全部收在这里，Web 与原生共用同一份实现，不会走偏。
+ */
+class CorrectService(
+    private val components: ScrapeComponents,
+    /**
+     * 列目录。降级到「其他」前必须复核目录内容 ——
+     * 安装包目录里没有视频，不该进「其他视频」。
+     */
+    private val listDir: (suspend (String) -> List<DriveEntry>)? = null,
+) {
+
+    /**
+     * 搜 TMDB 候选 → JSON。
+     *
+     * 两种都搜（电影 + 剧集）：用户可能把电影错认成剧集。
+     */
+    suspend fun search(keyword: String): String = withContext(Dispatchers.IO) {
+        runCatching {
+            val client = components.tmdb
+                ?: return@runCatching fail("TMDB 没配置")
+            if (keyword.isBlank()) return@runCatching fail("输入片名")
+            val tv = client.searchBothLanguages(keyword, true, null)
+            val movie = client.searchBothLanguages(keyword, false, null)
+            val results = (tv + movie).distinctBy { it.id }
+            JSONObject().apply {
+                put("ok", true)
+                put("items", JSONArray().also { arr ->
+                    results.forEach { c ->
+                        arr.put(JSONObject().apply {
+                            put("id", c.id)
+                            put("title", c.localizedName.ifEmpty { c.originalName })
+                            put("typeLabel", c.typeLabel)
+                            put("year", c.year ?: 0)
+                            put("mediaType", c.mediaType)
+                        })
+                    }
+                })
+            }.toString()
+        }.getOrElse { fail(it.message ?: "搜索失败") }
+    }
+
+    /**
+     * 换 TMDB 归属（认错片了 → 改成正确的）。
+     *
+     * ## 为什么要 batch + IO 线程（真机 ANR）
+     *
+     * 336 条绑定逐个调 `correctFile` 时，每个都会 persist() 一次 ——
+     * 336 次完整序列化 + 写盘，原本还在主线程，直接把 UI 锁死：
+     * 「点一下卡住然后闪退」（数据其实写进去了）。
+     *
+     * batch 把它们攒成一次落盘；Dispatchers.IO 让落盘不占主线程。
+     *
+     * ## 为什么要按绑定类型分流
+     *
+     * 目录级走 `correctSeries`，文件级走 `correctFile` ——
+     * 两者是不同的表（真机：伟大的秀是几百条 files 绑定，
+     * 只调 correctSeries 会全盘失败）。
+     *
+     * 改完不需要额外「合并」动作：`buildCatalog` 按 tmdbId 分组，
+     * 同 id 的资源自动并到一部作品下。
+     */
+    suspend fun rebind(work: MediaLibrary.Work, tmdbId: Int, title: String, mediaType: Int): String =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                var n = 0
+                components.store.batch {
+                    for (src in work.sources) {
+                        val done = if (src.isFile) {
+                            components.store.correctFile(
+                                fileFid = src.dirFid,
+                                tmdbId = tmdbId,
+                                tmdbName = title,
+                                mediaType = mediaType,
+                            )
+                        } else {
+                            components.store.correctSeries(
+                                dirFid = src.dirFid,
+                                tmdbId = tmdbId,
+                                tmdbName = title,
+                                mediaType = mediaType,
+                            )
+                        }
+                        if (done) n++
+                    }
+                }
+                if (n > 0) {
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("changed", n)
+                    }.toString()
+                } else {
+                    /*
+                     * 一条都没改成功 —— 绑定表里找不到这些 fid。
+                     * 不能静默失败（用户以为点了没反应）。
+                     */
+                    fail("${work.sources.size} 个资源在绑定表里都找不到")
+                }
+            }.getOrElse { fail(it.message ?: "改绑定失败") }
+        }
+
+    /**
+     * 改分类（电影 / 剧集 / 综艺）。
+     *
+     * 只是给这部作品打一个手动分类标记，海报和简介都留着。
+     */
+    fun setCategory(work: MediaLibrary.Work, category: String): String = runCatching {
+        components.library.setManualCategory(work.tmdbId, category)
+        JSONObject().apply {
+            put("ok", true)
+            put("category", category)
+        }.toString()
+    }.getOrElse { fail(it.message ?: "改分类失败") }
+
+    /**
+     * 降级成「其他视频」。
+     *
+     * 删掉所有影视绑定，写进 other_media —— 首页不再显示，
+     * 「其他视频」分页里出现。
+     *
+     * ## 必须先校验目录内容（真机踩坑）
+     *
+     * 用户把某个被 TMDB 错认的**安装包目录**（`PR 2026 安装包`）
+     * 点「其他」降到「其他视频」，那个目录里其实只有 zip 和子目录，
+     * 一个视频都没有 —— 降进去就成了「其他视频」里播不了的垃圾。
+     *
+     * 所以落盘前先 listDir 看一眼：没有视频就只删绑定、不写 other。
+     * 那等于「这部作品我认不出来，也不该占着位置」，符合直觉。
+     */
+    suspend fun moveToOther(work: MediaLibrary.Work): String = withContext(Dispatchers.IO) {
+        runCatching {
+            /*
+             * 分两步：先在 suspend 环境里把「目录该不该收」算完
+             * （listDir 是挂起函数，不能进 batch 这种普通 inline 块），
+             * 再进 batch 做纯同步写。
+             */
+            val decisions = withContext(Dispatchers.IO) {
+                work.sources.map { src ->
+                    val keep = if (src.isFile) {
+                        VideoGuard.looksLikeVideoFile(src.dirName)
+                    } else {
+                        val entries = try {
+                            listDir?.invoke(src.dirFid)
+                        } catch (e: Exception) {
+                            null
+                        }
+                        entries != null && VideoGuard.looksLikeVideoDir(entries)
+                    }
+                    src to keep
+                }
+            }
+
+            withContext(Dispatchers.IO) {
+                val now = System.currentTimeMillis()
+                components.store.batch {
+                    for ((src, keep) in decisions) {
+                        if (src.isFile) components.store.removeFile(src.dirFid)
+                        else components.store.removeSeries(src.dirFid)
+
+                        if (keep) {
+                            /*
+                             * parentFid 留空：这里只知道作品级信息，
+                             * 不知道网盘父目录。「其他视频」播放走
+                             * fid 本身，不依赖 parentFid。
+                             */
+                            components.otherMedia.put(
+                                OtherMediaStore.Item(
+                                    fid = src.dirFid,
+                                    name = src.dirName,
+                                    parentFid = "",
+                                    sourceId = src.provider,
+                                    isDir = !src.isFile,
+                                    addedAt = now,
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            JSONObject().apply {
+                put("ok", true)
+                put("moved", decisions.count { it.second })
+                put("dropped", decisions.count { !it.second })
+            }.toString()
+        }.getOrElse { fail(it.message ?: "降级失败") }
+    }
+
+    /**
+     * 把「其他视频」里的一条纠成影视（反向操作）。
+     *
+     * 用户在「其他视频」里长按某条 → 搜一个正确的作品 → 认领。
+     */
+    suspend fun claimFromOther(item: OtherMediaStore.Item, tmdbId: Int, title: String, mediaType: Int): String =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val done = components.store.correctFile(
+                    fileFid = item.fid,
+                    tmdbId = tmdbId,
+                    tmdbName = title,
+                    mediaType = mediaType,
+                )
+                if (done) {
+                    components.otherMedia.remove(item.fid)
+                    JSONObject().apply {
+                        put("ok", true)
+                    }.toString()
+                } else {
+                    fail("这条不在绑定表里，认领不了")
+                }
+            }.getOrElse { fail(it.message ?: "认领失败") }
+        }
+
+    private fun fail(message: String): String = JSONObject().apply {
+        put("ok", false)
+        put("error", message)
+    }.toString()
+}

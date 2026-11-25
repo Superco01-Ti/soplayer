@@ -143,6 +143,105 @@
     }
 
     B.cleanFakes();
+  /* ============================================================
+     AI 配置（设置页）
+
+     设计稿这块的 UI 是齐的（服务商 / 地址 / Key / 模型 / 保存 / 测试），
+     但之前全是死的 —— 这里接上真的后端。
+
+     ## Key 的处理
+     读配置时**不回显明文**（原生只给 hasKey），输入框留空表示「不改」。
+     用户填了新的就写进去，没填就保留原来的。
+     ============================================================ */
+
+  var aiCfg = null;
+  try {
+    aiCfg = JSON.parse(AndroidBridge.aiConfig());
+  } catch (e) {}
+
+  if (aiCfg && aiCfg.ok) {
+    /* 服务商下拉：按后端给的预设重建（设计稿写死的那几个会过时） */
+    var sel = document.getElementById('ai-provider');
+    if (sel) {
+      sel.innerHTML = '';
+      (aiCfg.providers || []).forEach(function (p) {
+        var o = document.createElement('option');
+        o.value = p.id;
+        o.textContent = p.label;
+        if (p.id === aiCfg.provider) o.selected = true;
+        sel.appendChild(o);
+      });
+    }
+    var urlInp = document.getElementById('ai-url');
+    if (urlInp && aiCfg.baseUrl) urlInp.value = aiCfg.baseUrl;
+    var modelInp = document.getElementById('ai-model');
+    if (modelInp && aiCfg.model) modelInp.value = aiCfg.model;
+    /* Key 不回显 —— 留空表示不改 */
+    var keyInp = document.getElementById('ai-key');
+    if (keyInp) {
+      keyInp.value = '';
+      keyInp.setAttribute('placeholder', aiCfg.hasKey ? '已配置（留空表示不改）' : '填写 API Key');
+    }
+  }
+
+  /* 「保存」 */
+  var aiSaveBtn = B.q('.cfg-sub-btn[for="ai-save"]');
+  if (aiSaveBtn) {
+    aiSaveBtn.removeAttribute('for');
+    aiSaveBtn.style.cursor = 'pointer';
+    aiSaveBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      var sel0 = document.getElementById('ai-provider');
+      var url0 = document.getElementById('ai-url');
+      var key0 = document.getElementById('ai-key');
+      var model0 = document.getElementById('ai-model');
+      var res = null;
+      try {
+        res = JSON.parse(AndroidBridge.saveAiConfig(
+          sel0 ? sel0.value : '',
+          url0 ? url0.value.trim() : '',
+          key0 ? key0.value.trim() : '',
+          model0 ? model0.value.trim() : ''
+        ));
+      } catch (e) {}
+      var banner = B.q('.fb-ai-save');
+      if (banner) {
+        banner.textContent = (res && res.ok)
+          ? 'AI 配置已保存，识别与字幕任务将使用新配置。'
+          : '保存失败：' + ((res && res.error) || '未知错误');
+        banner.style.display = 'block';
+      }
+      if (res && res.ok && key0) key0.value = '';
+    });
+  }
+
+  /* 「测试连通性」 */
+  var aiTestBtn = B.q('.cfg-btn[for="ai-test"]');
+  if (aiTestBtn) {
+    aiTestBtn.removeAttribute('for');
+    aiTestBtn.style.cursor = 'pointer';
+    aiTestBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      var banner = B.q('.fb-ai-test');
+      if (banner) {
+        banner.textContent = '测试中…';
+        banner.style.display = 'block';
+      }
+      try { AndroidBridge.testAi(); } catch (e) {}
+    });
+  }
+
+  /* 原生回调：连通性测试结果 */
+  window.__onAiTest = function (json) {
+    var d;
+    try { d = JSON.parse(json); } catch (e) { return; }
+    var banner = B.q('.fb-ai-test');
+    if (!banner) return;
+    banner.textContent = (d && d.ok)
+      ? ('测试通过 · ' + (d.message || 'HTTP 200'))
+      : ('测试失败：' + ((d && d.message) || '未知错误'));
+    banner.style.display = 'block';
+  };
     return;
   }
 
@@ -243,6 +342,7 @@
       });
     }
   }
+
 
   B.cleanFakes();
 })();

@@ -223,6 +223,35 @@ class WebData(
     }.getOrElse { err(it) }
 
     /**
+     * 「其他视频」里被用户降级过来的条目（[OtherMediaStore]）。
+     *
+     * 和 [others] 的区别：
+     * · [others] 是聚合出来的「没认出来的影视」—— 刮削时就没匹配上
+     * · 这个是**用户主动降级**的：作品页点「其他」剥掉影视信息挪过来
+     *
+     * 用户能在「其他视频」里长按某条 → 认领成影视（见 CorrectService.claimFromOther）。
+     */
+    fun otherMedia(): String = runCatching {
+        val store = viewModel.scrape.otherMedia
+        JSONObject().apply {
+            put("ok", true)
+            put("items", JSONArray().also { arr ->
+                store.all().forEach { it ->
+                    arr.put(JSONObject().apply {
+                        put("fid", it.fid)
+                        put("name", it.name)
+                        put("parentFid", it.parentFid)
+                        put("sourceId", it.sourceId)
+                        put("isDir", it.isDir)
+                        put("addedAt", it.addedAt)
+                    })
+                }
+            })
+            put("total", store.count())
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
      * 把目录条目包成列表响应的 JSON。
      *
      * 真正的 API 调用在 [WebBridge.listDir] 那边的协程里做 ——

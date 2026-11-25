@@ -1,0 +1,226 @@
+package app.quarkcinema
+
+import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Web 页面需要、后端已有的那几项「杂项能力」。
+ *
+ * ## 为什么要单独一层
+ *
+ * 这些能力分属不同的 Store / Api（AI 配置在 [AiConfig]，缩略图在
+ * [ThumbStore] + [QuarkApi]，自建源在 [ExternalSourceStore]…），
+ * 桥接层要一个个转发的话，[WebUiHost] 会长出一堆形状各异的回调。
+ *
+ * 这里收一层：**每个方法对应一个页面动作**，输入输出都是页面要的形状，
+ * 桥接层只负责转发和回调。
+ */
+class WebSupport(
+    private val viewModel: AppViewModel,
+    private val quark: QuarkApi,
+) {
+
+    private fun ctx(): Context = viewModel.getApplication()
+
+    // ============================================================ AI 配置
+
+    /**
+     * AI 配置现状 → JSON（设置页填表单用）。
+     *
+     * 只回显配置的**状态**，不回 apiKey 明文 ——
+     * 页面上的 Key 输入框显示掩码，用户改了就填新的。
+     */
+    fun aiConfig(): String = runCatching {
+        val cfg = AiConfig(ctx())
+        JSONObject().apply {
+            put("ok", true)
+            put("provider", cfg.currentProvider.name)
+            put("protocol", cfg.protocol.id)
+            put("baseUrl", cfg.baseUrl)
+            put("model", cfg.model)
+            put("isReady", cfg.isReady)
+            put("hasKey", cfg.apiKey.isNotBlank())
+            put("lastTestOk", cfg.lastTestOk)
+            put("lastTestMessage", cfg.lastTestMessage)
+            put("lastTestAt", cfg.lastTestAt)
+            /* 预设服务商：页面的下拉框要 */
+            put("providers", JSONArray().also { arr ->
+                AiConfig.Provider.entries.forEach { p ->
+                    arr.put(JSONObject().apply {
+                        put("id", p.name)
+                        put("label", p.label)
+                        put("defaultBaseUrl", p.baseUrl)
+                        put("supportsModelList", p.supportsModelList)
+                    })
+                }
+            })
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * 保存 AI 配置。
+     *
+     * @param providerId 服务商 id（OPENAI / DEEPSEEK…）
+     * @param baseUrl 自定义端点，空 = 用预设
+     * @param apiKey 空 = 不改（保留原值）
+     * @param model 模型名
+     */
+    fun saveAiConfig(
+        providerId: String,
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+    ): String = runCatching {
+        val cfg = AiConfig(ctx())
+        val prov = AiConfig.Provider.entries.firstOrNull { it.name == providerId }
+            ?: throw IllegalArgumentException("不认识的服务商")
+        cfg.currentProvider = prov
+        if (baseUrl.isNotBlank()) cfg.baseUrl = baseUrl
+        if (apiKey.isNotBlank()) cfg.apiKey = apiKey
+        if (model.isNotBlank()) cfg.model = model
+        JSONObject().apply {
+            put("ok", true)
+            put("isReady", cfg.isReady)
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * 连通性测试（设置页「测试连通性」按钮）。
+     *
+     * 成功 → 带上服务端回显的耗时；失败 → 把原因说清楚。
+     */
+    suspend fun testAiConfig(): String = withContext(Dispatchers.IO) {
+        runCatching {
+            val cfg = AiConfig(ctx())
+            if (!cfg.isReady) {
+                return@runCatching JSONObject().apply {
+                    put("ok", false)
+                    put("error", "先填齐服务商、Key 和模型")
+                }.toString()
+            }
+            val client = AiClient(cfg)
+            val r = client.test()
+            JSONObject().apply {
+                put("ok", r.ok)
+                put("message", r.message)
+                r.echo?.let { put("echo", it) }
+                put("model", cfg.model)
+            }.toString()
+        }.getOrElse { err(it) }
+    }
+
+    // ============================================================ 自建源管理
+
+    /**
+     * 自建源列表 → JSON（网盘页源列表用）。
+     *
+     * 夸克本身不在这里 —— 它是内置的，永远在，由 [account] 描述。
+     */
+    fun externalSources(): String = runCatching {
+        val store = ExternalSourceStore(ctx())
+        JSONObject().apply {
+            put("ok", true)
+            put("items", JSONArray().also { arr ->
+                store.all().forEach { a ->
+                    arr.put(JSONObject().apply {
+                        put("id", a.id)
+                        put("kind", a.kind.name.lowercase())
+                        put("displayName", a.displayName)
+                        put("baseUrl", a.baseUrl)
+                        put("enabled", a.enabled)
+                    })
+                }
+            })
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * 启用 / 停用一个自建源。
+     *
+     * 停用后源不出现在别的地方（媒体库也不该显示它的内容），
+     * 但配置还在 —— 随时能再启用。
+     */
+    fun setSourceEnabled(id: String, enabled: Boolean): String = runCatching {
+        val store = ExternalSourceStore(ctx())
+        val acc = store.find(id) ?: throw IllegalArgumentException("找不到这个源")
+        store.setEnabled(id, enabled)
+        JSONObject().apply {
+            put("ok", true)
+            put("id", id)
+            put("enabled", enabled)
+            put("displayName", acc.displayName)
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * 移除一个自建源。
+     *
+     * 绑定表里的记录**保留** —— 源没了，历史绑定还在，
+     * 用户把这个源加回来时历史内容还能认回来。
+     * （真要清理是另一件事，不该在「移除源」时顺手做。）
+     */
+    fun removeSource(id: String): String = runCatching {
+        val store = ExternalSourceStore(ctx())
+        val acc = store.find(id) ?: throw IllegalArgumentException("找不到这个源")
+        store.remove(id)
+        JSONObject().apply {
+            put("ok", true)
+            put("id", id)
+            put("displayName", acc.displayName)
+        }.toString()
+    }.getOrElse { err(it) }
+
+    // ============================================================ 搜索历史
+
+    /** 清空搜索历史。 */
+    fun clearSearchHistory(): String = runCatching {
+        SearchCache.clear(ctx())
+        JSONObject().apply {
+            put("ok", true)
+        }.toString()
+    }.getOrElse { err(it) }
+
+    // ============================================================ 缩略图
+
+    /**
+     * 视频缩略图。
+     *
+     * ## 为什么返回 base64 而不是 URL
+     *
+     * 夸克的缩略图是两步跳转，CDN 地址里的 `auth_key` **约 3 小时过期**
+     * （见 [ThumbStore] 的说明）。直接把 CDN 地址发给页面，
+     * 过一会儿列表就全是裂图。
+     *
+     * 正确做法：字节下载下来存本地，页面拿到的永远是新鲜的。
+     * 但 WebView 拿不到本地文件路径（assets 是只读的），所以这里
+     * 走 base64 内联 —— 体积小（缩略图几十 KB），一次传输到位。
+     *
+     * @return `{"ok":true,"data":"<base64>"}`，没有缩略图时 ok=true 但 data 为空
+     */
+    suspend fun thumbnail(fid: String): String = withContext(Dispatchers.IO) {
+        runCatching {
+            val thumbs = ThumbStore.underFiles(ctx().filesDir)
+            /* 缓存里有就直接用，不重复请求 */
+            val cached = if (thumbs.has(fid)) thumbs.read(fid) else null
+            val bytes = cached ?: run {
+                val cookie = CookieStore(ctx()).cookie
+                if (cookie.isBlank()) return@run null
+                quark.fetchThumbnail(cookie, fid)?.also { thumbs.save(fid, it) }
+            }
+            JSONObject().apply {
+                put("ok", true)
+                put("data", bytes?.let {
+                    android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)
+                }.orEmpty())
+            }.toString()
+        }.getOrElse { err(it) }
+    }
+
+    private fun err(e: Throwable): String = JSONObject().apply {
+        put("ok", false)
+        put("error", e.message ?: "操作失败")
+    }.toString()
+}

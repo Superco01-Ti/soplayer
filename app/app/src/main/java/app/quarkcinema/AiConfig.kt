@@ -281,12 +281,26 @@ class AiConfig(context: Context) {
         val protocol: Protocol,
         /** 模型列表接口是否可用（不是所有兼容实现都实现了 /models）。 */
         val supportsModelList: Boolean = true,
+        /**
+         * 这家是否提供模型列表。
+         *
+         * null = 不提供（Anthropic 的 `/v1/models` 返回格式不同，
+         * 我们的解析器收不了）。其余走 `base + /models`。
+         *
+         * ## base 的来源
+         *
+         * 抄自 DSH 自己用的 pi-ai 预设表
+         * （`@deepseek-ai/dsh-llm-pi-ai` 里的 `defaultBaseURL`）——
+         * 那是经过实际使用验证的，比自己记的准。
+         */
+        val modelsPath: String? = "models",
     ) {
         OPENAI("OpenAI 官方", "https://api.openai.com/v1", Protocol.OPENAI),
-        ANTHROPIC("Anthropic 官方", "https://api.anthropic.com", Protocol.ANTHROPIC),
+        ANTHROPIC("Anthropic 官方", "https://api.anthropic.com", Protocol.ANTHROPIC, modelsPath = null),
 
-        DEEPSEEK("DeepSeek", "https://api.deepseek.com", Protocol.OPENAI),
-        ZHIPU("智谱 GLM", "https://open.bigmodel.cn/api/coding/paas/v4", Protocol.OPENAI),
+        /* DeepSeek 的 base 不带版本段 —— 官方端点就是 GET /models */
+        DEEPSEEK("DeepSeek", "https://api.deepseek.com", Protocol.OPENAI, modelsPath = "models"),
+        ZHIPU("智谱 GLM", "https://open.bigmodel.cn/api/coding/paas/v4", Protocol.OPENAI, modelsPath = "models"),
         MOONSHOT("月之暗面 Kimi", "https://api.moonshot.cn/v1", Protocol.OPENAI),
         MINIMAX("MiniMax", "https://api.minimaxi.com/v1", Protocol.OPENAI),
         STEPFUN("阶跃星辰", "https://api.stepfun.com/v1", Protocol.OPENAI),
@@ -298,7 +312,7 @@ class AiConfig(context: Context) {
         OPENROUTER("OpenRouter", "https://openrouter.ai/api/v1", Protocol.OPENAI),
 
         /** 用户自己填。 */
-        CUSTOM("自定义", "", Protocol.OPENAI),
+        CUSTOM("自定义", "", Protocol.OPENAI, modelsPath = null),
     }
 
     companion object {
@@ -407,37 +421,50 @@ class AiConfig(context: Context) {
         /**
          * 拼出完整的 API 端点。
          *
-         * ## 为什么要判断 base 里有没有版本号
+         * ## 规则：**OpenAI 兼容协议永不补版本段**
          *
-         * 各家不统一：
+         * 早先这里是「base 末尾没有 `/vN` 就补 `/v1`」，
+         * 结果 DeepSeek 被拼成 `/v1/chat/completions` → 404。
+         *
+         * 而 **DeepSeek 对不存在的路径也返回 401**（不是 404）——
+         * 「路径错」被伪装成「key 不对」，用户完全摸不着头脑
+         * （真机踩到：正确的 key 也报 401）。
+         *
+         * 权威依据是 DSH 自己用的 pi-ai：它把 `baseURL` 交给
+         * OpenAI 官方 SDK，由 SDK 拼 `baseURL + /chat/completions` ——
+         * **不补 /v1**。而 DSH 的 deepseek base 是
+         * `https://api.deepseek.com`（不带版本），实际请求
+         * `https://api.deepseek.com/chat/completions`。
+         *
+         * 所以规则统一成：
          *
          * ```
-         * OpenAI      base = https://api.openai.com/v1
-         *              → https://api.openai.com/v1/chat/completions
+         * OpenAI    base = https://api.openai.com/v1
+         *          → https://api.openai.com/v1/chat/completions
          *
-         * 智谱         base = https://open.bigmodel.cn/api/coding/paas/v4
-         *              → https://open.bigmodel.cn/api/coding/paas/v4/chat/completions
-         *              （**不能**再拼 /v1，否则 404）
+         * DeepSeek base = https://api.deepseek.com
+         *          → https://api.deepseek.com/chat/completions
          *
-         * Anthropic   base = https://api.anthropic.com
-         *              → https://api.anthropic.com/v1/messages
+         * 智谱     base = https://open.bigmodel.cn/api/coding/paas/v4
+         *          → https://open.bigmodel.cn/api/coding/paas/v4/chat/completions
+         *          （base 自带 v4，再拼 /v1 会 404）
          * ```
          *
-         * 判断依据：base 末尾是否已经有 `v数字` 段。
-         * 有就当已含版本，没有才补。
+         * Anthropic 是另一套协议，路径固定带 `/v1`：
+         *
+         * ```
+         * Anthropic base = https://api.anthropic.com
+         *          → https://api.anthropic.com/v1/messages
+         * ```
          */
         fun endpointOf(baseUrl: String, protocol: Protocol): String {
             val base = baseUrl.trim().trimEnd('/')
             if (base.isBlank()) return ""
 
-            val hasVersion = Regex("""/v\d+$""").containsMatchIn(base)
-
             return when (protocol) {
-                Protocol.OPENAI -> {
-                    val path = if (hasVersion) "chat/completions" else "v1/chat/completions"
-                    "$base/$path"
-                }
+                Protocol.OPENAI -> "$base/chat/completions"
                 Protocol.ANTHROPIC -> {
+                    val hasVersion = Regex("""/v\d+$""").containsMatchIn(base)
                     val path = if (hasVersion) "messages" else "v1/messages"
                     "$base/$path"
                 }
@@ -447,14 +474,24 @@ class AiConfig(context: Context) {
         /**
          * 模型列表端点。
          *
-         * 只对 OpenAI 兼容协议有意义 —— Anthropic 也有 `/v1/models`
-         * 但返回格式不同，暂时不用。
+         * 只对 OpenAI 兼容协议有意义 —— Anthropic 的 `/v1/models`
+         * 返回格式不同，暂时不用。
+         *
+         * ## 规则与 [endpointOf] 一致：**不补版本段**
+         *
+         * DeepSeek 官方是 `GET /models`（不带 `/v1`），
+         * 早先按「没有版本就补 /v1」的规则拼成 `/v1/models` → 404，
+         * 而 DeepSeek 对不存在的路径也回 401 —— 伪装成 key 不对。
+         *
+         * @param baseUrl 用户填的 base（可能与预设不同）
+         * @param provider 当前服务商（决定要不要支持模型列表）
          */
-        fun modelsEndpointOf(baseUrl: String): String {
+        fun modelsEndpointOf(baseUrl: String, provider: Provider): String {
             val base = baseUrl.trim().trimEnd('/')
             if (base.isBlank()) return ""
-            val hasVersion = Regex("""/v\d+$""").containsMatchIn(base)
-            return if (hasVersion) "$base/models" else "$base/v1/models"
+            /* 这家不提供模型列表（Anthropic 格式不同） */
+            if (provider.modelsPath == null) return ""
+            return "$base/models"
         }
 
         /**

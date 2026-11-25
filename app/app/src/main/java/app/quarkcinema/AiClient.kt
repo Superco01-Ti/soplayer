@@ -11,6 +11,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -162,9 +163,20 @@ class AiClient(
      * OpenAI 兼容协议里 `/models` 是**可选**的。有些代理没实现，
      * 返回 404。那时返回空列表，让用户手填 —— 不能因此判定
      * 「配置有错」。
+     *
+     * ## 但「不支持」和「Key 错了」必须分开（真机踩到）
+     *
+     * 早先任何非 2xx 都返回空列表，于是**填错 Key（401）**
+     * 也被报成「这家没提供模型列表」—— 用户会以为换个服务商就行，
+     * 其实是 Key 打错了。
+     *
+     * 现在按状态码分：
+     * · 404 / 405 / 501 → 这家没实现 → 空列表（引导手填）
+     * · 401 / 403 → Key 不对 → 抛出去（明确告诉用户）
+     * · 其它 → 网络/服务端问题 → 抛出去
      */
     suspend fun listModels(): List<String> = withContext(Dispatchers.IO) {
-        val url = AiConfig.modelsEndpointOf(config.baseUrl)
+        val url = AiConfig.modelsEndpointOf(config.baseUrl, config.currentProvider)
         if (url.isBlank()) return@withContext emptyList()
 
         val req = Request.Builder()
@@ -187,11 +199,26 @@ class AiClient(
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     android.util.Log.w("Scrape", "拉模型列表失败 HTTP ${resp.code}")
-                    return@withContext emptyList()
+                    /*
+                     * 「这家没实现 /models」和「Key 错了」是两回事，
+                     * 不能都报成空列表 —— 见 KDoc。
+                     */
+                    when (resp.code) {
+                        404, 405, 501 -> return@withContext emptyList()
+                        401, 403 -> throw IOException("API Key 不对或没权限（HTTP ${resp.code}）")
+                        else -> throw IOException("拉模型列表失败（HTTP ${resp.code}）")
+                    }
                 }
                 parseModelList(body)
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            /*
+             * 认证/网络错误要**传出去** ——
+             * 用户填错 Key 时必须知道是 Key 的问题，
+             * 不能报成「这家没提供模型列表」（见 KDoc）。
+             */
             throw e
         } catch (e: Exception) {
             android.util.Log.w("Scrape", "拉模型列表失败：${e.message}")

@@ -974,6 +974,11 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             deliver(webSupport.testAiConfig())
                         }
                     },
+                    onAiModelsRequest = { deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            deliver(webSupport.listAiModels())
+                        }
+                    },
                     onThumbnailRequest = { fid, deliver ->
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                             deliver(webSupport.thumbnail(fid))

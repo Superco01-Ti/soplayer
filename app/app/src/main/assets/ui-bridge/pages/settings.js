@@ -142,7 +142,6 @@
       eState.textContent = dv.snapshot.devMode ? '\u5df2\u5f00\u542f' : '\u5df2\u5173\u95ed';
     }
 
-    B.cleanFakes();
   /* ============================================================
      AI 配置（设置页）
 
@@ -242,8 +241,90 @@
       : ('测试失败：' + ((d && d.message) || '未知错误'));
     banner.style.display = 'block';
   };
-    return;
+
+  /*
+   * ============================================================
+      拉取模型列表
+
+      设计稿这块以前是假的：点「拉取列表」只是勾上一个隐藏 checkbox，
+      露出两个写死的模型名（deepseek-chat / deepseek-reasoner）。
+
+      现在接上真的后端（/models 接口，不消耗 token）：
+      · 拉回来 → 渲染成可点的 chip
+      · 点 chip → 把模型名填进「模型名」输入框
+      · 这家没实现 /models → 给一句提示，让用户手填
+   * ============================================================ */
+
+  var aiModelsBox = B.q('[data-slot="ai-models"]');
+  var aiModelsNote = B.q('[data-slot="ai-models-note"]');
+
+  function renderAiModels(models) {
+    if (!aiModelsBox) return;
+    aiModelsBox.innerHTML = '';
+    (models || []).forEach(function (name) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'm-chip';
+      b.textContent = name;
+      b.addEventListener('click', function () {
+        var input = document.getElementById('ai-model');
+        if (input) {
+          input.value = name;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      });
+      aiModelsBox.appendChild(b);
+    });
+    aiModelsBox.classList.add('loaded');
   }
+
+  function aiModelsNoteText(text) {
+    if (!aiModelsNote) return;
+    aiModelsNote.textContent = text || '';
+    aiModelsNote.classList.toggle('show', !!text);
+  }
+
+  /* 「拉取列表」按钮 */
+  var aiFetchBtn = B.q('[data-action="ai-fetch-models"]');
+  if (aiFetchBtn) {
+    aiFetchBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      var old = aiFetchBtn.textContent;
+      aiFetchBtn.textContent = '拉取中…';
+      aiModelsNoteText('');
+      try {
+        AndroidBridge.listAiModels();
+      } catch (e) {
+        aiFetchBtn.textContent = old;
+      }
+    });
+  }
+
+  /* 原生回调：模型列表 */
+  window.__onAiModels = function (json) {
+    var d;
+    try { d = JSON.parse(json); } catch (e) { return; }
+    var btn = B.q('[data-action="ai-fetch-models"]');
+    if (btn) btn.textContent = '拉取列表';
+
+    if (!d || !d.ok) {
+      aiModelsNoteText('拉取失败：' + ((d && d.error) || '未知错误'));
+      return;
+    }
+    var models = d.models || [];
+    if (!models.length) {
+      /* 这家没实现 /models —— 不是配置错了，让用户手填 */
+      if (aiModelsBox) aiModelsBox.classList.remove('loaded');
+      aiModelsNoteText(d.hint || '没拿到模型列表，手填模型名即可');
+      return;
+    }
+    renderAiModels(models);
+    aiModelsNoteText('拉到 ' + models.length + ' 个模型，点一下填进上面的输入框');
+  };
+
+  B.cleanFakes();
+  return;
+}
 
   if (page !== 'dev.html') {
     B.cleanFakes();

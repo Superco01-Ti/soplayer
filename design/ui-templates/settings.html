@@ -426,7 +426,15 @@
     flex-wrap: wrap;
     margin-top: var(--sp-2);
   }
-  .field-grp:has(#ai-fetch:checked) .model-chips { display: flex; }
+  /*
+   * 模型列表默认隐藏 —— 拉到才显示。
+   *
+   * 早先靠 `#ai-fetch:checked` 显示，但那是设计稿的假机制：
+   * 勾上就露出写死的两个模型名，点了「拉取列表」什么也没发生。
+   * 现在由脚本拉完真数据后加 .loaded 类来显示。
+   */
+  .field-grp .model-chips { display: none; }
+  .field-grp .model-chips.loaded { display: flex; }
   .m-chip {
     font-size: var(--fs-caption);
     padding: 4px 9px;
@@ -435,6 +443,26 @@
     color: var(--accent);
     font-weight: var(--fw-medium);
   }
+  /*
+   * 模型 chip 是可点的 —— 点了把模型名填进上面的输入框。
+   * 做成 button 而不是 span：原生就有键盘可达性和按压态。
+   */
+  button.m-chip {
+    border: none;
+    cursor: pointer;
+    min-height: 32px;
+    font-family: inherit;
+  }
+  button.m-chip:active { opacity: .7; }
+  /* 拉取结果下的一行提示（不支持 /models 时引导手填） */
+  .ai-models-note {
+    display: none;
+    margin-top: 6px;
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    line-height: var(--lh-normal);
+  }
+  .ai-models-note.show { display: block; }
 
   /* Reasoning effort 双模式切换 */
   .seg-row {
@@ -775,12 +803,19 @@
           <label class="field-lbl" for="ai-model">模型名</label>
           <div class="input-row">
             <input id="ai-model" class="cfg-input" type="text" value="deepseek-chat" placeholder="如 deepseek-chat / gpt-4o-mini">
-            <label class="cfg-sub-btn" for="ai-fetch">拉取列表</label>
+            <label class="cfg-sub-btn" data-action="ai-fetch-models">拉取列表</label>
           </div>
-          <div class="model-chips">
-            <span class="m-chip">deepseek-chat</span>
-            <span class="m-chip">deepseek-reasoner</span>
+          <!--
+            模型列表容器：由脚本按后端拉到的真实模型渲染。
+            下面两个 chip 只是设计台预览时的占位（data-mock-each）。
+            点了「拉取列表」会展开这个容器 —— #ai-fetch 仍是开关，
+            但脚本会先去后端拉，拉回来再填。
+          -->
+          <div class="model-chips" data-slot="ai-models">
+            <button type="button" class="m-chip" data-mock-text="ai.models.0">deepseek-chat</button>
+            <button type="button" class="m-chip" data-mock-text="ai.models.1">deepseek-reasoner</button>
           </div>
+          <div class="ai-models-note" data-slot="ai-models-note"></div>
         </div>
 
         <div class="field-grp">

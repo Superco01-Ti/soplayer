@@ -219,8 +219,47 @@ class WebSupport(
         }.getOrElse { err(it) }
     }
 
-    private fun err(e: Throwable): String = JSONObject().apply {
+    /**
+     * 拉取服务端可用的模型列表。
+     *
+     * `/models` 是元数据接口，不消耗 token。
+     *
+     * ## 返回空列表意味着什么
+     *
+     * OpenAI 兼容协议里 `/models` 是**可选**的 —— 有些代理没实现，
+     * 返回 404。这时后端返回空列表，**不能判定「配置有错」**，
+     * 用户手填模型名就行。
+     *
+     * 所以前端要区分「拉失败」和「这家不支持」：
+     * 前者给提示，后者静默提示手填。
+     */
+    suspend fun listAiModels(): String = withContext(Dispatchers.IO) {
+        runCatching {
+            val cfg = AiConfig(ctx())
+            if (!cfg.isReady) {
+                return@runCatching err("先填齐服务商、Key 和模型")
+            }
+            val client = AiClient(cfg)
+            val models = client.listModels()
+            JSONObject().apply {
+                put("ok", true)
+                put("models", JSONArray().also { arr -> models.forEach { arr.put(it) } })
+                put("count", models.size)
+                /*
+                 * 空列表只有一种含义：**这家没实现 /models**。
+                 * Key 错了会抛异常（见 AiClient.listModels），
+                 * 不会走到这里。
+                 */
+                put("hint", if (models.isEmpty()) "这家没提供模型列表，手填模型名即可" else "")
+            }.toString()
+        }.getOrElse { err(it) }
+    }
+
+    private fun err(e: Throwable): String = err(e.message ?: "操作失败")
+
+    /** 失败响应（给定原因，不是异常）。 */
+    private fun err(message: String): String = JSONObject().apply {
         put("ok", false)
-        put("error", e.message ?: "操作失败")
+        put("error", message)
     }.toString()
 }

@@ -1,0 +1,412 @@
+(function () {
+  var B = window.SoBridge;
+  if (!B || !B.hasBridge()) return;
+
+  var page = B.page();
+
+  function esc(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  function quotaUnitText(bytes) {
+    if (!bytes || bytes <= 0) return '';
+    return bytes >= 1099511627776 ? 'TB' : 'GB';
+  }
+
+  if (page === 'drive.html') {
+    var acc = null;
+    var srcs = [];
+    var cat = null;
+    try { acc = JSON.parse(AndroidBridge.account()); } catch (e) {}
+    try {
+      var sr = JSON.parse(AndroidBridge.sources());
+      if (sr && sr.ok && sr.items) srcs = sr.items;
+    } catch (e2) {}
+    try { cat = JSON.parse(AndroidBridge.catalog()); } catch (e3) {}
+
+    var loggedIn = !!(acc && acc.ok && acc.loggedIn);
+    if (!loggedIn && !srcs.length) {
+      document.documentElement.setAttribute('data-state', 'empty');
+      B.cleanFakes();
+      return;
+    }
+
+    document.documentElement.setAttribute('data-state', 'connected');
+
+    var accCard = B.q('.account-card');
+    if (accCard) {
+      if (!loggedIn) {
+        accCard.style.display = 'none';
+      } else {
+        var nick = acc.nickname || '\u5df2\u767b\u5f55';
+        var av = B.q('.acc-avatar', accCard);
+        if (av) av.textContent = nick.charAt(0);
+        var nm = B.q('.acc-name', accCard);
+        if (nm) {
+          nm.textContent = nick;
+          if (acc.memberType) {
+            var vip = document.createElement('span');
+            vip.className = 'vip';
+            vip.textContent = acc.memberType;
+            nm.appendChild(vip);
+          }
+        }
+        var sub = B.q('.acc-sub', accCard);
+        if (sub) {
+          sub.textContent = '\u5938\u514b\u7f51\u76d8' + (acc.uidTail ? ' \u00b7 \u5c3e\u53f7 ' + acc.uidTail : '');
+        }
+        var quota = B.q('.quota', accCard);
+        if (quota) {
+          if (acc.totalBytes > 0) {
+            var usedNum = B.fmtBytes(acc.usedBytes) || '0';
+            var usedU = quotaUnitText(acc.usedBytes) || 'GB';
+            var totNum = B.fmtBytes(acc.totalBytes);
+            var totU = quotaUnitText(acc.totalBytes);
+            var pct = Math.min(100, Math.round(acc.usedBytes * 100 / acc.totalBytes));
+            var qn = B.q('.quota-num', quota);
+            if (qn) qn.innerHTML = esc(usedNum) + ' <span class="unit">' + usedU + ' \u5df2\u7528</span>';
+            var qp = B.q('.quota-pct', quota);
+            if (qp) qp.textContent = '\u5171 ' + totNum + ' ' + totU + ' \u00b7 ' + pct + '%';
+            var qbi = B.q('.quota-bar i', quota);
+            if (qbi) qbi.style.width = pct + '%';
+            var ql = B.q('.quota-legend', quota);
+            if (ql) ql.style.display = 'none';
+          } else {
+            quota.style.display = 'none';
+          }
+        }
+      }
+    }
+
+    if (cat && cat.ok) {
+      var stats = B.qa('.stats .stat .n');
+      var vals = [
+        cat.total || 0,
+        cat.tvTotal || 0,
+        cat.movieTotal || 0,
+        cat.varietyTotal || 0
+      ];
+      stats.forEach(function (el, i) {
+        if (vals[i] !== undefined) el.textContent = String(vals[i]);
+      });
+    }
+
+    var srcList = B.q('.source-list');
+    if (srcList) {
+      srcList.innerHTML = '';
+      var totalCount = 0;
+
+      if (loggedIn) {
+        totalCount++;
+        var qaEl = document.createElement('a');
+        qaEl.className = 'source';
+        qaEl.href = 'drive-files.html?src=quark&fid=0&name=' + encodeURIComponent('\u6211\u7684\u7f51\u76d8');
+        var qMeta = (acc.nickname || '\u5df2\u767b\u5f55') +
+          (acc.memberType ? ' \u00b7 ' + acc.memberType : '') +
+          ' \u00b7 \u4e3b\u5b58\u50a8';
+        qaEl.innerHTML =
+          '<div class="mark quark">\u5938</div>' +
+          '<div class="body"><div class="name">\u5938\u514b\u7f51\u76d8</div><div class="addr"></div></div>' +
+          '<span class="state on"><span class="dot"></span>\u5df2\u8fde\u63a5</span>' +
+          '<svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
+        B.q('.addr', qaEl).textContent = qMeta;
+        srcList.appendChild(qaEl);
+      }
+
+      srcs.forEach(function (s) {
+        if (s.enabled) totalCount++;
+        var a = document.createElement('a');
+        a.className = 'source';
+        var kUp = (s.kind || 'webdav').toUpperCase();
+        var sName = s.displayName || kUp;
+        a.href = s.enabled
+          ? ('drive-files.html?src=' + encodeURIComponent(s.id) + '&fid=0&name=' + encodeURIComponent(sName))
+          : ('connect.html?state=' + (s.kind === 'smb' ? 'smb' : 'webdav'));
+        a.innerHTML =
+          '<div class="mark nas"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
+          '<rect x="2" y="3" width="20" height="6" rx="2"/><rect x="2" y="15" width="20" height="6" rx="2"/>' +
+          '<path d="M6 6h.01M6 18h.01"/></svg></div>' +
+          '<div class="body"><div class="name"></div><div class="addr"></div></div>' +
+          '<span class="state ' + (s.enabled ? 'on' : 'off') + '"><span class="dot"></span>' +
+          (s.enabled ? '\u5df2\u8fde\u63a5' : '\u672a\u8fde\u63a5') + '</span>' +
+          '<svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
+        B.q('.name', a).textContent = sName;
+        B.q('.addr', a).textContent = kUp + (s.baseUrl ? ' \u00b7 ' + s.baseUrl : '');
+        srcList.appendChild(a);
+      });
+
+      var cntSpan = srcList.previousElementSibling ? B.q('span', srcList.previousElementSibling) : null;
+      if (cntSpan) cntSpan.textContent = totalCount + ' \u4e2a\u5df2\u63a5\u5165';
+    }
+
+    B.cleanFakes();
+    return;
+  }
+
+  if (page !== 'drive-files.html') {
+    B.cleanFakes();
+    return;
+  }
+
+  var VIDEO_EXT = /\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|rmvb|mpg|mpeg|3gp|iso)$/i;
+  var AUDIO_EXT = /\.(mp3|flac|aac|wav|m4a|ogg|ape|opus)$/i;
+
+  var dp = new URLSearchParams(location.search);
+  var src = dp.get('src') || 'quark';
+  var curFid = dp.get('fid') || '0';
+  var curNameParam = dp.get('name') || '';
+  var isExternal = src !== 'quark';
+
+  var srcLabel = '\u5938\u514b\u7f51\u76d8';
+  var extRootName = '\u5916\u90e8\u5b58\u50a8';
+  try {
+    if (!isExternal) {
+      var aInfo = JSON.parse(AndroidBridge.account());
+      srcLabel = '\u5938\u514b\u7f51\u76d8' + (aInfo && aInfo.nickname ? ' \u00b7 ' + aInfo.nickname : '');
+    } else {
+      var sList = JSON.parse(AndroidBridge.sources());
+      if (sList && sList.items) {
+        for (var si = 0; si < sList.items.length; si++) {
+          if (sList.items[si].id === src) {
+            extRootName = sList.items[si].displayName || extRootName;
+            srcLabel = extRootName + ' \u00b7 ' + (sList.items[si].kind || '').toUpperCase();
+            break;
+          }
+        }
+      }
+    }
+  } catch (e4) {}
+
+  var rootName = isExternal ? extRootName : '\u6211\u7684\u7f51\u76d8';
+  var curName = curNameParam || (curFid === '0' ? rootName : curFid);
+
+  var trailKey = 'so_trail_' + src;
+  var trail = [{ fid: '0', name: rootName }];
+  if (curFid !== '0') {
+    try {
+      var saved = JSON.parse(sessionStorage.getItem(trailKey) || '[]');
+      if (Array.isArray(saved) && saved.length) trail = saved;
+    } catch (e5) {}
+    var foundAt = -1;
+    for (var ti = 0; ti < trail.length; ti++) {
+      if (trail[ti].fid === curFid) { foundAt = ti; break; }
+    }
+    if (foundAt >= 0) {
+      trail = trail.slice(0, foundAt + 1);
+    } else {
+      trail.push({ fid: curFid, name: curName });
+    }
+  }
+  try { sessionStorage.setItem(trailKey, JSON.stringify(trail)); } catch (e6) {}
+
+  document.documentElement.setAttribute('data-state', isExternal ? 'external' : 'browse');
+
+  var h1 = B.q('.head-title h1');
+  if (h1) h1.textContent = curName;
+
+  var subTarget = B.q(isExternal ? '.only-flex-external span:last-child' : '.only-flex-quark span:last-child');
+  if (subTarget) subTarget.textContent = srcLabel;
+
+  var crumbsEl = B.q('.crumbs');
+  if (crumbsEl) {
+    if (trail.length > 1) {
+      var line = document.createElement('div');
+      line.className = 'crumbs-line';
+      trail.forEach(function (c, idx) {
+        if (idx > 0) {
+          var sep = document.createElement('span');
+          sep.className = 'sep';
+          sep.textContent = '\u203a';
+          line.appendChild(sep);
+        }
+        if (idx < trail.length - 1) {
+          var a = document.createElement('a');
+          a.href = 'drive-files.html?src=' + encodeURIComponent(src) +
+            '&fid=' + encodeURIComponent(c.fid) + '&name=' + encodeURIComponent(c.name);
+          a.textContent = c.name;
+          line.appendChild(a);
+        } else {
+          var curSpan = document.createElement('span');
+          curSpan.className = 'cur';
+          curSpan.textContent = c.name;
+          line.appendChild(curSpan);
+        }
+      });
+      crumbsEl.innerHTML = '';
+      crumbsEl.appendChild(line);
+      crumbsEl.classList.add('has-trail');
+    } else {
+      crumbsEl.innerHTML = '';
+      crumbsEl.classList.remove('has-trail');
+    }
+  }
+
+  function folderUrl(fid, name) {
+    return 'drive-files.html?src=' + encodeURIComponent(src) +
+      '&fid=' + encodeURIComponent(fid) + '&name=' + encodeURIComponent(name);
+  }
+
+  function requestDir() {
+    var box = B.q('.dir-content');
+    if (box) B.emptyState(box, '\u6b63\u5728\u52a0\u8f7d\u76ee\u5f55...');
+    try {
+      AndroidBridge.listDir(curFid, src);
+    } catch (e) {
+      if (box) B.emptyState(box, '\u52a0\u8f7d\u76ee\u5f55\u5931\u8d25');
+    }
+  }
+
+  B.qa('.rf-quark, .rf-ext, .rf-needs, .rf-empty').forEach(function (btn) {
+    btn.setAttribute('data-bridge-manual', '1');
+    btn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      requestDir();
+    });
+  });
+
+  window.__onDir = function (json) {
+    var d;
+    try { d = JSON.parse(json); } catch (e) { return; }
+    var box = B.q('.dir-content');
+    if (!box) return;
+
+    if (!d || !d.ok) {
+      document.documentElement.setAttribute('data-state', isExternal ? 'external' : 'browse');
+      B.emptyState(box, (d && d.error) || '\u52a0\u8f7d\u76ee\u5f55\u5931\u8d25');
+      return;
+    }
+
+    var entries = d.entries || [];
+    if (!entries.length) {
+      if (!isExternal && curFid === '0') {
+        document.documentElement.setAttribute('data-state', 'empty');
+      } else {
+        document.documentElement.setAttribute('data-state', isExternal ? 'external' : 'browse');
+        B.emptyState(box, '\u8fd9\u4e2a\u76ee\u5f55\u662f\u7a7a\u7684');
+      }
+      return;
+    }
+
+    document.documentElement.setAttribute('data-state', isExternal ? 'external' : 'browse');
+    box.innerHTML = '';
+
+    var dirs = [];
+    var videos = [];
+    var audios = [];
+    var others = [];
+    entries.forEach(function (item) {
+      if (item.isDir) dirs.push(item);
+      else if (VIDEO_EXT.test(item.name || '')) videos.push(item);
+      else if (AUDIO_EXT.test(item.name || '')) audios.push(item);
+      else others.push(item);
+    });
+
+    var summary = document.createElement('div');
+    summary.className = 'dir-summary';
+    var sumParts = [];
+    if (dirs.length) sumParts.push(dirs.length + ' \u4e2a\u6587\u4ef6\u5939');
+    if (videos.length) sumParts.push(videos.length + ' \u4e2a\u89c6\u9891');
+    if (audios.length) sumParts.push(audios.length + ' \u4e2a\u97f3\u9891');
+    if (others.length) sumParts.push(others.length + ' \u4e2a\u6587\u4ef6');
+    var cntEl = document.createElement('div');
+    cntEl.className = 'dir-count';
+    cntEl.textContent = sumParts.join(' \u00b7 ');
+    summary.appendChild(cntEl);
+    if (isExternal) {
+      var cap = document.createElement('span');
+      cap.className = 'cap-tag';
+      cap.textContent = '\u5916\u90e8\u6e90\u53ea\u8bfb';
+      summary.appendChild(cap);
+    }
+    box.appendChild(summary);
+
+    function addGroup(label, count) {
+      var g = document.createElement('div');
+      g.className = 'grp';
+      g.innerHTML = esc(label) + ' <span class="n">' + count + '</span>';
+      box.appendChild(g);
+    }
+
+    if (dirs.length) {
+      addGroup('\u6587\u4ef6\u5939', dirs.length);
+      dirs.forEach(function (f) {
+        var a = document.createElement('a');
+        a.className = 'folder';
+        a.href = folderUrl(f.fid, f.name);
+        a.innerHTML =
+          '<div class="ico"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
+          '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></div>' +
+          '<div class="body"><div class="name"></div><div class="meta">\u76ee\u5f55</div></div>' +
+          '<svg class="arrow" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
+        B.q('.name', a).textContent = f.name || '';
+        box.appendChild(a);
+      });
+    }
+
+    if (videos.length) {
+      addGroup('\u89c6\u9891', videos.length);
+      videos.forEach(function (v) {
+        var a = document.createElement('a');
+        a.className = 'vid';
+        a.href = 'javascript:void(0)';
+        var sz = B.fmtFileSize(v.size);
+        a.innerHTML =
+          '<div class="thumb"><div class="play"><i></i></div></div>' +
+          '<div class="body"><div class="name"></div><div class="meta"></div></div>';
+        B.q('.name', a).textContent = v.name || '';
+        B.q('.meta', a).textContent = sz || '\u89c6\u9891';
+        a.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          try { AndroidBridge.play(v.fid, v.name || ''); } catch (err) {}
+        });
+        box.appendChild(a);
+      });
+    }
+
+    if (audios.length) {
+      addGroup('\u97f3\u9891', audios.length);
+      audios.forEach(function (au) {
+        var a = document.createElement('a');
+        a.className = 'audio-row';
+        a.href = 'javascript:void(0)';
+        var sz = B.fmtFileSize(au.size);
+        a.innerHTML =
+          '<div class="audio-ico"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
+          '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div>' +
+          '<div class="body"><div class="name"></div><div class="meta"></div></div>' +
+          '<span class="play-chip">\u64ad\u653e</span>';
+        B.q('.name', a).textContent = au.name || '';
+        B.q('.meta', a).textContent = sz || '\u97f3\u9891';
+        a.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          try { AndroidBridge.play(au.fid, au.name || ''); } catch (err) {}
+        });
+        box.appendChild(a);
+      });
+    }
+
+    if (others.length) {
+      addGroup('\u5176\u4ed6\u6587\u4ef6', others.length);
+      others.forEach(function (o) {
+        var row = document.createElement('div');
+        row.className = 'file';
+        row.setAttribute('aria-disabled', 'true');
+        var sz = B.fmtFileSize(o.size);
+        row.innerHTML =
+          '<div class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
+          '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg></div>' +
+          '<div class="body"><div class="name"></div><div class="size"></div></div>' +
+          '<span class="nonmedia-tag">\u975e\u5a92\u4f53</span>';
+        B.q('.name', row).textContent = o.name || '';
+        B.q('.size', row).textContent = sz || '\u6587\u4ef6';
+        box.appendChild(row);
+      });
+    }
+  };
+
+  requestDir();
+  B.cleanFakes();
+})();

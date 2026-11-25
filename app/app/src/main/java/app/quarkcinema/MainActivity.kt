@@ -9,32 +9,15 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -44,11 +27,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -790,214 +769,4 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
         }
     }
 }
-
-@Composable
-private fun SearchPage(
-    keyword: String,
-    onKeywordChange: (String) -> Unit,
-    onSearch: () -> Unit,
-    state: SearchState,
-    transientError: String?,
-    onOpenHit: (SearchHit) -> Unit,
-) {
-    /**
-     * imePadding：软键盘弹出时把整列往上顶，列表才不会被遮住。
-     *
-     * 没有它，键盘会盖住结果列表 —— 用户看不见也点不到列表项，
-     * 表现就是"点了没反应"。
-     */
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            /*
-             * 让开系统状态栏。
-             *
-             * `enableEdgeToEdge()` 让内容铺到状态栏底下，不退避的话
-             * 标题会被信号/电量压住，刘海屏上还会被挖孔切掉。
-             *
-             * 用 `statusBarsPadding()` 而不是写死一个 Spacer 高度：
-             * 状态栏高度在不同设备/不同系统版本上差别不小（刘海、
-             * 挖孔、平板），读真实 inset 才不会错位。
-             */
-            .statusBarsPadding()
-            .imePadding()
-            .padding(horizontal = 16.dp)
-    ) {
-        Spacer(Modifier.height(12.dp))
-
-        /*
-         * 标题读资源而不是硬编码。
-         *
-         * 早先这里写死 "夸克影视"，改名时得满代码找 —— 现在收敛到
-         * `strings.xml` 一处：中文名定下来只改那一个文件，
-         * 代码一行都不用动。
-         */
-        Text(
-            stringResource(R.string.app_name),
-            color = TextMain,
-            fontSize = 26.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.height(4.dp))
-        Text("搜片 → 转存 → 播放", color = TextDim, fontSize = 13.sp)
-
-        Spacer(Modifier.height(20.dp))
-
-        // 搜索框
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Card, RoundedCornerShape(12.dp))
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.Default.Search, contentDescription = null, tint = TextDim, modifier = Modifier.size(20.dp))
-            Spacer(Modifier.width(10.dp))
-            Box(modifier = Modifier.weight(1f)) {
-                if (keyword.isEmpty()) {
-                    Text("剧名 / 片名", color = TextDim, fontSize = 15.sp)
-                }
-                BasicTextField(
-                    value = keyword,
-                    onValueChange = onKeywordChange,
-                    singleLine = true,
-                    textStyle = TextStyle(color = TextMain, fontSize = 15.sp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            TextButton(onClick = onSearch) {
-                Text("搜索", color = Accent, fontWeight = FontWeight.SemiBold)
-            }
-        }
-
-        /*
-         * 这里只留搜索框。
-         *
-         * ## 为什么搬走了三块内容
-         *
-         * 早先这一页同时挂着「账号卡 + 我的网盘入口 + 播放缓存 + 搜索结果」。
-         * 加了底部导航之后它们各有归属：
-         *
-         * | 原来在搜索页 | 现在 |
-         * |---|---|
-         * | 登录态卡片 | 网盘 Tab（账号中心，能管多个盘） |
-         * | 我的网盘入口 | 网盘 Tab（点账号卡进目录） |
-         * | 播放缓存 | 设置 Tab → 播放 |
-         *
-         * 留着会有两份入口、两处状态，改一处忘一处就是 bug。
-         * 搜索页的职责收敛成一句话：**给我一个输入框和结果列表**。
-         */
-
-        transientError?.let {
-            Spacer(Modifier.height(10.dp))
-            Text(it, color = Danger, fontSize = 12.sp)
-        }
-
-        Spacer(Modifier.height(16.dp))
-
-        when (state) {
-            is SearchState.Idle -> CenterHint("输入片名开始搜索")
-
-            is SearchState.Loading -> Box(
-                modifier = Modifier.fillMaxWidth().padding(top = 40.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(color = Accent)
-                    Spacer(Modifier.height(12.dp))
-                    Text("正在搜索，上游较慢时可能要 20 秒…", color = TextDim, fontSize = 12.sp)
-                }
-            }
-
-            is SearchState.Failure -> CenterHint(state.message, Danger)
-
-            is SearchState.Success -> {
-                if (state.hits.isEmpty()) {
-                    CenterHint("没有找到可播放的夸克资源")
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("${state.hits.size} 个资源", color = TextDim, fontSize = 12.sp)
-                        /*
-                         * 流式进行中：显示「仍在加载」。
-                         *
-                         * 没有这句的话，用户看到 20 条就以为搜完了，
-                         * 结果列表还在往下长，会觉得界面在乱跳。
-                         */
-                        if (state.streaming) {
-                            Spacer(Modifier.width(8.dp))
-                            CircularProgressIndicator(
-                                color = Accent,
-                                strokeWidth = 1.5.dp,
-                                modifier = Modifier.size(11.dp),
-                            )
-                            Spacer(Modifier.width(5.dp))
-                            Text("仍在加载", color = Accent, fontSize = 11.sp)
-                        }
-                        Spacer(Modifier.weight(1f))
-                        Text("${state.elapsedMs / 1000.0}s", color = TextDim, fontSize = 12.sp)
-                    }
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        items(state.hits, key = { it.shareUrl }) { hit ->
-                            HitRow(hit) { onOpenHit(hit) }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HitRow(hit: SearchHit, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(Card, RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                hit.title,
-                color = TextMain,
-                fontSize = 14.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(4.dp))
-            Row {
-                if (hit.curated) {
-                    Text("★ 推荐", color = Warn, fontSize = 10.sp)
-                    Spacer(Modifier.width(8.dp))
-                }
-                Text(hit.shareId, color = TextDim, fontSize = 10.sp)
-            }
-        }
-        Spacer(Modifier.width(8.dp))
-        Box(
-            modifier = Modifier
-                .background(Accent, RoundedCornerShape(8.dp))
-                .padding(horizontal = 14.dp, vertical = 7.dp),
-        ) {
-            Text("打开", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-        }
-    }
-}
-
-@Composable
-private fun CenterHint(text: String, color: Color = TextDim) {
-    Box(modifier = Modifier.fillMaxWidth().padding(top = 60.dp), contentAlignment = Alignment.Center) {
-        Text(text, color = color, fontSize = 13.sp)
-    }
-}
-
-
-
 

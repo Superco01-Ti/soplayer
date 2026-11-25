@@ -55,6 +55,28 @@ android {
          */
         buildConfig = true
     }
+
+    sourceSets.named("main") {
+        // 设计台目录是 UI 的唯一源码，打包时由 syncDesignUi 同步到 build/generated/uiAssets/ui，
+        // 避免仓库里维护两份 HTML 拷贝而失配。
+        assets.srcDir(layout.buildDirectory.dir("generated/uiAssets"))
+    }
+}
+
+val designUiDir = rootProject.layout.projectDirectory.dir("../design/ui-templates")
+val generatedUiAssetsDir = layout.buildDirectory.dir("generated/uiAssets")
+
+val syncDesignUi by tasks.registering(Sync::class) {
+    from(designUiDir) {
+        exclude("drafts/**", "handoff/**", "_shots/**", "_*", ".gitignore", "shot.ps1")
+    }
+    into(generatedUiAssetsDir.map { it.dir("ui") })
+}
+
+tasks.configureEach {
+    if (name == "preBuild" || (name.startsWith("merge") && name.endsWith("Assets"))) {
+        dependsOn(syncDesignUi)
+    }
 }
 
 dependencies {

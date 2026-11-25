@@ -231,6 +231,18 @@
     }
 
     var hits = d.hits || [];
+
+    /*
+     * 搜到的资源来自在线源，不需要登录就能看。
+     * 但「转存到网盘」必须要网盘登录态 —— 没登录时点它进 save 页，
+     * 只会看到一片没有上下文的转存底稿（含假目录「影视」）。
+     * 这里先取登录态：未登录的转存按钮改成引导去连接网盘。
+     */
+    var loggedIn = false;
+    try {
+      var acc = JSON.parse(AndroidBridge.account());
+      loggedIn = !!(acc && acc.ok && acc.loggedIn);
+    } catch (e) {}
     setTabCounts(hits.length, 0, 0, hits.length);
     resHost.innerHTML = '';
 
@@ -256,7 +268,21 @@
         '<path d="M6.5 18a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17 9.5a3.5 3.5 0 0 1 .5 6.96"/>' +
         '<path d="M12 15v-4M10 13l2 2 2-2"/></svg></div>' +
         '<div class="body"><div class="name"></div><div class="sub"></div>' +
-        '<div class="act-row"><a class="save-btn" href="save.html">\u8f6c\u5b58\u5230\u7f51\u76d8</a></div></div>';
+        '<div class="act-row"><a class="save-btn"></a></div></div>';
+
+      var saveBtn = B.q('.save-btn', item);
+      if (loggedIn) {
+        saveBtn.setAttribute('href', 'save.html');
+        saveBtn.textContent = '\u8f6c\u5b58\u5230\u7f51\u76d8';
+      } else {
+        /*
+         * 未登录：不进 save 页，直接引导去连接网盘。
+         * 按钮上写清原因，别让人点了才发现进了个空转存页。
+         */
+        saveBtn.setAttribute('href', 'drive.html');
+        saveBtn.textContent = '\u5148\u8fde\u63a5\u7f51\u76d8\u518d\u8f6c\u5b58';
+        saveBtn.classList.add('save-needs-login');
+      }
 
       B.q('.name', item).textContent = h.title || '';
       var subEl = B.q('.sub', item);

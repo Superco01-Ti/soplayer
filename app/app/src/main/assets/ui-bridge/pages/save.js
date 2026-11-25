@@ -37,27 +37,43 @@
     });
   };
 
+  /*
+   * 没有任何待转存上下文时，把设计稿残留的「我的网盘 / 影视」面包屑、
+   * 假文件夹、底部「转存到当前文件夹」路径全部清掉，只留一句空态。
+   * 真实网盘里根本没有「影视」这个目录 —— 这些底稿不该出现在真实场景。
+   */
+  function showNoPending() {
+    var browse = B.q('.browse-view');
+    if (browse) {
+      browse.innerHTML = '';
+      B.emptyState(browse, '\u8fd8\u6ca1\u9009\u8981\u8f6c\u5b58\u7684\u4e1c\u897f\n\u4ece\u641c\u7d22\u7ed3\u679c\u6216\u7f51\u76d8\u91cc\u9009\u4e00\u4e2a');
+    }
+    B.qa('.save-bar, .save-footer, .bottom-bar').forEach(function (bar) {
+      bar.style.display = 'none';
+    });
+  }
+
+  var hasPending = false;
   try {
     var sc = JSON.parse(AndroidBridge.saveContext());
-    if (sc && sc.ok) {
-      if (!sc.hasPending) {
-        var card0 = B.q('.file-card, .file-head, .txt');
-        var wrap0 = card0 ? (card0.closest('.file-card') || card0.parentNode) : null;
-        if (wrap0) {
-          B.emptyState(wrap0, '\u8fd8\u6ca1\u9009\u8981\u8f6c\u5b58\u7684\u4e1c\u897f\n\u4ece\u641c\u7d22\u7ed3\u679c\u6216\u7f51\u76d8\u91cc\u9009\u4e00\u4e2a');
-        }
-      } else {
-        var tEl = B.q('.txt .t');
-        if (tEl) tEl.textContent = sc.entryName;
-        var sEl = B.q('.txt .s');
-        if (sEl) {
-          var sizeTxt = B.fmtFileSize(sc.sizeBytes);
-          sEl.textContent = (sizeTxt ? sizeTxt + ' \u00b7 ' : '') + (sc.originLabel || '');
-        }
+    if (sc && sc.ok && sc.hasPending) {
+      hasPending = true;
+      var tEl = B.q('.txt .t');
+      if (tEl) tEl.textContent = sc.entryName;
+      var sEl = B.q('.txt .s');
+      if (sEl) {
+        var sizeTxt = B.fmtFileSize(sc.sizeBytes);
+        sEl.textContent = (sizeTxt ? sizeTxt + ' \u00b7 ' : '') + (sc.originLabel || '');
       }
     }
-    AndroidBridge.saveFolders('0');
   } catch (e) {}
+
+  if (hasPending) {
+    /* 有上下文才拉真实目录列表重建文件夹选择 */
+    try { AndroidBridge.saveFolders('0'); } catch (e2) {}
+  } else {
+    showNoPending();
+  }
 
   B.cleanFakes();
 })();

@@ -4,7 +4,27 @@
 
   var dp = new URLSearchParams(location.search);
   var wid = dp.get('work');
-  if (!wid) {
+  if (!wid || !/^\d+$/.test(wid)) {
+    /*
+     * 没有 work 参数（深链丢失 / 直接打开）时，设计稿里的假标题、
+     * 假选集、假演员还在 DOM 里。cleanFakes 只清假链接，清不掉它们。
+     * 这里盖一层全屏空态，明确告诉用户「没选作品」，
+     * 而不是让人看见一部根本不存在的《伟大的长征》。
+     */
+    var screen = B.q('.screen') || document.body;
+    var blank = document.createElement('div');
+    blank.className = 'detail-blank';
+    blank.style.cssText =
+      'position:fixed;inset:0;z-index:999;background:var(--bg,#101010);' +
+      'display:flex;flex-direction:column;align-items:center;justify-content:center;' +
+      'gap:14px;text-align:center;padding:24px;box-sizing:border-box;';
+    blank.innerHTML =
+      '<div style="font-size:15px;color:var(--text-dim,#888);line-height:1.7;white-space:pre-line">' +
+      '\u6ca1\u6709\u9009\u4e2d\u4f5c\u54c1\n\u8bf7\u4ece\u6d77\u62a5\u5899\u70b9\u4e00\u90e8\u7247\u5b50\u8fdb\u5165' + '</div>' +
+      '<a href="home.html" data-back style="color:var(--accent,#7c5cff);font-size:14px;' +
+      'text-decoration:none;padding:10px 18px;border:1px solid currentColor;border-radius:999px">' +
+      '\u8fd4\u56de\u6d77\u62a5\u5899</a>';
+    screen.appendChild(blank);
     B.cleanFakes();
     return;
   }

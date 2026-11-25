@@ -30,6 +30,14 @@
     var loggedIn = !!(acc && acc.ok && acc.loggedIn);
     if (!loggedIn && !srcs.length) {
       document.documentElement.setAttribute('data-state', 'empty');
+      /*
+       * 设计稿在 connected-view（empty 态被 CSS 藏着）里写死了三个假源
+       * （夸克 / 家庭 NAS / 办公室共享）。虽然看不见，但它们仍是
+       * 「留着等擦的假数据」—— 按 6.1 数据契约，空态就该真的空。
+       * 直接清空列表容器，避免哪天 state 切换把它们放出来。
+       */
+      var hiddenList = B.q('.source-list');
+      if (hiddenList) hiddenList.innerHTML = '';
       B.cleanFakes();
       return;
     }
@@ -162,9 +170,10 @@
 
   var srcLabel = '\u5938\u514b\u7f51\u76d8';
   var extRootName = '\u5916\u90e8\u5b58\u50a8';
+  var aInfo = null;
   try {
     if (!isExternal) {
-      var aInfo = JSON.parse(AndroidBridge.account());
+      aInfo = JSON.parse(AndroidBridge.account());
       srcLabel = '\u5938\u514b\u7f51\u76d8' + (aInfo && aInfo.nickname ? ' \u00b7 ' + aInfo.nickname : '');
     } else {
       var sList = JSON.parse(AndroidBridge.sources());
@@ -251,6 +260,18 @@
 
   function requestDir() {
     var box = B.q('.dir-content');
+    /*
+     * 空数据态（未登录）根本不该发 listDir —— 发了必然 401，
+     * 后端返回的 `require login [guest]` 是内部错误原文，
+     * 直接上屏就是在用户面前暴露后端黑话。
+     * 这里短路成引导空态，既不发无效请求，也不漏错误原文。
+     */
+    if (!isExternal && aInfo && !aInfo.loggedIn) {
+      if (box) {
+        B.emptyState(box, '\u8fd8\u6ca1\u6709\u8fde\u63a5\u5938\u514b\u7f51\u76d8\n\u8bf7\u5230\u300c\u7f51\u76d8\u300d\u9875\u5b8c\u6210\u8fde\u63a5\u540e\u518d\u6d4f\u89c8\u76ee\u5f55');
+      }
+      return;
+    }
     if (box) B.emptyState(box, '\u6b63\u5728\u52a0\u8f7d\u76ee\u5f55...');
     try {
       AndroidBridge.listDir(curFid, src);
@@ -275,7 +296,15 @@
 
     if (!d || !d.ok) {
       document.documentElement.setAttribute('data-state', isExternal ? 'external' : 'browse');
-      B.emptyState(box, (d && d.error) || '\u52a0\u8f7d\u76ee\u5f55\u5931\u8d25');
+      /*
+       * 后端错误原文（require login / HTTP 401 / 超时…）不直接给用户看。
+       * 只把「登录态失效」这一类翻成引导，其余统一中文兜底。
+       */
+      var err = String((d && d.error) || '');
+      var msg = /login|auth|401|cookie/i.test(err)
+        ? '\u767b\u5f55\u6001\u5df2\u5931\u6548\n\u8bf7\u5230\u300c\u7f51\u76d8\u300d\u9875\u91cd\u65b0\u8fde\u63a5'
+        : '\u52a0\u8f7d\u76ee\u5f55\u5931\u8d25\n\u8bf7\u7a0d\u540e\u91cd\u8bd5';
+      B.emptyState(box, msg);
       return;
     }
 

@@ -147,19 +147,45 @@
       });
     }
 
-    /* 进度条上的「停止」：真的取消后端任务 */
+    /*
+     * 进度条右侧的按钮。
+     *
+     * 跑的时候是「停止」（真取消后端任务）；完成后任务已经结束，
+     * cancel 没有意义 —— 必须变成「关闭」把条收起来，
+     * 否则它永远挂在底部，用户点 ✕ 也关不掉。
+     */
     var stopBtn = B.q('.scrape-bar .mini-x');
     if (stopBtn) {
       stopBtn.removeAttribute('href');
       stopBtn.style.cursor = 'pointer';
       stopBtn.addEventListener('click', function (ev) {
         ev.preventDefault();
-        try { AndroidBridge.cancelScrape(); } catch (e) {}
+        var phase = document.documentElement.getAttribute('data-state');
+        if (phase === 'done' || phase === 'idle') {
+          /* 已完成 / 已空闲：只是收起提示条 */
+          dismissScrapeBar();
+        } else {
+          try { AndroidBridge.cancelScrape(); } catch (e) {}
+        }
       });
     }
 
     /* 订阅真实刮削状态 */
     try { AndroidBridge.subscribeScrape(); } catch (e) {}
+  }
+
+  /* 收起底部刮削提示条（完成态点 ✕ 或自动超时都走这里） */
+  function dismissScrapeBar() {
+    var root = document.documentElement;
+    if (root.getAttribute('data-state') === 'done') {
+      root.setAttribute('data-state', 'idle');
+    }
+    var bar = B.q('.scrape-bar');
+    if (bar) bar.style.display = 'none';
+    if (window.__scrapeDoneTimer) {
+      clearTimeout(window.__scrapeDoneTimer);
+      window.__scrapeDoneTimer = null;
+    }
   }
 
   /* 刮削状态回调：原生推进度，页面照实渲染 */
@@ -198,11 +224,27 @@
       if (t1) t1.textContent = '\u522e\u524a\u5b8c\u6210' + (d.works > 0 ? ' \u00b7 \u65b0\u589e ' + d.works + ' \u90e8\u4f5c\u54c1' : '');
       var s1 = B.q('.scrape-bar .lbl-run.done-sub, .scrape-bar .s.lbl-done');
       if (s1) s1.textContent = d.text || '\u5df2\u66f4\u65b0\u5a92\u4f53\u5e93';
+      /*
+       * 完成提示自动收起。
+       *
+       * 刮削是后台任务，完成后进度条没有继续留着的理由 ——
+       * 早先它永远挂在底部，右侧 ✕ 还绑着 cancelScrape（任务已结束，
+       * 点了没反应），用户只能重启 App。给 4 秒看清结果再收起。
+       */
+      if (window.__scrapeDoneTimer) clearTimeout(window.__scrapeDoneTimer);
+      window.__scrapeDoneTimer = setTimeout(dismissScrapeBar, 4000);
       return;
     }
 
     /* running / proposing */
     root.setAttribute('data-state', d.phase === 'proposing' ? 'setup' : 'running');
+    /* 重新开跑时取消上一轮的「完成自动收起」 */
+    if (window.__scrapeDoneTimer) {
+      clearTimeout(window.__scrapeDoneTimer);
+      window.__scrapeDoneTimer = null;
+    }
+    var barEl = B.q('.scrape-bar');
+    if (barEl) barEl.style.display = '';
     if (!bar) return;
     var label = B.q('.scrape-bar .t.lbl-run');
     if (label) label.textContent = d.label || '\u6b63\u5728\u8bc6\u522b';

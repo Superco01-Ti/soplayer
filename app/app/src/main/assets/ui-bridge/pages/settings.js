@@ -132,8 +132,25 @@
       }
 
       var swClean = document.getElementById('sw-clean');
-      if (swClean && st.archive) {
-        swClean.checked = !!st.archive.autoCleanOnStart;
+      if (swClean) {
+        if (st.archive) swClean.checked = !!st.archive.autoCleanOnStart;
+        /*
+         * 切换后立刻写回。
+         *
+         * 早先这里只回显状态、没有监听 —— 用户以为开了，
+         * 重启后还是旧值（等于开关是死的）。
+         *
+         * 云解压产物会占用户容量，所以这个开关必须真的生效：
+         * 下次启动时只清账本里记的那批（不删目录本身）。
+         */
+        if (!swClean.dataset.bound) {
+          swClean.dataset.bound = '1';
+          swClean.addEventListener('change', function () {
+            try {
+              AndroidBridge.setAutoClean(!!swClean.checked);
+            } catch (e) {}
+          });
+        }
       }
     }
 

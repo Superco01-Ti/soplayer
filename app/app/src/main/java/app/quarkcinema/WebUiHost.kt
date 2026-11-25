@@ -277,6 +277,7 @@ fun WebUiHost(
             onSaveAiConfig = { p, b, k, m -> support?.saveAiConfig(p, b, k, m) ?: "{}" },
             onTestAi = { deliver -> onTestAiRequest { json -> deliver(json) } },
             onAiModels = { deliver -> onAiModelsRequest { json -> deliver(json) } },
+            onSetAutoClean = { enabled -> data?.saveAutoClean(enabled) ?: "{}" },
             onExternalSources = { support?.externalSources() ?: "{}" },
             onSetSourceEnabled = { id, en -> support?.setSourceEnabled(id, en) ?: "{}" },
             onRemoveSource = { id -> support?.removeSource(id) ?: "{}" },
@@ -571,6 +572,8 @@ class WebBridge(
     private val onTestAi: (deliver: (String) -> Unit) -> Unit = { deliver -> deliver("{}") },
     /** 拉取模型列表：异步，结果推给 window.__onAiModels。 */
     private val onAiModels: (deliver: (String) -> Unit) -> Unit = { deliver -> deliver("{}") },
+    /** 设置「启动时清理旧解压副本」。同步返回 JSON。 */
+    private val onSetAutoClean: (Boolean) -> String = { "{}" },
     /** 自建源列表。同步返回 JSON。 */
     private val onExternalSources: () -> String = { "{}" },
     /** 启用/停用自建源。同步返回 JSON。 */
@@ -721,6 +724,15 @@ class WebBridge(
     /** 保存 TMDB 凭证（设置页输入框提交）。返回 `{"ok":…}`。 */
     @JavascriptInterface
     fun saveTmdbKey(key: String): String = onSaveTmdbKey(key)
+
+    /**
+     * 设置「启动时清理旧解压副本」。
+     *
+     * 云解压体系的一部分：解压产物会占用户容量，
+     * 开了这个开关后每次启动只清掉账本里记的那批。
+     */
+    @JavascriptInterface
+    fun setAutoClean(enabled: Boolean): String = onSetAutoClean(enabled)
 
     /**
      * 执行转存（save 页点「转存到当前文件夹」）。

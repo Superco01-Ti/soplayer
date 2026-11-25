@@ -714,6 +714,31 @@ class WebData(
     }.getOrElse { err(it) }
 
     /**
+     * 设置「启动时清理旧解压副本」。
+     *
+     * ## 为什么必须能写（真机缺陷）
+     *
+     * 开关状态早就通过 [settings] 读出来了，页面也把它画成了开关 ——
+     * **但切了不保存**：`#sw-clean` 只有回显、没有 change 监听，
+     * 用户以为开了，重启后还是旧值。
+     *
+     * ## 清理的是哪些文件
+     *
+     * 只删账本里记录的、由本 App 云解压产生的那批
+     * （见 [ArchiveService.cleanAll]）——
+     * 不删 `SoPlay云解压` 目录本身，不碰任何用户自己的文件。
+     *
+     * @param enabled 开 / 关
+     */
+    fun saveAutoClean(enabled: Boolean): String = runCatching {
+        ArchiveConfig(viewModel.getApplication()).autoCleanOnStart = enabled
+        JSONObject().apply {
+            put("ok", true)
+            put("autoCleanOnStart", enabled)
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
      * 搜索结果 → JSON。
      *
      * 字段对齐真实的 [SearchHit]（title / shareUrl / shareId / curated）。

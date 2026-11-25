@@ -22,13 +22,26 @@
   function hasBridge() { return typeof AndroidBridge !== 'undefined'; }
 
   function pageName(path) {
+    /*
+     * loadDataWithBaseURL 下 location.pathname 是 baseURL，
+     * 原生会在 HTML 里注入 window.__PAGE__ 标出真实页面名，优先用它。
+     */
+    if (window.__PAGE__) return window.__PAGE__;
     var p = String(path || location.pathname).split('?')[0].split('#')[0];
     var idx = p.lastIndexOf('/');
     return idx >= 0 ? p.slice(idx + 1) : p;
   }
 
   function isRoot(path) {
-    return ROOT_PAGES.indexOf(pageName(path)) >= 0;
+    /*
+     * 只解析传入的 path 本身，不借 pageName()——
+     * pageName() 在 loadDataWithBaseURL 下优先返回 __PAGE__（当前页），
+     * 用它判断「跳转目标是不是根页」会把目标错判成当前页。
+     */
+    var p = String(path || '').split('?')[0].split('#')[0];
+    var idx = p.lastIndexOf('/');
+    var name = idx >= 0 ? p.slice(idx + 1) : p;
+    return ROOT_PAGES.indexOf(name) >= 0;
   }
 
   function syncDepth() {
@@ -168,7 +181,7 @@
   }
 
   ensureViewportAndTheme();
-  window.__depth__ = isRoot(location.pathname) ? 0 : 1;
+  window.__depth__ = isRoot(window.__PAGE__ || location.pathname) ? 0 : 1;
   syncDepth();
 
   if (!window.__soBridgeEvents) {

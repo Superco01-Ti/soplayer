@@ -56,13 +56,53 @@ fun WebUiHost(
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val context = LocalContext.current
 
+    /*
+     * 统一的页面加载入口：读 HTML 字节 → 内联 CSS/JS → loadDataWithBaseURL。
+     *
+     * ## 为什么不用 loadUrl(file://)
+     *
+     * file:// 请求不会回调 shouldInterceptRequest（Android WebView 已知行为），
+     * 所以没法在字节流里注入。用 loadDataWithBaseURL 把内联后的 HTML
+     * 直接喂给 WebView，baseURL 仍指向 assets 目录 —— 页面里的相对资源
+     * （tokens.css / assets 下的图片）照常能加载。
+     *
+     * ## 为什么这样能消灭闪屏
+     *
+     * 浏览器解析到的 HTML 已经带着最终 CSS 和数据渲染脚本，
+     * 只渲染一次。不再有「先画设计稿原样、onPageFinished 后再画一遍」的
+     * 双重绘制，切换页面自然就不闪了。
+     */
+    fun loadPage(wv: WebView, href: String, state: String? = null) {
+        val page = href.substringAfter(ASSET_BASE).substringBefore('?').substringBefore('#')
+        val ctx = wv.context.applicationContext
+        val html = BridgeAssets.inlineHtml(ctx, ASSET_BASE + page)
+        if (html == null) {
+            wv.loadUrl(resolveAssetUrl(href))
+            return
+        }
+        val baseUrl = ASSET_BASE
+        /*
+         * baseURL 要带一个唯一的历史项，否则 WebView 把多次
+         * loadDataWithBaseURL 当成同一页，返回键语义会乱。
+         */
+        /*
+         * historyUrl 要保留 href 的完整 query ——
+         * detail.html?work=xxx / drive-files.html?src=xxx&fid=xxx
+         * 这些参数页面脚本靠 location.search 读，丢了就渲染错内容。
+         */
+        val suffix = href.substringAfter(ASSET_BASE).substringAfter('?')
+            .let { if (it == href) "" else "?$it" }
+        val historyUrl = baseUrl + page + suffix
+        wv.loadDataWithBaseURL(baseUrl, html, "text/html", "utf-8", historyUrl)
+    }
+
     fun navigateOrBack(fallbackHref: String, tryHistoryBack: Boolean) {
         mainHandler.post {
             val wv = webRef.value ?: return@post
             if (tryHistoryBack && wv.canGoBack()) {
                 wv.goBack()
             } else {
-                wv.loadUrl(resolveAssetUrl(fallbackHref))
+                loadPage(wv, fallbackHref)
             }
         }
     }
@@ -158,15 +198,30 @@ fun WebUiHost(
                         request: WebResourceRequest?,
                     ): WebResourceResponse? {
                         val url = request?.url?.toString().orEmpty()
-                        val allowed = url.startsWith(ASSET_BASE) ||
-                            url.startsWith("data:") ||
-                            url.startsWith("https://image.tmdb.org/")
-                        return if (allowed) null else WebResourceResponse("text/plain", "utf-8", null)
+                        if (!url.startsWith(ASSET_BASE)) {
+                            return if (url.startsWith("data:") ||
+                                url.startsWith("https://image.tmdb.org/")
+                            ) {
+                                null
+                            } else {
+                                WebResourceResponse("text/plain", "utf-8", null)
+                            }
+                        }
+
+                        /*
+                         * 这里只做白名单，不再做 HTML 注入 ——
+                         * 所有页面都走 loadPage() 的 loadDataWithBaseURL，
+                         * 内联在该函数里一次性完成（见上方 loadPage 注释）。
+                         * file:// 的 HTML 请求根本不会到这里，
+                         * 早先放这里的注入代码是死代码，已移除。
+                         *
+                         * 放行的只有：tokens.css、assets/图片等相对资源。
+                         */
+                        return null
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         view?.let {
-                            BridgeAssets.inject(it, url)
                             historyState.intValue = if (it.canGoBack() && !isRootAssetUrl(url)) 1 else 0
                         }
                         url?.let(onPageChanged)
@@ -186,7 +241,7 @@ fun WebUiHost(
                 }
 
                 addJavascriptInterface(effectiveBridge, WebBridge.JS_NAME)
-                loadUrl(buildStartUrl(startPage, startState))
+                loadPage(this, buildStartUrl(startPage, startState), startState)
             }
         },
     )
@@ -236,34 +291,68 @@ private object BridgeAssets {
         "dev.html" to "pages/settings.js",
     )
 
-    fun inject(view: WebView, url: String?) {
-        val appCtx = view.context.applicationContext
-        val css = read(appCtx, "runtime.css")
-        val core = read(appCtx, "bridge-core.js")
-        val pageScript = PAGE_SCRIPTS[pageBaseName(url)]?.let { read(appCtx, it) }.orEmpty()
+    /**
+     * 把运行时资源内联进 HTML，让浏览器一次解析就是最终形态。
+     *
+     * @return 内联后的 HTML 文本；读取失败返回 null（走原始字节流，退化为无桥接）。
+     */
+    fun inlineHtml(context: Context, url: String?): String? {
+        val name = pageBaseName(url)
+        val assetPath = url.orEmpty()
+            .substringAfter(ASSET_BASE)
+            .substringBefore('?')
+        val original = runCatching {
+            context.assets.open("ui/$assetPath").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }.getOrNull() ?: return null
 
-        val cssLoader = if (css.isNotEmpty()) {
-            """
-            (function(){
-              var id = 'qc-runtime-css';
-              var el = document.getElementById(id) || document.createElement('style');
-              el.id = id;
-              el.textContent = ${jsString(css)};
-              if (!el.parentNode && document.head) document.head.appendChild(el);
-            })();
-            """.trimIndent()
+        val css = read(context, "runtime.css")
+        val core = read(context, "bridge-core.js")
+        val pageScript = PAGE_SCRIPTS[name]?.let { read(context, it) }.orEmpty()
+
+        /*
+         * CSS 用 <style> 直接内联到 </head> 前 —— 解析到 head 就生效，
+         * body 渲染时已经是铺满画布的最终样式。
+         *
+         * JS 内联到 </body> 前（DOM 已就绪，脚本可直接查节点），
+         * 且用 try/catch 包裹，单个页面脚本报错不影响其他部分。
+         */
+        val cssTag = if (css.isNotEmpty()) {
+            "<style id=\"qc-runtime-css\">\n$css\n</style>\n"
         } else {
             ""
         }
 
-        val bundle = buildString {
-            if (cssLoader.isNotEmpty()) appendLine(cssLoader)
-            if (core.isNotEmpty()) appendLine(core)
-            if (pageScript.isNotEmpty()) appendLine(pageScript)
+        val scripts = buildString {
+            /*
+             * loadDataWithBaseURL 会让 location.pathname 停在 baseURL
+             * （file:///android_asset/ui/），页面名丢失。注入 __PAGE__
+             * 让 bridge-core.js 的 page() 能拿到真实页面名。
+             */
+            append("<script>window.__PAGE__ = ${jsString(name)};</script>\n")
+            if (core.isNotEmpty()) {
+                append("<script>\ntry {\n$core\n} catch (e) { console.error('bridge-core', e); }\n</script>\n")
+            }
+            if (pageScript.isNotEmpty()) {
+                append("<script>\ntry {\n$pageScript\n} catch (e) { console.error('page-script', e); }\n</script>\n")
+            }
         }
-        if (bundle.isNotEmpty()) {
-            view.evaluateJavascript(bundle, null)
+
+        var result = original
+        if (cssTag.isNotEmpty()) {
+            result = if (result.contains("</head>", ignoreCase = true)) {
+                result.replaceFirst("</head>", "$cssTag</head>", ignoreCase = true)
+            } else {
+                cssTag + result
+            }
         }
+        if (scripts.isNotEmpty()) {
+            result = if (result.contains("</body>", ignoreCase = true)) {
+                result.replaceFirst("</body>", "$scripts</body>", ignoreCase = true)
+            } else {
+                result + scripts
+            }
+        }
+        return result
     }
 
     private fun read(context: Context, relativePath: String): String =

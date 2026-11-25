@@ -24,3 +24,6 @@ Thumbs.db
 
 # worktree 工作区（不该进仓库）
 .agents/
+
+# 真机数据备份（含账号 cookie，禁止入库）
+backup/

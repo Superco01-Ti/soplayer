@@ -255,7 +255,12 @@
     if (!banner) return;
     banner.textContent = (d && d.ok)
       ? ('测试通过 · ' + (d.message || 'HTTP 200'))
-      : ('测试失败：' + ((d && d.message) || '未知错误'));
+      /*
+       * 失败原因可能在 message 或 error —— 后端两个都给（见 WebSupport.err），
+       * 这里都认。只认一个的话，另一种就显示成「未知错误」，
+       * 把「没填齐 / Key 不对 / 网络不通」这些真实原因全吞掉。
+       */
+      : ('测试失败：' + ((d && (d.message || d.error)) || '未知错误'));
     banner.style.display = 'block';
   };
 

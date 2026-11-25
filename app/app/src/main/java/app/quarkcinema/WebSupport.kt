@@ -96,13 +96,21 @@ class WebSupport(
         runCatching {
             val cfg = AiConfig(ctx())
             if (!cfg.isReady) {
-                return@runCatching JSONObject().apply {
-                    put("ok", false)
-                    put("error", "先填齐服务商、Key 和模型")
-                }.toString()
+                return@runCatching err("先填齐服务商、Key 和模型")
             }
             val client = AiClient(cfg)
             val r = client.test()
+            /*
+             * 把结果记进配置。
+             *
+             * [AiConfig.lastTestOk] / [AiConfig.lastTestMessage] /
+             * [AiConfig.lastTestAt] 三个属性早就定义好了（按供应商隔离，
+             * 切走再切回不会串），但一直没人写 —— 于是设置页的
+             * 「上次测试通过 / 未测试」永远显示初始值，刷新一下就丢。
+             */
+            cfg.lastTestOk = r.ok
+            cfg.lastTestMessage = r.message
+            cfg.lastTestAt = System.currentTimeMillis()
             JSONObject().apply {
                 put("ok", r.ok)
                 put("message", r.message)
@@ -257,9 +265,21 @@ class WebSupport(
 
     private fun err(e: Throwable): String = err(e.message ?: "操作失败")
 
-    /** 失败响应（给定原因，不是异常）。 */
+    /**
+     * 失败响应（给定原因，不是异常）。
+     *
+     * ## 为什么同时给 `error` 和 `message`（真机 bug）
+     *
+     * 页面读的字段名不统一：有的读 `error`，有的读 `message`。
+     * 早先这里只给 `error`，于是「测试连通性」这类读 `message` 的地方
+     * 拿不到文案，兜底显示成「未知错误」—— 真实原因（没填齐 / Key 不对 /
+     * 网络不通）全被吞掉，用户完全没法排查。
+     *
+     * 两个字段给同一句话，两种读法都能拿到。
+     */
     private fun err(message: String): String = JSONObject().apply {
         put("ok", false)
         put("error", message)
+        put("message", message)
     }.toString()
 }

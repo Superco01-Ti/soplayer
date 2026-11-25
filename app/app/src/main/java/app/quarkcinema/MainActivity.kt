@@ -783,6 +783,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                         }
                     },
                     onCancelScrape = { viewModel.scrapeRunner.cancel() },
+                    onAckScrape = { viewModel.scrapeRunner.acknowledgeTerminal() },
                     subscribeScrapeState = { deliver ->
                         scrapeCollector.value?.cancel()
                         scrapeCollector.value = scope.launch {

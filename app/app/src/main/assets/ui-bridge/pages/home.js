@@ -186,6 +186,14 @@
       clearTimeout(window.__scrapeDoneTimer);
       window.__scrapeDoneTimer = null;
     }
+    /*
+     * 告诉后端「这个终态我看过了」。
+     *
+     * 不确认的话 Done 是粘性的 —— 从别的 Tab 切回媒体库时
+     * subscribeScrape() 又收到 Done，提示条重新冒出来，
+     * 用户会看到「刮削完成」反复出现，永远消不掉。
+     */
+    try { AndroidBridge.ackScrape(); } catch (e) {}
   }
 
   /* 刮削状态回调：原生推进度，页面照实渲染 */

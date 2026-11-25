@@ -188,6 +188,28 @@ class ScrapeRunner(
     }
 
     /**
+     * 确认终态（Done / Failed / Cancelled）已经展示过，清回 [State.Idle]。
+     *
+     * ## 为什么需要这个（真机踩到）
+     *
+     * 终态是**粘性**的：`_state` 停在 Done 上不会自己回 Idle。
+     * 页面每次进入都重新订阅（`subscribeScrape`），一订阅就收到
+     * Done → 底部「刮削完成」提示条又冒出来。用户从别的 Tab 切回
+     * 媒体库就看见它回来一次，永远消不掉。
+     *
+     * 所以由 UI 在「提示已展示完/用户已收起」时调这个方法确认一次，
+     * 后端才把状态清回 Idle。之后再进页面就不会重复弹。
+     *
+     * 只在终态时生效 —— 正在跑的时候不能被清掉。
+     */
+    fun acknowledgeTerminal() {
+        when (_state.value) {
+            is State.Done, is State.Failed, State.Cancelled -> _state.value = State.Idle
+            else -> Unit
+        }
+    }
+
+    /**
      * 重新识别指定作品（长按海报 → 重新识别）。
      *
      * ## 和普通刮削的区别

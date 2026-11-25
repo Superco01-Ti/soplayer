@@ -61,6 +61,8 @@ fun WebUiHost(
     onCancelScrape: () -> Unit = {},
     /** 订阅刮削状态：状态变化时回调，参数是 JSON。 */
     subscribeScrapeState: (deliver: (String) -> Unit) -> Unit = { _ -> },
+    /** 确认刮削终态已展示，让后端清回 Idle（避免每次进页面重弹）。 */
+    onAckScrape: () -> Unit = {},
     /** 记录待转存上下文（搜索结果点转存时写入）。 */
     onBeginSave: (title: String, shareUrl: String, sizeBytes: Long) -> Unit =
         { _, _, _ -> },
@@ -215,6 +217,7 @@ fun WebUiHost(
             onSubscribeScrape = {
                 subscribeScrapeState { json -> evalCallback("__onScrapeState", json) }
             },
+            onAckScrape = { mainHandler.post { onAckScrape() } },
             onSaveTmdbKey = { key -> data?.saveTmdbKey(key) ?: "{}" },
         )
     }
@@ -459,6 +462,7 @@ class WebBridge(
     private val onCancelScrapeRequest: () -> Unit = {},
     private val onBeginSaveRequest: (String, String, Long) -> Unit = { _, _, _ -> },
     private val onSubscribeScrape: () -> Unit = {},
+    private val onAckScrape: () -> Unit = {},
     private val onSaveTmdbKey: (String) -> String = { "{}" },
 ) {
     @Volatile
@@ -563,6 +567,13 @@ class WebBridge(
     /** 订阅刮削状态：订阅后每次变化推给 `window.__onScrapeState`。 */
     @JavascriptInterface
     fun subscribeScrape() = onSubscribeScrape()
+
+    /**
+     * 确认终态已展示完（Done/Failed/Cancelled），让后端清回 Idle。
+     * 不调的话终态是粘性的，每次进页面都会重弹完成提示。
+     */
+    @JavascriptInterface
+    fun ackScrape() = onAckScrape()
 
     /** 保存 TMDB 凭证（设置页输入框提交）。返回 `{"ok":…}`。 */
     @JavascriptInterface

@@ -50,6 +50,15 @@ fun WebUiHost(
         { _, _, deliver -> deliver("{}") },
     /** 执行转存：异步跑完把结果 JSON 交给 deliver（页面 __onSaveResult）。 */
     onDoSaveRequest: (deliver: (String) -> Unit) -> Unit = { deliver -> deliver("{}") },
+    /** 浏览分享目录：结果交给 deliver（页面 __onShareListing）。 */
+    onListShareRequest: (shareUrl: String, fid: String, deliver: (String) -> Unit) -> Unit =
+        { _, _, deliver -> deliver("{}") },
+    /** 转存分享条目：结果交给 deliver（页面 __onSaveResult）。 */
+    onSaveShareEntryRequest: (shareUrl: String, fid: String, deliver: (String) -> Unit) -> Unit =
+        { _, _, deliver -> deliver("{}") },
+    /** 重命名：结果交给 deliver（页面 __onRenameResult）。 */
+    onRenameRequest: (fid: String, newName: String, sourceId: String, deliver: (String) -> Unit) -> Unit =
+        { _, _, _, deliver -> deliver("{}") },
     /**
      * 拉起夸克登录（独立 Activity，结果异步回填）。
      * 登录成功后原生侧刷新账号快照，页面靠 [onAccountChanged] 得知。
@@ -222,6 +231,15 @@ fun WebUiHost(
             onAckScrape = { mainHandler.post { onAckScrape() } },
             onSaveTmdbKey = { key -> data?.saveTmdbKey(key) ?: "{}" },
             onDoSave = { onDoSaveRequest { json -> evalCallback("__onSaveResult", json) } },
+            onListShare = { url, fid ->
+                onListShareRequest(url, fid) { json -> evalCallback("__onShareListing", json) }
+            },
+            onSaveShareEntry = { url, fid ->
+                onSaveShareEntryRequest(url, fid) { json -> evalCallback("__onSaveResult", json) }
+            },
+            onRename = { fid, name, src ->
+                onRenameRequest(fid, name, src) { json -> evalCallback("__onRenameResult", json) }
+            },
         )
     }
 
@@ -356,6 +374,7 @@ private object BridgeAssets {
         "settings.html" to "pages/settings.js",
         "dev.html" to "pages/settings.js",
         "connect.html" to "pages/connect.js",
+        "share-files.html" to "pages/share-files.js",
     )
 
     /**
@@ -469,6 +488,12 @@ class WebBridge(
     private val onSaveTmdbKey: (String) -> String = { "{}" },
     /** 执行转存：异步，结果推给 window.__onSaveResult。 */
     private val onDoSave: () -> Unit = {},
+    /** 浏览分享目录：异步，结果推给 window.__onShareListing。 */
+    private val onListShare: (String, String) -> Unit = { _, _ -> },
+    /** 转存分享条目：异步，结果推给 window.__onSaveResult。 */
+    private val onSaveShareEntry: (String, String) -> Unit = { _, _ -> },
+    /** 重命名：异步，结果推给 window.__onRenameResult。 */
+    private val onRename: (String, String, String) -> Unit = { _, _, _ -> },
 ) {
     @Volatile
     var depth: Int = 0
@@ -592,6 +617,32 @@ class WebBridge(
      */
     @JavascriptInterface
     fun doSave() = onDoSave()
+
+    /**
+     * 浏览分享目录（分享浏览页）。
+     *
+     * 参数 shareUrl 是搜索结果里的分享链接，fid 是分享内的目录 fid
+     * （`"0"` 是根）。结果异步推给 `window.__onShareListing`。
+     */
+    @JavascriptInterface
+    fun listShare(shareUrl: String, fid: String) = onListShare(shareUrl, fid)
+
+    /** 转存分享里的某个条目。结果推 `window.__onSaveResult`。 */
+    @JavascriptInterface
+    fun saveShareEntry(shareUrl: String, fid: String) = onSaveShareEntry(shareUrl, fid)
+
+    /**
+     * 重命名文件或文件夹。
+     *
+     * sourceId 是当前源的 id（quark / webdav:1 / smb:1）。
+     * 只有夸克支持重命名 —— 外部源的 fid 是路径，
+     * quark.rename 必然失败，还会弹误导性的「请先登录夸克」。
+     *
+     * 结果异步推给 `window.__onRenameResult`：
+     * 成功 → 页面刷新目录；失败 → 弹层里显示原因。
+     */
+    @JavascriptInterface
+    fun rename(fid: String, newName: String, sourceId: String) = onRename(fid, newName, sourceId)
 
     companion object {
         const val JS_NAME = "AndroidBridge"

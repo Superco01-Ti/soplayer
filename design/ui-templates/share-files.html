@@ -322,22 +322,22 @@
       </svg>
     </a>
     <div class="sharer">
-      <div class="ava">影</div>
+      <div class="ava" data-mock-text="share.sharer.avatar">影</div>
       <div class="who">
-        <div class="nm">影视收藏家</div>
-        <div class="st">分享于 3 天前 · 有效期至 12-24</div>
+        <div class="nm" data-mock-text="share.sharer.name">影视收藏家</div>
+        <div class="st" data-mock-text="share.sharer.timeLabel">分享于 3 天前</div>
       </div>
     </div>
   </div>
 
   <!-- 分享标题卡 -->
   <div class="share-title-card">
-    <div class="tt">谷雨 2026 全 30 集 4K HDR 内封中字</div>
+    <div class="tt" data-mock-text="share.title">谷雨 2026 全 30 集 4K HDR 内封中字</div>
     <div class="meta">
-      <span>62 个文件</span>
+      <span><span data-mock-text="share.fileCount">62</span> 个文件</span>
       <span class="sep">·</span>
-      <span>218 GB</span>
-      <span class="tag-ok">
+      <span data-mock-text="share.sizeLabel">218 GB</span>
+      <span class="tag-ok" data-mock-show="share.savable">
         <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
           <path d="m5 12 5 5L20 7"/>
         </svg>
@@ -351,7 +351,7 @@
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="m5 12 5 5L20 7"/>
     </svg>
-    <span>已转存到「影视 / 剧集」，可以在网盘里直接播放了</span>
+    <span data-mock-text="share.savedBanner">已转存到「我的网盘」，可以在网盘里直接播放了</span>
   </div>
 
   <div class="scroll share-scroll">
@@ -376,111 +376,19 @@
     </div>
 
     <!-- ============ 正常内容 ============ -->
-    <div class="only-browse">
+    <!--
+      内容列表：文件夹 / 视频 / 无法转存三组，由脚本按真实目录渲染。
+      设计稿原来写死了「谷雨 2026」「4K HDR 高码率」这些假条目 —— 那是底稿。
+    -->
+    <div class="only-browse" data-slot="share-list"></div>
 
-      <div class="grp">文件夹 <span class="n">2</span></div>
-
-      <a class="folder" href="share-files.html">
-        <div class="ico">
-          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
-          </svg>
-        </div>
-        <div class="body">
-          <div class="name">4K HDR 高码率</div>
-          <div class="meta"><span class="has-media">含 30 个视频</span> · 共 34 个文件</div>
-        </div>
-        <svg class="arrow" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-          <path d="m9 6 6 6-6 6"/>
-        </svg>
-      </a>
-
-      <a class="folder" href="share-files.html">
-        <div class="ico">
-          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
-          </svg>
-        </div>
-        <div class="body">
-          <div class="name">幕后花絮与访谈</div>
-          <div class="meta"><span class="has-media">含 6 个视频</span> · 共 8 个文件</div>
-        </div>
-        <svg class="arrow" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-          <path d="m9 6 6 6-6 6"/>
-        </svg>
-      </a>
-
-      <div class="grp">视频 <span class="n">3</span></div>
-
-      <!-- 分享里的视频：右上角「预览」，主操作是底部转存 -->
-      <div class="vid">
-        <div class="thumb">
-          <div class="play"><i></i></div>
-        </div>
-        <div class="body">
-          <div class="name">谷雨.2026.E20.2160p.WEB-DL.H265.mkv</div>
-          <div class="meta">
-            <span class="tag-ep">第 20 集</span>
-            <span>4.2 GB</span>
-          </div>
-        </div>
-        <a class="preview-chip" href="player.html">预览</a>
-      </div>
-
-      <div class="vid">
-        <div class="thumb">
-          <div class="play"><i></i></div>
-        </div>
-        <div class="body">
-          <div class="name">谷雨.2026.E21.2160p.WEB-DL.H265.mkv</div>
-          <div class="meta">
-            <span class="tag-ep">第 21 集</span>
-            <span>4.1 GB</span>
-          </div>
-        </div>
-        <a class="preview-chip" href="player.html">预览</a>
-      </div>
-
-      <div class="vid">
-        <div class="thumb">
-          <div class="play"><i></i></div>
-        </div>
-        <div class="body">
-          <div class="name">谷雨.2026.E22.2160p.WEB-DL.H265.mkv</div>
-          <div class="meta">
-            <span class="tag-ep">第 22 集</span>
-            <span>4.0 GB</span>
-          </div>
-        </div>
-        <a class="preview-chip" href="player.html">预览</a>
-      </div>
-
-      <!-- 分享失效（示例：部分文件不可转存时） -->
-      <div class="grp">无法转存 <span class="n">1</span></div>
-      <div class="folder disabled" aria-disabled="true">
-        <div class="ico">
-          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="9"/>
-            <path d="M12 8v4M12 16h.01"/>
-          </svg>
-        </div>
-        <div class="body">
-          <div class="name">分享者已删除该目录</div>
-          <div class="meta">无法读取 · 可能已被移除</div>
-        </div>
-        <span class="tag-warn">失效</span>
-      </div>
-
-    </div>
-  </div>
-
-  <!-- 底部固定转存栏 -->
   <div class="save-bar">
     <div class="sum">
       <div class="n">转存整份分享</div>
-      <div class="s">2 个文件夹 · 3 个视频 · 约 12.3 GB</div>
+      <!-- 数量与体积由脚本按真实目录统计填 -->
+      <div class="s" data-slot="share-summary">2 个文件夹 · 3 个视频</div>
     </div>
-    <button class="btn-save">
+    <button class="btn-save" data-action="save-all">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>
       </svg>

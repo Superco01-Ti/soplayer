@@ -258,6 +258,173 @@
       '&fid=' + encodeURIComponent(fid) + '&name=' + encodeURIComponent(name);
   }
 
+  /* ============================================================
+     长按重命名
+
+     ## 规则照抄重构前的 DrivePage
+     · 长按触发（不是点击）—— 早先拆成两个修饰符会互相抢事件，
+       长按大概率不触发，所以这里用同一个监听器区分时长
+     · **只有夸克源能长按**：外部源（WebDAV/SMB）的 fid 是路径，
+       quark.rename 必然失败，还会弹误导性的「请先登录夸克」
+     · **禁用项（其他文件）不给长按** —— 它们设计成不可交互，
+       允许改名会破坏这个约定
+     ============================================================ */
+
+  var LONG_PRESS_MS = 550;
+  var renamingFid = '';
+  var renamingName = '';
+
+  /* 打开重命名弹层：填真实原名 / 扩展名，光标停在扩展名前 */
+  function openRename(fid, name) {
+    renamingFid = fid;
+    renamingName = name;
+
+    var dot = name.lastIndexOf('.');
+    /* 扩展名：点在开头（.gitignore）算没有扩展名 */
+    var ext = dot > 0 ? name.substring(dot) : '';
+    var base = dot > 0 ? name.substring(0, dot) : name;
+
+    var origEl = B.q('[data-slot="rename-orig"]');
+    if (origEl) origEl.textContent = name;
+    var extEl = B.q('[data-slot="rename-ext"]');
+    if (extEl) {
+      extEl.textContent = ext;
+      /* 没有扩展名时把扩展名槽藏起来 */
+      extEl.style.display = ext ? '' : 'none';
+    }
+    var field = B.q('[data-slot="rename-field"]');
+    if (field) {
+      field.value = base;
+      /* 光标默认落在扩展名前（用户直接改主名，后缀保留） */
+      try { field.focus(); field.setSelectionRange(base.length, base.length); } catch (e) {}
+    }
+
+    /* 打开弹层：走设计稿预留的 #rn-toggle 通道（页内切换，不进返回栈） */
+    var tgl = document.getElementById('rn-toggle');
+    if (tgl && !tgl.checked) tgl.checked = true;
+  }
+
+  function closeRename() {
+    var tgl = document.getElementById('rn-toggle');
+    if (tgl) tgl.checked = false;
+    renamingFid = '';
+    renamingName = '';
+    var errEl = B.q('.rename-err');
+    if (errEl) errEl.textContent = '';
+  }
+
+  /* 原生重命名结果 */
+  window.__onRenameResult = function (json) {
+    var d;
+    try { d = JSON.parse(json); } catch (e) { return; }
+    if (d && d.ok) {
+      closeRename();
+      /* 成功：重新拉目录，列表用新名字 */
+      requestDir();
+    } else {
+      /* 失败：弹层留着，让用户能改（直接关掉等于让用户重填一遍） */
+      var errEl = B.q('.rename-err');
+      if (errEl) {
+        errEl.textContent = (d && d.error) || '\u91cd\u547d\u540d\u5931\u8d25';
+        errEl.classList.add('show');
+        errEl.style.display = '';
+      }
+    }
+  };
+
+  /* 「确定」→ 真重命名 */
+  function bindRenameConfirm() {
+    var btn = B.q('[data-action="rename-confirm"]');
+    if (btn) {
+      btn.addEventListener('click', function (ev) {
+        /* 阻止 label 自动切换 checkbox —— 失败时弹层要留着 */
+        ev.preventDefault();
+        if (!renamingFid) return;
+        var field = B.q('[data-slot="rename-field"]');
+        var extEl = B.q('[data-slot="rename-ext"]');
+        var base = field ? field.value.trim() : '';
+        var ext = extEl ? extEl.textContent.trim() : '';
+        if (!base) {
+          var e0 = B.q('.rename-err');
+          if (e0) {
+            e0.textContent = '\u540d\u5b57\u4e0d\u80fd\u4e3a\u7a7a';
+            e0.classList.add('show');
+            e0.style.display = '';
+          }
+          return;
+        }
+        var errEl = B.q('.rename-err');
+        if (errEl) { errEl.textContent = ''; errEl.classList.remove('show'); errEl.style.display = 'none'; }
+        try {
+          AndroidBridge.rename(renamingFid, base + ext, src);
+        } catch (e) {}
+      });
+    }
+
+    /*
+     * 「取消」/ 点遮罩：设计稿用 label 切 checkbox 关弹层，
+     * 这里跟着清一次状态（否则下次长按会带着上次的 fid）。
+     *
+     * ## 必须排除「确定」按钮
+     *
+     * .btn-confirm 也是 .rn-inpage —— 一并绑上清理的话，
+     * 点确定时清理监听器会在 confirm 监听器**之后**执行，
+     * 把刚显示的错误提示又清掉（还把 fid 也清了）。
+     * 所以这里只绑「取消」和遮罩。
+     */
+    B.qa('.rename-actions .btn-cancel.rn-inpage, .rename-backdrop.rn-inpage').forEach(function (el) {
+      el.addEventListener('click', function () {
+        renamingFid = '';
+        renamingName = '';
+        var errEl = B.q('.rename-err');
+        if (errEl) { errEl.textContent = ''; errEl.classList.remove('show'); errEl.style.display = 'none'; }
+      });
+    });
+  }
+
+  /*
+   * 给一行加长按重命名。
+   * 点击照旧（进目录 / 播放），长按 550ms 弹重命名。
+   */
+  function bindLongPress(el, fid, name) {
+    if (isExternal) return; /* 外部源不给长按 */
+    var timer = null;
+    var fired = false;
+
+    function clear() {
+      if (timer) { clearTimeout(timer); timer = null; }
+    }
+
+    el.addEventListener('touchstart', function () {
+      fired = false;
+      clear();
+      timer = setTimeout(function () {
+        fired = true;
+        openRename(fid, name);
+      }, LONG_PRESS_MS);
+    }, { passive: true });
+
+    ['touchend', 'touchcancel', 'touchmove'].forEach(function (ev) {
+      el.addEventListener(ev, clear, { passive: true });
+    });
+
+    /* 长按后紧跟的 click 要吞掉，否则会误触发「进目录」 */
+    el.addEventListener('click', function (ev) {
+      if (fired) {
+        fired = false;
+        ev.preventDefault();
+        ev.stopPropagation();
+        return;
+      }
+    }, true);
+
+    /* 桌面端（无触摸）：右键也能改 */
+    el.addEventListener('contextmenu', function (ev) {
+      ev.preventDefault();
+      openRename(fid, name);
+    });
+  }
+
   function requestDir() {
     var box = B.q('.dir-content');
     /*
@@ -371,6 +538,8 @@
           '<div class="body"><div class="name"></div><div class="meta">\u76ee\u5f55</div></div>' +
           '<svg class="arrow" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
         B.q('.name', a).textContent = f.name || '';
+        /* 文件夹也能重命名（夸克源） */
+        bindLongPress(a, f.fid, f.name || '');
         box.appendChild(a);
       });
     }
@@ -391,6 +560,8 @@
           ev.preventDefault();
           try { AndroidBridge.play(v.fid, v.name || ''); } catch (err) {}
         });
+        /* 视频也能重命名 */
+        bindLongPress(a, v.fid, v.name || '');
         box.appendChild(a);
       });
     }
@@ -437,5 +608,6 @@
   };
 
   requestDir();
+  bindRenameConfirm();
   B.cleanFakes();
 })();

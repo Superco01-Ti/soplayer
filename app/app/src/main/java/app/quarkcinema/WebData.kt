@@ -491,6 +491,66 @@ class WebData(
     }.toString()
 
     /**
+     * 分享目录内容 → JSON（分享浏览页用）。
+     *
+     * ## 这页和「我的网盘」差在哪
+     *
+     * 分享里的东西不属于用户：不能改名、不能删，视频要**先转存**
+     * 才能正常播（直接拿分享里的 fid 取播放地址，服务端会回 500）。
+     *
+     * 所以每项都带 `savable`，页面据此决定显示「转存」还是「不可转存」。
+     *
+     * @param listing 分享某一层的目录内容
+     * @param crumbs  当前路径（fid → 名字），页面顶栏显示、点上层能回退
+     */
+    fun shareListing(
+        listing: DirListing,
+        crumbs: List<Pair<String, String>>,
+    ): String = JSONObject().apply {
+        put("ok", true)
+        put("fid", listing.parentFid)
+        put("stoken", listing.stoken)
+        put("items", JSONArray().also { arr ->
+            listing.entries.forEach { e ->
+                arr.put(JSONObject().apply {
+                    put("fid", e.fid)
+                    put("name", e.name)
+                    put("isDir", e.isDir)
+                    put("isVideo", e.isVideo)
+                    put("sizeBytes", e.size)
+                    put("itemCount", e.itemCount)
+                    /*
+                     * 分享里的东西都要先转存才能用 —— 这是夸克的硬约束
+                     * （直接拿分享 fid 取播放地址回 500，见 QuarkApi 注释）。
+                     */
+                    put("savable", true)
+                })
+            }
+        })
+        put("crumbs", JSONArray().also { arr ->
+            crumbs.forEach { (fid, name) ->
+                arr.put(JSONObject().apply {
+                    put("fid", fid)
+                    put("name", name)
+                })
+            }
+        })
+    }.toString()
+
+    /** 重命名成功。 */
+    fun renameResult(fid: String, newName: String): String = JSONObject().apply {
+        put("ok", true)
+        put("fid", fid)
+        put("name", newName)
+    }.toString()
+
+    /** 重命名失败（弹层里显示原因，不关弹窗让用户能改）。 */
+    fun renameError(message: String): String = JSONObject().apply {
+        put("ok", false)
+        put("error", message)
+    }.toString()
+
+    /**
      * 当前目录的面包屑（真实导航路径）。
      *
      * ## 为什么要单独给

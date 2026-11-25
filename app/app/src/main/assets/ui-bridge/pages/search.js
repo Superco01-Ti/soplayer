@@ -296,6 +296,22 @@
       }
 
       B.q('.name', item).textContent = h.title || '';
+
+      /*
+       * 点标题/副标题 → 进分享浏览页看里面有什么。
+       *
+       * 这是「搜索 → 看内容 → 决定转不转」这条链路的前半段，
+       * 重构前由 FilesPage 承担，Web 化后断了。现在接回来。
+       */
+      var nameEl = B.q('.name', item);
+      if (nameEl && h.shareUrl) {
+        nameEl.style.cursor = 'pointer';
+        nameEl.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          var href = 'share-files.html?share=' + encodeURIComponent(h.shareUrl);
+          try { AndroidBridge.navigate(href); } catch (e) { location.href = href; }
+        });
+      }
       var subEl = B.q('.sub', item);
       if (h.curated) {
         var sp0 = document.createElement('span');

@@ -320,109 +320,6 @@
     flex-shrink: 0;
   }
 
-  /* ---------- 分组标题 ---------- */
-  .grp {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: var(--sp-3) 0 var(--sp-2);
-    font-size: var(--fs-caption);
-    font-weight: var(--fw-bold);
-    color: var(--text-dim);
-    letter-spacing: .06em;
-  }
-  .grp:first-child { padding-top: var(--sp-3); }
-  .only-browse > .grp:first-child,
-  .only-needs-rename > .grp:first-child,
-  .only-external > .grp:first-child { padding-top: 0; }
-  .grp .n { font-weight: var(--fw-medium); letter-spacing: 0; font-variant-numeric: tabular-nums; }
-
-  /* ---------- 文件夹行（基础布局复用 tokens.css） ---------- */
-  .folder .meta .has-media { color: var(--accent); font-weight: var(--fw-semibold); }
-  .folder.disabled .ico { color: var(--text-dim); }
-  .folder.disabled .name { color: var(--text-dim); }
-
-  /* ---------- 视频行 ---------- */
-  .vid {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-3);
-    padding: var(--sp-3) 0;
-    text-decoration: none;
-    color: inherit;
-    border-bottom: 1px solid var(--divider);
-    min-height: 74px;
-  }
-  .vid .thumb {
-    flex: 0 0 92px;
-    aspect-ratio: 16 / 9;
-    border-radius: var(--radius-sm);
-    background: linear-gradient(150deg, color-mix(in srgb, var(--accent) 18%, #1C2330), #10141D);
-    position: relative;
-    overflow: hidden;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-  .vid .thumb .play {
-    width: 26px; height: 26px;
-    border-radius: 50%;
-    background: rgba(255,255,255,.92);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-  .vid .thumb .play i {
-    width: 0; height: 0;
-    border-left: 7px solid var(--accent-solid);
-    border-top: 4.5px solid transparent;
-    border-bottom: 4.5px solid transparent;
-    margin-left: 2px;
-  }
-  /* 续播进度条（未看过的视频不画空槽） */
-  .vid .thumb .prog {
-    position: absolute;
-    left: 0; right: 0; bottom: 0;
-    height: 3px;
-    background: rgba(0,0,0,.42);
-  }
-  .vid .thumb .prog i { display: block; height: 100%; background: var(--accent); }
-  .vid .thumb .prog.done i { background: rgba(255,255,255,.58); }
-
-  .vid .body { flex: 1; min-width: 0; }
-  .vid .name {
-    font-size: var(--fs-label);
-    font-weight: var(--fw-medium);
-    line-height: var(--lh-normal);
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-    overflow-wrap: anywhere;
-  }
-  .vid .meta {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    font-size: var(--fs-caption);
-    color: var(--text-dim);
-    margin-top: 3px;
-    flex-wrap: wrap;
-    font-variant-numeric: tabular-nums;
-  }
-  /* 识别出的集号标签：排在文件体积之前 */
-  .tag-ep {
-    font-size: var(--fs-caption);
-    font-weight: var(--fw-semibold);
-    color: var(--accent);
-    background: var(--accent-soft);
-    padding: 1px 6px;
-    border-radius: 4px;
-  }
-  .prog-txt {
-    color: var(--accent);
-    font-weight: var(--fw-semibold);
-  }
 
   /* ---------- 音频行（音符图标与视频区分） ---------- */
   .audio-row {
@@ -655,6 +552,20 @@
     line-height: var(--lh-normal);
   }
   .rename-tip svg { flex-shrink: 0; margin-top: 2px; color: var(--accent); }
+  /*
+   * 重命名失败提示。
+   *
+   * 失败时弹层**不关** —— 关掉等于让用户把名字重填一遍。
+   * 原因写在提示位（危险色），用户改完再点确定。
+   */
+  .rename-err {
+    display: none;
+    margin-top: var(--sp-2);
+    font-size: var(--fs-caption);
+    color: var(--danger, #E5484D);
+    line-height: var(--lh-normal);
+  }
+  .rename-err.show { display: block; }
   .rename-actions {
     display: flex;
     align-items: center;
@@ -662,10 +573,18 @@
     gap: var(--sp-2);
     margin-top: var(--sp-4);
   }
-  .rn-state { display: none; }
-  [data-state="rename"] .rn-inpage { display: none; }
-  [data-state="rename"] .rn-state { display: inline-flex; }
-  [data-state="rename"] .rename-backdrop.rn-state { display: block; }
+  /*
+   * 两套按钮的互斥：页内通道（#rn-toggle）用 .rn-inpage，
+   * 状态通道（?state=rename）用 .rn-state。
+   *
+   * ## 为什么这两条要放在 .btn-* 之后（真机踩到）
+   *
+   * .rn-state { display:none } 若写在 .btn-cancel / .btn-confirm
+   * **之前**，那两条（单类选择器，优先级相同）会把它覆盖掉 ——
+   * 后定义的赢。于是两套按钮同时显示（实测确认）。
+   *
+   * 所以互斥规则统一放到 .btn-* 之后声明，顺序对了就不打架。
+   */
   .btn-cancel {
     display: inline-flex;
     align-items: center;
@@ -695,6 +614,24 @@
     text-decoration: none;
     cursor: pointer;
   }
+
+  /*
+   * 两套按钮的互斥：页内通道（#rn-toggle）用 .rn-inpage，
+   * 状态通道（?state=rename）用 .rn-state。
+   *
+   * ## 为什么必须放在 .btn-* 之后（真机踩到）
+   *
+   * .rn-state { display:none } 若写在 .btn-cancel / .btn-confirm
+   * **之前** —— 那两条是单类选择器，优先级相同，**后定义的赢**，
+   * 于是 .btn-* 的 display:inline-flex 把 .rn-state 的 none 覆盖了，
+   * 结果两套「取消 / 确定」同时显示（真机截图确认）。
+   *
+   * 挪到 .btn-* 之后声明，顺序对了就不打架。
+   */
+  .rn-state { display: none; }
+  [data-state="rename"] .rn-inpage { display: none; }
+  [data-state="rename"] .rn-state { display: inline-flex; }
+  [data-state="rename"] .rename-backdrop.rn-state { display: block; }
 </style>
 </head>
 <body>
@@ -1408,26 +1345,32 @@
     </a>
   </nav>
 
-  <!-- ==================== 长按重命名居中弹层 (rename 或 #rn-toggle 触发) ==================== -->
+  <!-- ==================== 长按重命名居中弹层 (rename 或 #rn-toggle 触发) ====================
+       弹层的原名/扩展名由脚本按真实条目填（data-slot 是锚点），
+       下面的 data-mock-* 只是设计台预览时的占位。 -->
   <div class="rename-mask">
     <label class="rename-backdrop rn-inpage" for="rn-toggle" aria-label="关闭重命名"></label>
     <a class="rename-backdrop rn-state" href="drive-files.html?state=browse" aria-label="关闭重命名"></a>
     <div class="rename-card" role="dialog" aria-label="重命名文件">
-      <h2>重命名文件</h2>
-      <div class="rename-orig">原名：伟大的长征.2026.E14.2160p.WEB-DL.H265.mkv</div>
+      <h2 data-mock-text="rename.title">重命名文件</h2>
+      <div class="rename-orig">原名：<span data-slot="rename-orig" data-mock-text="rename.origName">伟大的长征.2026.E14.2160p.WEB-DL.H265.mkv</span></div>
       <div class="rename-input">
-        <input class="rename-field" type="text" value="伟大的长征.2026.E14.4K" aria-label="新文件名（不含扩展名）">
-        <span class="rename-ext">.mkv</span>
+        <input class="rename-field" type="text" value="伟大的长征.2026.E14.4K"
+               data-slot="rename-field" data-mock-attr="value: rename.baseName"
+               aria-label="新文件名（不含扩展名）">
+        <span class="rename-ext" data-slot="rename-ext" data-mock-text="rename.ext">.mkv</span>
       </div>
       <div class="rename-tip">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>
         </svg>
-        <span>光标默认落在扩展名前，改名请尽量保留 .mkv 后缀</span>
+        <span data-mock-text="rename.tip">光标默认落在扩展名前，改名请尽量保留 .mkv 后缀</span>
       </div>
+      <!-- 失败原因：失败时弹层不关，这里显示原因让用户改了再试 -->
+      <div class="rename-err" data-slot="rename-err"></div>
       <div class="rename-actions">
         <label class="btn-cancel rn-inpage" for="rn-toggle">取消</label>
-        <label class="btn-confirm rn-inpage" for="rn-toggle">确定</label>
+        <label class="btn-confirm rn-inpage" data-action="rename-confirm" for="rn-toggle">确定</label>
         <a class="btn-cancel rn-state" href="drive-files.html?state=browse">取消</a>
         <a class="btn-confirm rn-state" href="drive-files.html?state=browse">确定</a>
       </div>

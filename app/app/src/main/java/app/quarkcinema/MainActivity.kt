@@ -177,6 +177,29 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * 把夸克的报错原文翻成人话。
+ *
+ * ## 为什么需要
+ *
+ * 夸克的重名报错是 `file is doloading[存在同名文件]（code=23008）`
+ * —— 英文 + 方括号 + 错误码。原样上屏用户看不懂，
+ * 只能看到一串乱码般的报错。已知的那几种翻成一句话，
+ * 认不出来的原样返回（至少不丢信息）。
+ */
+private fun renameErrorText(raw: String?): String {
+    val msg = raw.orEmpty()
+    return when {
+        msg.contains("存在同名文件") || msg.contains("23008") ->
+            "已经有同名的文件了，换个名字试试"
+        msg.contains("名字不能为空") -> "名字不能为空"
+        msg.contains("不能包含 /") -> "名字不能包含 /"
+        msg.contains("非法字符") -> "名字里有不能用的字符"
+        msg.isBlank() -> "重命名失败"
+        else -> msg
+    }
+}
+
 @Composable
 private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -818,6 +841,94 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                                 webData.saveResult(saved, targetFid, targetName)
                             } catch (e: Exception) {
                                 webData.saveError(e.message ?: "转存失败")
+                            }
+                            deliver(json)
+                        }
+                    },
+                    /*
+                     * 浏览分享目录（分享浏览页）。
+                     *
+                     * 根目录要先 resolveShare 换 stoken（新点的资源缓存里没有），
+                     * 子目录直接用缓存里的 stoken。这套逻辑照抄重构前的
+                     * FilesPage —— 那时踩过「空 stoken → guest missing pwd_id」。
+                     */
+                    onListShareRequest = { shareUrl, fid, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val json = try {
+                                val cookie = store.cookie
+                                if (cookie.isBlank()) throw IllegalStateException("请先登录夸克网盘")
+                                val listing = if (fid == "0") {
+                                    viewModel.cachedShare(shareUrl) ?: run {
+                                        val fresh = quark.resolveShare(cookie, shareUrl)
+                                        viewModel.putShare(shareUrl, fresh, fresh.stoken)
+                                        fresh
+                                    }
+                                } else {
+                                    val stoken = viewModel.shareStoken(shareUrl)
+                                    if (stoken.isEmpty()) {
+                                        throw IllegalStateException("登录态已失效，请退出后重新登录")
+                                    }
+                                    val pwdId = shareUrl.substringAfterLast('/').substringBefore('?')
+                                    quark.listShareDir(cookie, pwdId, stoken, fid)
+                                }
+                                webData.shareListing(listing, viewModel.shareCrumbs.toList())
+                            } catch (e: Exception) {
+                                webData.saveError(e.message ?: "读取分享失败")
+                            }
+                            deliver(json)
+                        }
+                    },
+                    /*
+                     * 转存分享里的某个条目。
+                     *
+                     * 和 save 页的 doSave 不同：这里直接指定源条目，
+                     * 不需要「挑最大的」那套启发式 —— 用户点哪个就是哪个。
+                     */
+                    onSaveShareEntryRequest = { shareUrl, fid, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val json = try {
+                                val cookie = store.cookie
+                                if (cookie.isBlank()) throw IllegalStateException("请先登录夸克网盘")
+                                val listing = viewModel.cachedShare(shareUrl)
+                                    ?: quark.resolveShare(cookie, shareUrl).also {
+                                        viewModel.putShare(shareUrl, it, it.stoken)
+                                    }
+                                val entry = listing.entries.firstOrNull { it.fid == fid }
+                                    ?: throw IllegalStateException("找不到要转存的条目")
+                                val saved = quark.saveToDrive(
+                                    cookie = cookie,
+                                    listing = listing,
+                                    entry = entry,
+                                    toPdirFid = viewModel.saveTargetFid,
+                                )
+                                viewModel.markSaved(saved)
+                                webData.saveResult(saved, viewModel.saveTargetFid, viewModel.saveTargetName)
+                            } catch (e: Exception) {
+                                webData.saveError(e.message ?: "转存失败")
+                            }
+                            deliver(json)
+                        }
+                    },
+                    /*
+                     * 重命名。
+                     *
+                     * 只有夸克支持 —— 外部源（WebDAV/SMB）的 fid 是路径，
+                     * quark.rename 必然失败，还会弹误导性的「请先登录夸克」。
+                     * 页面侧已经禁了外部源的长按，这里再挡一道。
+                     */
+                    onRenameRequest = { fid, newName, sourceId, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val json = try {
+                                if (sourceId != SourceRegistry.QUARK_ID) {
+                                    throw IllegalStateException("自建存储不支持重命名")
+                                }
+                                val cookie = store.cookie
+                                if (cookie.isBlank()) throw IllegalStateException("登录状态失效，请重新登录")
+                                val ok = quark.rename(cookie, fid, newName)
+                                if (!ok) throw IllegalStateException("重命名失败")
+                                webData.renameResult(fid, newName)
+                            } catch (e: Exception) {
+                                webData.renameError(renameErrorText(e.message))
                             }
                             deliver(json)
                         }

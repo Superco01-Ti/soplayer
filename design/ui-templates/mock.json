@@ -17,5 +17,31 @@
       "href": "drive-files.html?src=quark&fid=0"
     },
     "failReason": "分享已失效，或这个资源不允许转存"
+  },
+  "share": {
+    "sharer": {
+      "avatar": "影",
+      "name": "影视收藏家",
+      "timeLabel": "分享于 3 天前"
+    },
+    "title": "谷雨 2026 全 30 集 4K HDR 内封中字",
+    "fileCount": 62,
+    "sizeLabel": "218 GB",
+    "savable": true,
+    "savedBanner": "已转存到「我的网盘」，可以在网盘里直接播放了",
+    "root": {
+      "name": "分享根目录",
+      "path": "分享内容",
+      "fid": "0"
+    },
+    "folderCount": 2,
+    "videoCount": 3
+  },
+  "rename": {
+    "title": "重命名文件",
+    "origName": "伟大的长征.2026.E14.2160p.WEB-DL.H265.mkv",
+    "ext": ".mkv",
+    "baseName": "伟大的长征.2026.E14.4K",
+    "tip": "光标默认落在扩展名前，改名请尽量保留 .mkv 后缀"
   }
 }

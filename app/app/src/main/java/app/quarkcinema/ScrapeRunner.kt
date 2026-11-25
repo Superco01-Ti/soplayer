@@ -521,7 +521,26 @@ class ScrapeRunner(
         val forceFull = dev.enabled && dev.forceFullSync
         val forceInc = dev.enabled && dev.forceIncremental
 
-        if (!hasSnapshot || tooOld || !canIncremental || forceFull) {
+        /*
+         * 绑定表为空 → 强制全量。
+         *
+         * ## 为什么必须加这条（真机踩到）
+         *
+         * 增量只看「索引有没有变动」。但索引和绑定表是两套数据：
+         * 清 App 数据后 `drive_index.json` 可能还在（或刚同步完），
+         * 而 `scrape_bindings.json` 已经空了。
+         *
+         * 此时增量判定「无变动」→ 返回极小的脏集合 → 只扫几个目录，
+         * 结果是「扫描完成：4 个目录，识别出 0 部」，而索引里明明
+         * 有 900 多个媒体文件。用户看到的是「点了刮削什么都没发生」。
+         *
+         * 绑定为空意味着「一部作品都还没识别过」，这时必须全量扫，
+         * 否则永远刮不出东西。
+         */
+        val noBindings = components.store.allSeries().isEmpty() &&
+            components.store.allFiles().isEmpty()
+
+        if (!hasSnapshot || tooOld || !canIncremental || forceFull || noBindings) {
             /*
              * 这条日志是排查「为什么又走全量」的唯一证据。
              *
@@ -534,7 +553,7 @@ class ScrapeRunner(
             DevLog.i(
                 "Sync",
                 "走全量 hasSnapshot=$hasSnapshot tooOld=$tooOld canIncremental=$canIncremental " +
-                    "forceFull=$forceFull " +
+                    "forceFull=$forceFull noBindings=$noBindings " +
                     "lastSynced=${if (lastSynced > 0) "${(System.currentTimeMillis() - lastSynced) / 1000}s前" else "无"} " +
                     "nodes=${idx.count()}",
             )

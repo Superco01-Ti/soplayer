@@ -274,6 +274,17 @@
       if (loggedIn) {
         saveBtn.setAttribute('href', 'save.html');
         saveBtn.textContent = '\u8f6c\u5b58\u5230\u7f51\u76d8';
+        /*
+         * 已登录：点转存前把这条资源写进 pendingSave，
+         * 否则 save 页拿不到「要转存什么」。
+         */
+        saveBtn.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          try {
+            AndroidBridge.beginSave(h.title || '', h.shareUrl || '', 0);
+          } catch (e) {}
+          try { AndroidBridge.navigate('save.html'); } catch (e2) { location.href = 'save.html'; }
+        });
       } else {
         /*
          * 未登录：不进 save 页，直接引导去连接网盘。

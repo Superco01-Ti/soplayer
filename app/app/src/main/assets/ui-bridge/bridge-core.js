@@ -251,6 +251,29 @@
     }, true);
   }
 
+  /*
+   * 登录成功的通用处理。
+   *
+   * 独立 Activity 登录回来，页面不重载 —— 网盘页/媒体库页正开着时
+   * 会一直显示未登录的空态。这里收到原生推送后直接重载当前页，
+   * 让页面脚本按新的账号态重新渲染（比逐页写刷新逻辑干净）。
+   *
+   * connect.html 自己定义了 __onLoginResult（切「连接成功」态），
+   * 由 pages/connect.js 覆盖，不会走到这里。
+   */
+  if (!window.__onLoginResult) {
+    window.__onLoginResult = function (json) {
+      var a;
+      try { a = JSON.parse(json); } catch (e) { return; }
+      if (!a || !a.ok || !a.loggedIn) return;
+      var page = window.__PAGE__ || '';
+      /* 这些页依赖账号态渲染，重载一次即可拿到最新数据 */
+      if (page === 'drive.html' || page === 'home.html' || page === 'drive-files.html') {
+        try { AndroidBridge.navigate(page); } catch (e2) { location.reload(); }
+      }
+    };
+  }
+
   window.SoBridge = {
     q: q,
     qa: qa,

@@ -607,6 +607,96 @@ class WebData(
         put("error", message)
     }.toString()
 
+    /**
+     * 保存 TMDB 凭证（设置页输入框提交时调）。
+     *
+     * 刮削要查 TMDB 才能拿到海报/集数/演职员 —— 没凭证时
+     * `ScrapeRunner` 会直接失败（"还没配置 TMDB 凭证"）。
+     * 清数据后这条配置也一起丢了，所以设置页必须能重新填。
+     *
+     * @return `{"ok":true,"valid":true}` 或 `{"ok":false,"error":…}`
+     */
+    fun saveTmdbKey(key: String): String = runCatching {
+        val trimmed = key.trim()
+        if (trimmed.isBlank()) {
+            return@runCatching JSONObject().apply {
+                put("ok", false)
+                put("error", "凭证不能为空")
+            }.toString()
+        }
+        val cfg = ScrapeConfig(viewModel.getApplication())
+        if (!cfg.looksValid(trimmed)) {
+            return@runCatching JSONObject().apply {
+                put("ok", false)
+                put("error", "格式不对：v3 是 32 位十六进制，v4 是长串 JWT")
+            }.toString()
+        }
+        cfg.tmdbApiKey = trimmed
+        JSONObject().apply {
+            put("ok", true)
+            put("kindLabel", cfg.authKind()?.label ?: "")
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * 刮削状态 → JSON（推给 pages/home.js 的进度面板）。
+     *
+     * 设计稿的刮削弹层有 setup / running / done 三个态，
+     * 页面按这里的 `phase` 切；`percent` 只在有明确进度时给。
+     */
+    fun scrapeState(state: ScrapeRunner.State): String = JSONObject().apply {
+        put("ok", true)
+        when (state) {
+            is ScrapeRunner.State.Idle -> {
+                put("phase", "idle")
+                put("text", "")
+            }
+            is ScrapeRunner.State.Syncing -> {
+                put("phase", "running")
+                put("label", "同步网盘")
+                put("done", state.progress.dirsDone)
+                put("total", state.progress.dirsTotal)
+                put("percent", (state.progress.fraction * 100).toInt())
+                put("text", "${state.progress.dirsDone}/${state.progress.dirsTotal} 个目录")
+            }
+            is ScrapeRunner.State.Scanning -> {
+                put("phase", "running")
+                put("label", "识别影视")
+                put("done", state.progress.scanned)
+                put("total", state.progress.total)
+                put("matched", state.progress.matched)
+                put("percent", (state.progress.fraction * 100).toInt())
+                put("text", "${state.progress.scanned}/${state.progress.total} · 已识别 ${state.progress.matched}")
+            }
+            is ScrapeRunner.State.Thinking -> {
+                put("phase", "running")
+                put("label", "AI 判断")
+                put("done", state.done)
+                put("total", state.total)
+                put("text", state.note)
+            }
+            is ScrapeRunner.State.Proposing -> {
+                put("phase", "proposing")
+                put("count", state.proposals.size)
+                put("text", "有 ${state.proposals.size} 组需要确认")
+            }
+            is ScrapeRunner.State.Done -> {
+                put("phase", "done")
+                put("works", state.works)
+                put("dirs", state.dirs)
+                put("text", state.message)
+            }
+            is ScrapeRunner.State.Failed -> {
+                put("phase", "failed")
+                put("text", state.message)
+            }
+            is ScrapeRunner.State.Cancelled -> {
+                put("phase", "cancelled")
+                put("text", "已取消")
+            }
+        }
+    }.toString()
+
     private fun err(t: Throwable): String = JSONObject().apply {
         put("ok", false)
         put("error", t.message ?: t::class.java.simpleName)

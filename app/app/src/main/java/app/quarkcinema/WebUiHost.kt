@@ -48,6 +48,31 @@ fun WebUiHost(
         { _, deliver -> deliver("{}") },
     onLoadSeason: (tmdbId: Int, season: Int, deliver: (String) -> Unit) -> Unit =
         { _, _, deliver -> deliver("{}") },
+    /**
+     * 拉起夸克登录（独立 Activity，结果异步回填）。
+     * 登录成功后原生侧刷新账号快照，页面靠 [onAccountChanged] 得知。
+     */
+    onLogin: () -> Unit = {},
+    /**
+     * 启动/取消刮削。mode 用 `ScrapeMode` 的字符串名。
+     * 进度由 [onScrapeState] 推给页面。
+     */
+    onStartScrape: (mode: String) -> Unit = {},
+    onCancelScrape: () -> Unit = {},
+    /** 订阅刮削状态：状态变化时回调，参数是 JSON。 */
+    subscribeScrapeState: (deliver: (String) -> Unit) -> Unit = { _ -> },
+    /** 记录待转存上下文（搜索结果点转存时写入）。 */
+    onBeginSave: (title: String, shareUrl: String, sizeBytes: Long) -> Unit =
+        { _, _, _ -> },
+    /**
+     * 登录态版本号。
+     *
+     * 登录走独立 Activity，回到 WebView 时页面**不会重载** ——
+     * 早先靠 visibilitychange 猜，切屏才生效，体验断档。
+     * 原生登录成功后把版本号 +1，这里 LaunchedEffect 监听到就主动
+     * 推 `window.__onLoginResult` 给页面，页面立刻切到「连接成功」。
+     */
+    loginVersion: Int = 0,
     onPageChanged: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -117,6 +142,24 @@ fun WebUiHost(
         navigateOrBack("home.html", tryHistoryBack = true)
     }
 
+    /*
+     * 登录完成 → 主动推给当前页面。
+     *
+     * 独立 Activity 返回时页面不重载，必须由原生告知。
+     * 推一份最新账号快照，页面据此切「连接成功」并刷新网盘页数据。
+     */
+    LaunchedEffect(loginVersion) {
+        if (loginVersion <= 0) return@LaunchedEffect
+        val acc = data?.account() ?: "{}"
+        mainHandler.post {
+            val arg = jsString(acc)
+            webRef.value?.evaluateJavascript(
+                "window.__onLoginResult && window.__onLoginResult($arg);",
+                null,
+            )
+        }
+    }
+
     val effectiveBridge = remember(bridge) {
         val appCtx = context.applicationContext
         fun evalCallback(fn: String, json: String) {
@@ -161,6 +204,18 @@ fun WebUiHost(
             onSearch = { keyword ->
                 onSearch(keyword) { json -> evalCallback("__onSearch", json) }
             },
+            /* ---- 全量适配新增：登录 / 刮削 / 转存 ---- */
+            onLoginRequest = { mainHandler.post { onLogin() } },
+            onStartScrapeRequest = { mode -> mainHandler.post { onStartScrape(mode) } },
+            onCancelScrapeRequest = { mainHandler.post { onCancelScrape() } },
+            onBeginSaveRequest = { title, shareUrl, size ->
+                mainHandler.post { onBeginSave(title, shareUrl, size) }
+            },
+            /* 刮削状态：页面订阅后，每次状态变化推给 window.__onScrapeState */
+            onSubscribeScrape = {
+                subscribeScrapeState { json -> evalCallback("__onScrapeState", json) }
+            },
+            onSaveTmdbKey = { key -> data?.saveTmdbKey(key) ?: "{}" },
         )
     }
 
@@ -294,6 +349,7 @@ private object BridgeAssets {
         "save.html" to "pages/save.js",
         "settings.html" to "pages/settings.js",
         "dev.html" to "pages/settings.js",
+        "connect.html" to "pages/connect.js",
     )
 
     /**
@@ -397,6 +453,13 @@ class WebBridge(
     private val onPlay: (String, String) -> Unit = { _, _ -> },
     private val onListDir: (String, String) -> Unit = { _, _ -> },
     private val onSearch: (String) -> Unit = {},
+    /* ---- 全量适配新增 ---- */
+    private val onLoginRequest: () -> Unit = {},
+    private val onStartScrapeRequest: (String) -> Unit = {},
+    private val onCancelScrapeRequest: () -> Unit = {},
+    private val onBeginSaveRequest: (String, String, Long) -> Unit = { _, _, _ -> },
+    private val onSubscribeScrape: () -> Unit = {},
+    private val onSaveTmdbKey: (String) -> String = { "{}" },
 ) {
     @Volatile
     var depth: Int = 0
@@ -474,6 +537,36 @@ class WebBridge(
 
     @JavascriptInterface
     fun setTheme(value: String) = onSetTheme(value)
+
+    /* ============ 全量适配新增能力 ============ */
+
+    /** 拉起夸克登录（独立 Activity）。 */
+    @JavascriptInterface
+    fun login() = onLoginRequest()
+
+    /** 开始刮削。mode = `auto` / `full` / `incremental`。 */
+    @JavascriptInterface
+    fun startScrape(mode: String) = onStartScrapeRequest(mode)
+
+    /** 取消正在跑的刮削。 */
+    @JavascriptInterface
+    fun cancelScrape() = onCancelScrapeRequest()
+
+    /**
+     * 记录待转存上下文（搜索结果点「转存到网盘」时调）。
+     * 之后进 save.html 就能显示「转存什么」。
+     */
+    @JavascriptInterface
+    fun beginSave(title: String, shareUrl: String, sizeBytes: Double) =
+        onBeginSaveRequest(title, shareUrl, sizeBytes.toLong())
+
+    /** 订阅刮削状态：订阅后每次变化推给 `window.__onScrapeState`。 */
+    @JavascriptInterface
+    fun subscribeScrape() = onSubscribeScrape()
+
+    /** 保存 TMDB 凭证（设置页输入框提交）。返回 `{"ok":…}`。 */
+    @JavascriptInterface
+    fun saveTmdbKey(key: String): String = onSaveTmdbKey(key)
 
     companion object {
         const val JS_NAME = "AndroidBridge"

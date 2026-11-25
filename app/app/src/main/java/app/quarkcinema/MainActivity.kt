@@ -19,6 +19,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -198,6 +199,17 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
     val webData = remember(viewModel) { WebData(viewModel) }
 
     val scope = rememberCoroutineScope()
+
+    /*
+     * 刮削状态订阅的 Job。
+     *
+     * 页面重新订阅时要先取消旧的 —— 否则每进一次媒体库就多一个
+     * collector 往同一个 WebView 推状态，重复且泄漏。
+     */
+    val scrapeCollector = remember { androidx.compose.runtime.mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    DisposableEffect(Unit) {
+        onDispose { scrapeCollector.value?.cancel() }
+    }
 
     var busyText by remember { mutableStateOf<String?>(null) }
     var transientError by remember { mutableStateOf<String?>(null) }
@@ -739,7 +751,8 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             deliver(json)
                         }
                     },
-                    onSearch = { keyword, deliver ->                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    onSearch = { keyword, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                             val json = try {
                                 val hits = searchForWeb(keyword)
                                 webData.searchJson(keyword, hits)
@@ -748,6 +761,43 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             }
                             deliver(json)
                         }
+                    },
+                    /* ---- 全量适配：登录 / 刮削 / 转存 ---- */
+                    loginVersion = sessionVersion,
+                    onLogin = { launchLogin() },
+                    onStartScrape = { modeId ->
+                        val cookie = store.cookie
+                        if (cookie.isBlank()) {
+                            transientError = "请先连接夸克网盘"
+                        } else {
+                            /*
+                             * 刮削依赖必须先绑：`bindScrapeRunner` 原先由
+                             * 已删除的 MediaLibraryPage 调用，Web 化之后没人绑，
+                             * runner 会拿不到 listDir。这里补上（和 DevHandlers 一致）。
+                             */
+                            viewModel.bindScrapeRunner(
+                                listDir = { fid -> quark.listDrive(cookie, fid) },
+                                pathList = { paths -> quark.pathList(cookie, paths) },
+                            )
+                            viewModel.scrapeRunner.start(ScrapeMode.of(modeId))
+                        }
+                    },
+                    onCancelScrape = { viewModel.scrapeRunner.cancel() },
+                    subscribeScrapeState = { deliver ->
+                        scrapeCollector.value?.cancel()
+                        scrapeCollector.value = scope.launch {
+                            viewModel.scrapeRunner.state.collect { st ->
+                                deliver(webData.scrapeState(st))
+                            }
+                        }
+                    },
+                    onBeginSave = { title, shareUrl, sizeBytes ->
+                        viewModel.beginSave(
+                            entryName = title,
+                            sizeBytes = sizeBytes,
+                            originLabel = "来自夸克云搜索",
+                            shareUrl = shareUrl,
+                        )
                     },
                 )
             }

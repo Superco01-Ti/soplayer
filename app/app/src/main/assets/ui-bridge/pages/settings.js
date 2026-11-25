@@ -63,9 +63,53 @@
           ? '<span class="ok-txt">\u5df2\u914d\u7f6e</span> \u00b7 ' + esc(st.tmdb.kindLabel || 'API \u5bc6\u94a5')
           : '<span class="warn-txt">\u672a\u914d\u7f6e</span> \u00b7 \u8bf7\u5728\u539f\u751f\u8bbe\u7f6e\u6216\u522e\u524a\u5f15\u5bfc\u4e2d\u586b\u5165 TMDB \u51ed\u8bc1';
       }
+      /*
+       * TMDB 凭证输入。
+       *
+       * 设计稿的 value 写死了一个假 key（8e9a1f3c••••b72d），
+       * 「保存」只是个 label（切静态提示）。清数据后 TMDB 配置也丢了，
+       * 而刮削必须要它 —— 这里接上真保存，并清掉假 key。
+       */
       var tmdbInp = document.getElementById('tmdb-key');
-      if (tmdbInp && st.tmdb && !st.tmdb.configured) {
+      if (tmdbInp) {
         tmdbInp.value = '';
+        tmdbInp.setAttribute('placeholder',
+          st.tmdb && st.tmdb.configured ? '已配置，如需更换请重新填写' : '填写 TMDB API Key (v3) 或 Token (v4)');
+
+        var tmdbSaveBtn = B.q('.cfg-btn[for="tmdb-save"]');
+        if (tmdbSaveBtn) {
+          tmdbSaveBtn.removeAttribute('for');
+          tmdbSaveBtn.style.cursor = 'pointer';
+          tmdbSaveBtn.addEventListener('click', function (ev) {
+            ev.preventDefault();
+            var key = (tmdbInp.value || '').trim();
+            var banner = B.q('.fb-tmdb');
+            var res = null;
+            try { res = JSON.parse(AndroidBridge.saveTmdbKey(key)); } catch (e) { res = null; }
+            if (res && res.ok) {
+              if (banner) {
+                banner.textContent = '\u51ed\u8bc1\u4fdd\u5b58\u6210\u529f' +
+                  (res.kindLabel ? '\uff08' + res.kindLabel + '\uff09' : '') + '\uff0c\u53ef\u4ee5\u5f00\u59cb\u522e\u524a';
+                banner.style.display = 'block';
+              }
+              tmdbInp.value = '';
+              /* 刷新摘要行，让「已配置」立刻反映出来 */
+              try {
+                var st2 = JSON.parse(AndroidBridge.settings());
+                if (tmdbSum && st2.tmdb) {
+                  tmdbSum.innerHTML = st2.tmdb.configured
+                    ? '<span class="ok-txt">\u5df2\u914d\u7f6e</span> \u00b7 ' + esc(st2.tmdb.kindLabel || '')
+                    : tmdbSum.innerHTML;
+                }
+              } catch (e2) {}
+            } else {
+              if (banner) {
+                banner.textContent = (res && res.error) || '\u4fdd\u5b58\u5931\u8d25';
+                banner.style.display = 'block';
+              }
+            }
+          });
+        }
       }
 
       var aiFold = findFoldByTitle('AI');

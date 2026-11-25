@@ -114,7 +114,103 @@
         }
       }
     } catch (e2) {}
+
+    /* ==================== 刮削 ====================
+     *
+     * 设计稿的「开始刮削」只是 `<a href="home.html?state=running">`，
+     * 切个静态态就完了。真实要调后端 ScrapeRunner.start()，
+     * 进度由原生推回 window.__onScrapeState。
+     */
+    var startBtn = B.q('.scrape-sheet .sheet-actions .btn-fill');
+    if (startBtn) {
+      startBtn.removeAttribute('href');
+      startBtn.style.cursor = 'pointer';
+      startBtn.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        /*
+         * 刮削要读网盘，必须先有登录态。
+         * 未登录就切 running 会永远卡在「正在识别」（后端根本没启动）——
+         * 这里先查账号，未登录直接引导去连接，不切态。
+         */
+        var acc = null;
+        try { acc = JSON.parse(AndroidBridge.account()); } catch (e0) {}
+        if (!acc || !acc.ok || !acc.loggedIn) {
+          try { AndroidBridge.navigate('connect.html?state=connect'); } catch (e1) {}
+          return;
+        }
+        /* 读选中的模式 radio（设计稿已按 ScrapeMode 的两种做好） */
+        var mode = 'native';
+        var aiInp = B.q('#mode-ai');
+        if (aiInp && aiInp.checked) mode = 'ai';
+        document.documentElement.setAttribute('data-state', 'running');
+        try { AndroidBridge.startScrape(mode); } catch (e) {}
+      });
+    }
+
+    /* 进度条上的「停止」：真的取消后端任务 */
+    var stopBtn = B.q('.scrape-bar .mini-x');
+    if (stopBtn) {
+      stopBtn.removeAttribute('href');
+      stopBtn.style.cursor = 'pointer';
+      stopBtn.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        try { AndroidBridge.cancelScrape(); } catch (e) {}
+      });
+    }
+
+    /* 订阅真实刮削状态 */
+    try { AndroidBridge.subscribeScrape(); } catch (e) {}
   }
+
+  /* 刮削状态回调：原生推进度，页面照实渲染 */
+  window.__onScrapeState = function (json) {
+    var d;
+    try { d = JSON.parse(json); } catch (e) { return; }
+    if (!d || !d.ok) return;
+    var root = document.documentElement;
+    var bar = B.q('.scrape-bar');
+
+    if (d.phase === 'idle') {
+      /*
+       * 后端空闲时不要把「用户主动打开的面板」打回 idle。
+       *
+       * 点右上角「刮削」会带 ?state=setup 重载本页，紧接着
+       * subscribeScrape() 收到后端的 idle 状态 —— 若直接
+       * setAttribute('idle')，刚打开的面板立刻被关掉，
+       * 表现就是「点刮削没反应」。
+       */
+      var cur = root.getAttribute('data-state');
+      if (cur === 'setup') return;
+      root.setAttribute('data-state', 'idle');
+      return;
+    }
+    if (d.phase === 'failed' || d.phase === 'cancelled') {
+      root.setAttribute('data-state', 'idle');
+      if (d.text) {
+        var note = B.q('.scrape-bar .s');
+        if (note) note.textContent = d.text;
+      }
+      return;
+    }
+    if (d.phase === 'done') {
+      root.setAttribute('data-state', 'done');
+      var t1 = B.q('.scrape-bar .lbl-done');
+      if (t1) t1.textContent = '\u522e\u524a\u5b8c\u6210' + (d.works > 0 ? ' \u00b7 \u65b0\u589e ' + d.works + ' \u90e8\u4f5c\u54c1' : '');
+      var s1 = B.q('.scrape-bar .lbl-run.done-sub, .scrape-bar .s.lbl-done');
+      if (s1) s1.textContent = d.text || '\u5df2\u66f4\u65b0\u5a92\u4f53\u5e93';
+      return;
+    }
+
+    /* running / proposing */
+    root.setAttribute('data-state', d.phase === 'proposing' ? 'setup' : 'running');
+    if (!bar) return;
+    var label = B.q('.scrape-bar .t.lbl-run');
+    if (label) label.textContent = d.label || '\u6b63\u5728\u8bc6\u522b';
+    var sub = B.q('.scrape-bar .s.lbl-run');
+    if (sub) sub.textContent = d.text || '';
+    var fill = B.q('.scrape-bar .track i');
+    if (fill && typeof d.percent === 'number') fill.style.width = d.percent + '%';
+  };
 
   if (page === 'all-tv.html' || page === 'all-movie.html' || page === 'all-variety.html') {
     try {

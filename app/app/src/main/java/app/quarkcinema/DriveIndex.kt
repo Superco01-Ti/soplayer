@@ -404,9 +404,26 @@ class DriveIndex(
      *
      * 给 AI 用的：它需要「这个网盘里到底有哪些视频」这个全集。
      */
+    /**
+     * 索引里的全部媒体文件。
+     *
+     * ## 为什么用实时判定而不是缓存的 `isMedia`
+     *
+     * `isMedia` 是同步时写进节点的快照。判定口径改过之后
+     * （比如放宽到「文件名任意位置出现视频扩展名」），
+     * 老索引里那些字段还是旧结论 —— 得等对应目录重新列过才刷新。
+     *
+     * 而「其他视频」正是靠这个方法取数据的，靠缓存会让刚修好的
+     * 判定对存量数据**完全不生效**（用户看到「改了但没变化」）。
+     *
+     * 这里用 [VideoGuard.isVideoName] 实时算：口径永远和权威判据一致。
+     * 节点数在几千这个量级，一次遍历可忽略。
+     */
     fun allMediaFiles(): List<Node> {
         ensureLoaded()
-        return nodes.values.filter { it.kind == NodeKind.File && it.isMedia }
+        return nodes.values.filter {
+            it.kind == NodeKind.File && VideoGuard.isVideoName(it.name)
+        }
     }
 
     /**

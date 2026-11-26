@@ -132,8 +132,26 @@ data class DriveEntry(
         }
 
     companion object {
+        /**
+         * 视频扩展名。
+         *
+         * ## 不锚定结尾（真机漏收）
+         *
+         * 网盘里有一大类文件名是「视频本体 + 来源标注」：
+         *
+         * ```
+         * 100_MiU_Bubble_Gum_1080p.mp4 | Bunkr
+         * ```
+         *
+         * 早先这条正则用 `$` 锚定结尾，于是这类文件被判成非视频 ——
+         * 网盘页不显示、媒体库收不到、「其他」也兜不住，
+         * 用户眼里就是「视频凭空消失」。
+         *
+         * 去掉 `$` 后按「文件名里任意位置出现视频扩展名」判定，
+         * 和 [VideoGuard.isVideoName] 口径一致。
+         */
         private val VIDEO_EXT =
-            Regex("""\.(mkv|mp4|mov|avi|ts|m2ts|wmv|flv|webm|rmvb|m4v)$""", RegexOption.IGNORE_CASE)
+            Regex("""\.(mkv|mp4|mov|avi|ts|m2ts|wmv|flv|webm|rmvb|m4v)""", RegexOption.IGNORE_CASE)
 
         /*
          * 音频扩展名。

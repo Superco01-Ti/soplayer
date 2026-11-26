@@ -226,7 +226,11 @@
     return;
   }
 
-  var VIDEO_EXT = /\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|rmvb|mpg|mpeg|3gp|iso)$/i;
+  /*
+   * 音频判定留在前端（后端目前只判视频）。
+   * 视频不要在这里另写一份 —— 用 entries 里的 `isVideo`，
+   * 判据统一收在 VideoGuard，避免两边分裂。
+   */
   var AUDIO_EXT = /\.(mp3|flac|aac|wav|m4a|ogg|ape|opus)$/i;
 
   var dp = B.query();
@@ -566,7 +570,23 @@
     var others = [];
     entries.forEach(function (item) {
       if (item.isDir) dirs.push(item);
-      else if (VIDEO_EXT.test(item.name || '')) videos.push(item);
+      /*
+       * 视频判定用**后端给的 isVideo**，不要在前端自己写正则。
+       *
+       * 早先这里有个本地的 `VIDEO_EXT`（带 `$` 锚定、还多了个 iso），
+       * 和后端 `VideoGuard` 的口径分裂：
+       *
+       *   100_MiU_Bubble_Gum_1080p.mp4 | Bunkr
+       *
+       * 后端改宽之后认得这是视频、`isVideo=true`，
+       * 前端却按自己的旧正则判成「其他文件」——
+       * 用户看到的就是「视频还在，但网盘页不把它当视频」
+       * （实测云收藏 172 个文件里 60 个被这样错分类）。
+       *
+       * 判据收在后端一处（[VideoGuard.isVideoName]），
+       * 前端只做展示，不再重复实现规则。
+       */
+      else if (item.isVideo) videos.push(item);
       else if (AUDIO_EXT.test(item.name || '')) audios.push(item);
       else others.push(item);
     });

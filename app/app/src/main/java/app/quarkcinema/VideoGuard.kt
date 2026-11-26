@@ -46,6 +46,32 @@ object VideoGuard {
     )
 
     /**
+     * 文件名里任意位置出现视频扩展名。
+     *
+     * ## 为什么不能只看最后一个 `.` 之后（真机漏收）
+     *
+     * 网盘里有一大类文件名是「视频本体 + 来源标注」：
+     *
+     * ```
+     * 100_MiU_Bubble_Gum_1080p.mp4 | Bunkr
+     * 117_MiU_Bad_azz_sexy_dance_4K.mp4 | Bunkr
+     * {{node.likes}}.m3u8.mp4
+     * ```
+     *
+     * 这些来自分享/收藏目录，`.mp4` 后面还跟着别的东西。
+     * 只看最后一节会得到 `mp4 | bunkr` —— 不在扩展名表里，
+     * 于是**真实视频被判成非视频**，一个都收不进来
+     * （实测：云收藏 172 个文件里 60 个被这样漏掉）。
+     *
+     * 判据放宽成「任意位置出现视频扩展名」：宁可多收，
+     * 也不能让「其他视频」漏掉真实视频 —— 那是这个页面存在的意义。
+     */
+    private val VIDEO_EXT_ANY = Regex(
+        """\.(?:${VIDEO_EXT.joinToString("|")})(?![a-z0-9])""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
      * 一眼就知道「这不是视频目录」的文件类型。
      *
      * 本层出现这些 → 这个目录是软件/资料包，不是用户拍的视频。
@@ -58,10 +84,7 @@ object VideoGuard {
     )
 
     /** 文件名是不是视频。 */
-    fun isVideoName(name: String): Boolean {
-        val ext = name.substringAfterLast('.', "").lowercase()
-        return ext in VIDEO_EXT
-    }
+    fun isVideoName(name: String): Boolean = VIDEO_EXT_ANY.containsMatchIn(name)
 
     /** 这批条目里有几个视频文件。 */
     fun videoCount(entries: List<DriveEntry>): Int =

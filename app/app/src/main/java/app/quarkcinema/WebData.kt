@@ -879,10 +879,28 @@ class WebData(
 }
 
 /** 目录条目 → JSON。字段名对齐 `drive-files.html` 里用到的那些。 */
+/**
+ * 目录条目 → JSON（网盘页 / 文件浏览共用）。
+ *
+ * ## 必须带 `isVideo`（真机 bug）
+ *
+ * 早先这里漏了这个字段，前端只能自己写正则判视频 ——
+ * 两套口径一分裂就出事：
+ *
+ * ```
+ * 100_MiU_Bubble_Gum_1080p.mp4 | Bunkr
+ * ```
+ *
+ * 后端 [VideoGuard] 认得这是视频，前端按「最后一个点之后」判成
+ * 「其他文件」：用户看到 172 个文件里 112 个视频、60 个判错分类。
+ *
+ * 判据只留后端一处，前端照字段展示。
+ */
 private fun DriveEntry.toJson(): JSONObject = JSONObject().apply {
     put("fid", fid)
     put("name", name)
     put("isDir", isDir)
+    put("isVideo", isVideo)
     put("size", size)
     put("updatedAt", updatedAt)
 }

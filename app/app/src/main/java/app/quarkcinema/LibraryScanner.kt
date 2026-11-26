@@ -773,8 +773,8 @@ class LibraryScanner(
 
             val byParent = LinkedHashMap<String, MutableList<DriveIndex.Node>>()
             var total = 0
+            /* allMediaFiles 已按 VideoGuard 口径过滤过，这里是纯计数 */
             for (n in idx.allMediaFiles()) {
-                if (!VideoGuard.isVideoName(n.name)) continue
                 total++
                 if (n.fid in taken) continue
                 byParent.getOrPut(n.parentFid) { ArrayList() }.add(n)

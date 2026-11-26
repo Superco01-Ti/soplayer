@@ -128,47 +128,44 @@ class AiConfigTest {
     // ============================================================ 端点拼装
 
     @Test
-    fun `端点 base 已含版本号时不重复拼`() {
+    fun `端点 OpenAI 兼容永不补版本段`() {
         /*
-         * ## 这是最容易错的地方（真实踩过）
+         * ## 规则：base 原样 + `/chat/completions`
          *
-         * 各家 base 是否含版本号不统一：
+         * 权威依据是 DSH 自己的 pi-ai：它把 baseURL 交给 OpenAI 官方 SDK，
+         * 由 SDK 拼 `baseURL + /chat/completions`，**不补 /v1**。
          *
-         * ```
-         * OpenAI   https://api.openai.com/v1              已含 /v1
-         * 智谱      https://open.bigmodel.cn/api/coding/paas/v4  已含 /v4
-         * Anthropic https://api.anthropic.com              不含
-         * ```
+         * 而 DSH 的 deepseek base 是 `https://api.deepseek.com`（不带版本），
+         * 实际请求 `https://api.deepseek.com/chat/completions`。
          *
-         * 早先我按印象写死拼 `/v1/chat/completions`，
-         * 智谱就变成 `.../paas/v4/v1/chat/completions` —— 404。
+         * 早先按「没有版本就补 /v1」的规则会拼成 `/v1/chat/completions` ——
+         * DeepSeek 对不存在的路径也回 401，于是「路径错」被伪装成
+         * 「key 不对」（真机踩到：正确 key 也报 401）。
+         *
+         * Anthropic 是另一套协议，路径固定带 `/v1`。
          */
         val cases = listOf(
-            // 已含 /v1 → 直接拼 chat/completions
             Triple(
                 "https://api.openai.com/v1",
                 AiConfig.Protocol.OPENAI,
                 "https://api.openai.com/v1/chat/completions",
             ),
-            // 已含 /v4 → 直接拼
             Triple(
                 "https://open.bigmodel.cn/api/coding/paas/v4",
                 AiConfig.Protocol.OPENAI,
                 "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions",
             ),
-            // 不含版本 → 补 /v1
+            /* DeepSeek base 不带版本 → 不补，直接拼 */
             Triple(
                 "https://api.deepseek.com",
                 AiConfig.Protocol.OPENAI,
-                "https://api.deepseek.com/v1/chat/completions",
+                "https://api.deepseek.com/chat/completions",
             ),
-            // Anthropic 不含版本 → 补 /v1/messages
             Triple(
                 "https://api.anthropic.com",
                 AiConfig.Protocol.ANTHROPIC,
                 "https://api.anthropic.com/v1/messages",
             ),
-            // 末尾斜杠要能处理
             Triple(
                 "https://api.moonshot.cn/v1/",
                 AiConfig.Protocol.OPENAI,
@@ -188,19 +185,32 @@ class AiConfigTest {
     }
 
     @Test
-    fun `模型列表端点 同样处理版本号`() {
+    fun `模型列表端点 base 原样加 models`() {
         assertEquals(
             "https://api.openai.com/v1/models",
-            AiConfig.modelsEndpointOf("https://api.openai.com/v1"),
+            AiConfig.modelsEndpointOf("https://api.openai.com/v1", AiConfig.Provider.OPENAI),
         )
+        /* DeepSeek 官方是 GET /models（不带 /v1） */
         assertEquals(
-            "https://api.deepseek.com/v1/models",
-            AiConfig.modelsEndpointOf("https://api.deepseek.com"),
+            "https://api.deepseek.com/models",
+            AiConfig.modelsEndpointOf("https://api.deepseek.com", AiConfig.Provider.DEEPSEEK),
         )
         assertEquals(
             "https://open.bigmodel.cn/api/coding/paas/v4/models",
-            AiConfig.modelsEndpointOf("https://open.bigmodel.cn/api/coding/paas/v4"),
+            AiConfig.modelsEndpointOf(
+                "https://open.bigmodel.cn/api/coding/paas/v4",
+                AiConfig.Provider.ZHIPU,
+            ),
         )
+    }
+
+    @Test
+    fun `模型列表端点 不支持的服务商返回空`() {
+        assertEquals(
+            "",
+            AiConfig.modelsEndpointOf("https://api.anthropic.com", AiConfig.Provider.ANTHROPIC),
+        )
+        assertEquals("", AiConfig.modelsEndpointOf("https://x.example", AiConfig.Provider.CUSTOM))
     }
 
     // ============================================================ 预设表

@@ -77,8 +77,18 @@ class IncrementalSync(
          */
         val relistedFids: Set<String> = emptySet(),
     ) {
-        /** 这一轮是不是「什么都没变」。 */
-        val isNoop: Boolean get() = relisted == 0
+        /**
+         * 这一轮是不是「什么都没变」。
+         *
+         * ## 为什么看 changes 而不是 relisted
+         *
+         * 根目录每轮固定重列一次（见 [run] 的「③·五」），
+         * 所以 `relisted` 永远 ≥ 1 —— 拿它判「有没有变动」会一直是 false，
+         * 调用方再也不会走「无变动」的快路径。
+         *
+         * `changes` 是真正比对出来的结构变动，才是「变没变」的判据。
+         */
+        val isNoop: Boolean get() = changes.isEmpty()
     }
 
     /**
@@ -182,6 +192,40 @@ class IncrementalSync(
         val relistedFids = LinkedHashSet<String>()
         var relisted = 0
         val now = System.currentTimeMillis()
+
+        /*
+         * ③·五 根层必须每轮重列。
+         *
+         * ## 为什么（真机 bug）
+         *
+         * 索引是个扁平节点表，根层子节点的 `parentFid` 是 `"0"`，
+         * 而 `"0"` **本身不是一条节点**。于是 `allDirs()` 收不到「根」
+         * 这一层，判脏流程永远轮不到它 ——
+         * 用户删掉根目录下的文件夹后，索引里那条永远留着，
+         * 媒体库对应的作品还在，点进去一个可播放文件都没有。
+         *
+         * 实测：「庆余年 (2019) 4K 高码」早就从网盘删了，
+         * 索引里 `parentFid="0"` 那条纹丝不动，
+         * 媒体库显示 83 集、`variantCount == 0`。
+         *
+         * 根层只有一层、列一次很便宜，每轮无条件重列。
+         */
+        run {
+            val entries = try {
+                listDir(ROOT_FID)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("列根目录失败，跳过（不当空）：${e.message}")
+                null
+            }
+            if (entries != null) {
+                index.replaceChildren(ROOT_FID, entries, now)
+                relisted++
+                relistedFids.add(ROOT_FID)
+            }
+        }
+
         for (path in dirty) {
             val node = index.nodeByPath(path) ?: continue
             val entries = try {
@@ -236,6 +280,16 @@ class IncrementalSync(
         private set
 
     companion object {
+        /**
+         * 网盘根目录的 fid。
+         *
+         * 夸克的根就是 `"0"`（[QuarkApi.listDrive] 与 [DriveSync] 都这么用），
+         * 但索引里**没有 `fid="0"` 这条节点** —— 根层子项只是
+         * `parentFid="0"` 的节点，所以 `allDirs()` 收不到「根」这一层。
+         * 增量同步必须显式重列它（见 [run]）。
+         */
+        const val ROOT_FID = "0"
+
         /** `path_list` 单次上限（实测 51 个报错）。 */
         private const val PATH_LIST_BATCH = 50
 

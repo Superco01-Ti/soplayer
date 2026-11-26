@@ -293,4 +293,61 @@ class DriveIndexTest {
         idx.rebuildGroups(mapOf("G" to listOf("d1")), 2L)
         assertEquals("分组也是节点", 2, idx.count())
     }
+
+    @Test
+    fun `重列父目录时级联删掉整棵子树`() {
+        /*
+         * ## 真实踩到的坑
+         *
+         * 只删直接子项的话，孙辈会变成「孤儿」：`parentFid` 指向
+         * 一个不存在的节点，但**仍在 nodes 里**。
+         *
+         * 后果：
+         * · `allMediaFiles()` 照样把它们当活文件
+         *   ——「其他」一栏显示网盘里早删掉的视频，点开就报错
+         * · `pathOf()` 拼出残缺路径
+         * · `diffAgainst` 也发现不了（两份快照里都有）
+         *
+         * 实测：网盘里删掉「庆余年」整个目录后，「其他」仍显示
+         * 它下面的视频。
+         */
+        val idx = index()
+        idx.putReal("0", listOf(dirEntry("d1", "庆余年")), 1L)
+        idx.putReal(
+            "d1",
+            listOf(
+                DriveEntry(fid = "v1", fidToken = "", name = "01.mkv", size = 10, isDir = false),
+                DriveEntry(fid = "v2", fidToken = "", name = "02.mkv", size = 10, isDir = false),
+            ),
+            1L,
+        )
+        idx.putReal("v1x", listOf(), 1L)
+        assertEquals(2, idx.allMediaFiles().size)
+
+        /* 网盘里整个 d1 被删 → 根层重列只剩别的目录 */
+        val removed = idx.replaceChildren("0", listOf(dirEntry("d2", "别的")), 2L)
+
+        assertTrue("删掉的 fid 里应包含目录本身", removed.contains("d1"))
+        assertTrue("也必须包含它的子视频", removed.contains("v1"))
+        assertTrue("也必须包含它的子视频", removed.contains("v2"))
+        assertNull("目录节点不该留在索引里", idx.node("d1"))
+        assertNull("子视频不该留在索引里", idx.node("v1"))
+        assertTrue(
+            "孤儿会污染「其他」——现在必须一个都不剩",
+            idx.allMediaFiles().isEmpty(),
+        )
+    }
+
+    @Test
+    fun `移到别处的节点不会被父目录重列误删`() {
+        val idx = index()
+        idx.putReal("0", listOf(dirEntry("d1", "A")), 1L)
+        idx.putReal("d1", listOf(dirEntry("keep", "留着")), 1L)
+        /* keep 被移到 d2 下 */
+        idx.putReal("d2", listOf(dirEntry("keep", "留着")), 2L)
+
+        /* 重列 d1，它现在空了 —— 但 keep 已经不属于 d1 */
+        idx.replaceChildren("d1", listOf(), 3L)
+        assertNotNull("已经搬到别处的节点不能跟着父目录一起删", idx.node("keep"))
+    }
 }

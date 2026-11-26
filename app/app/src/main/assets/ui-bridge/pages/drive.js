@@ -262,18 +262,22 @@
   var trailKey = 'so_trail_' + src;
   var trail = [{ fid: '0', name: rootName }];
   if (curFid !== '0') {
-    try {
-      var saved = JSON.parse(sessionStorage.getItem(trailKey) || '[]');
-      if (Array.isArray(saved) && saved.length) trail = saved;
-    } catch (e5) {}
-    var foundAt = -1;
-    for (var ti = 0; ti < trail.length; ti++) {
-      if (trail[ti].fid === curFid) { foundAt = ti; break; }
-    }
-    if (foundAt >= 0) {
-      trail = trail.slice(0, foundAt + 1);
-    } else {
+    if (dp.get('reset') === '1') {
       trail.push({ fid: curFid, name: curName });
+    } else {
+      try {
+        var saved = JSON.parse(sessionStorage.getItem(trailKey) || '[]');
+        if (Array.isArray(saved) && saved.length) trail = saved;
+      } catch (e5) {}
+      var foundAt = -1;
+      for (var ti = 0; ti < trail.length; ti++) {
+        if (trail[ti].fid === curFid) { foundAt = ti; break; }
+      }
+      if (foundAt >= 0) {
+        trail = trail.slice(0, foundAt + 1);
+      } else {
+        trail.push({ fid: curFid, name: curName });
+      }
     }
   }
   try { sessionStorage.setItem(trailKey, JSON.stringify(trail)); } catch (e6) {}

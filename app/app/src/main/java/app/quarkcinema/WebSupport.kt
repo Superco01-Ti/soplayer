@@ -220,6 +220,7 @@ class WebSupport(
             }
             JSONObject().apply {
                 put("ok", true)
+                put("fid", fid)
                 put("data", bytes?.let {
                     android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)
                 }.orEmpty())

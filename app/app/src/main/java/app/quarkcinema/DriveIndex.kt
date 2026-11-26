@@ -301,13 +301,33 @@ class DriveIndex(
             val node = nodes[oldFid] ?: continue
             // 已经搬到别处了 → 不在这里删
             if (node.parentFid != parentFid) continue
-            nodes.remove(oldFid)
-            removed.add(oldFid)
+            /*
+             * 级联删子孙。
+             *
+             * 只删自己会留下一堆「孤儿」—— 它们的 `parentFid` 指向
+             * 一个已经不存在的节点，但**仍在 nodes 里**：
+             *
+             * · `allMediaFiles()` 照样把它们当活文件（「其他」里显示删掉的视频）
+             * · `pathOf()` 只能走到断链处，拼出残缺路径
+             * · `diffAgainst` 也发现不了（快照里两边都有）
+             *
+             * 真机表现：网盘里整个目录删掉了，索引里它的子视频还在，
+             * 「其他」一栏显示一堆点开就报错的文件。
+             */
+            removeSubtree(oldFid, removed)
         }
         childrenOf[parentFid]?.removeAll(removed.toSet())
 
         putReal(parentFid, entries, syncedAt)
         return removed
+    }
+
+    /** 递归删掉一棵子树，把删掉的 fid 都收进 [into]。 */
+    private fun removeSubtree(fid: String, into: MutableList<String>) {
+        childrenOf[fid]?.toList()?.forEach { kid -> removeSubtree(kid, into) }
+        childrenOf.remove(fid)
+        nodes.remove(fid)
+        into.add(fid)
     }
 
     // ============================================================ 虚拟分组

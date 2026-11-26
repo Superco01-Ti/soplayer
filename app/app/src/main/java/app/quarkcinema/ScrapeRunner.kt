@@ -685,6 +685,31 @@ class ScrapeRunner(
         }
 
         /*
+         * 清掉网盘里已经不存在的绑定。
+         *
+         * ## 为什么放在扫描之后
+         *
+         * 扫描用的是绑定表里的条目；先把死的清掉，后面补元信息、
+         * 重建「其他」看到的才是干净数据。
+         *
+         * ## 为什么必须有（真机 bug）
+         *
+         * 索引会跟着网盘更新，绑定表从来没人清 —— 用户删了一批文件后，
+         * 媒体库里那些作品还在，点进去一个可播放文件都没有
+         * （实测「庆余年」显示 83 集，`variantCount == 0`）。
+         *
+         * 索引只覆盖夸克，所以外部源跳过。
+         */
+        if (isQuarkSource() && !components.driveIndex.isEmpty()) {
+            val alive = HashSet<String>(components.driveIndex.count() * 2)
+            components.driveIndex.all().forEach { alive.add(it.fid) }
+            val pruned = components.store.pruneMissing(alive, effectiveSourceId)
+            if (pruned > 0) {
+                DevLog.i("Scrape", "清理失效绑定：$pruned 条（网盘里已不存在）")
+            }
+        }
+
+        /*
          * 补元信息阶段也要给状态。
          *
          * 目录扫完之后还要拉一批 TMDB 详情，这段如果不报状态，
@@ -772,6 +797,15 @@ class ScrapeRunner(
         fillMissingMeta { done, total ->
             _state.value = State.Scanning(
                 LibraryScanner.Progress(done, total, prefix + "正在补海报与简介…", 0)
+            )
+        }
+
+        if (isQuarkSource() && !components.driveIndex.isEmpty()) {
+            LibraryScanner.rebuildOtherFromIndex(
+                idx = components.driveIndex,
+                store = components.store,
+                dest = components.otherMedia,
+                sourceId = effectiveSourceId,
             )
         }
 

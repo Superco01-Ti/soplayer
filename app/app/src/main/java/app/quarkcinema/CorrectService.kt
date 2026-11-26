@@ -27,7 +27,26 @@ class CorrectService(
      * 安装包目录里没有视频，不该进「其他视频」。
      */
     private val listDir: (suspend (String) -> List<DriveEntry>)? = null,
+    /** 按源列目录。认领「其他」目录或多源降级时按 sourceId 分流。 */
+    private val listSourceDir: (suspend (sourceId: String, fid: String) -> List<DriveEntry>)? = null,
 ) {
+
+    private suspend fun listEntries(sourceId: String, fid: String): List<DriveEntry> {
+        if (listSourceDir != null) return listSourceDir.invoke(sourceId, fid)
+        if (sourceId == SourceRegistry.QUARK_ID && listDir != null) return listDir.invoke(fid)
+        if (sourceId == SourceRegistry.QUARK_ID) {
+            return components.driveIndex.children(fid).map { n ->
+                DriveEntry(
+                    fid = n.fid,
+                    fidToken = "",
+                    name = n.name,
+                    size = n.size,
+                    isDir = n.kind == DriveIndex.NodeKind.Dir,
+                )
+            }
+        }
+        return emptyList()
+    }
 
     /**
      * 搜 TMDB 候选 → JSON。
@@ -159,7 +178,7 @@ class CorrectService(
                         VideoGuard.looksLikeVideoFile(src.dirName)
                     } else {
                         val entries = try {
-                            listDir?.invoke(src.dirFid)
+                            listEntries(src.provider, src.dirFid)
                         } catch (e: Exception) {
                             null
                         }
@@ -207,30 +226,154 @@ class CorrectService(
     /**
      * 把「其他视频」里的一条纠成影视（反向操作）。
      *
-     * 用户在「其他视频」里长按某条 → 搜一个正确的作品 → 认领。
+     * 支持两类条目：
+     * · 单个文件（!isDir）→ 若已在文件绑定表则改归属，否则新建 FileBinding
+     * · 聚拢目录（isDir）→ 收集目录下视频分配集号并写入 SeriesBinding
+     *
+     * 认领成功后从 [OtherMediaStore] 移除，并在缺少 TMDB 元信息时主动补齐。
      */
     suspend fun claimFromOther(item: OtherMediaStore.Item, tmdbId: Int, title: String, mediaType: Int): String =
         withContext(Dispatchers.IO) {
             runCatching {
-                val done = components.store.correctFile(
+                val res = Companion.claimFromOther(
+                    item = item,
+                    tmdbId = tmdbId,
+                    title = title,
+                    mediaType = mediaType,
+                    store = components.store,
+                    otherMedia = components.otherMedia,
+                    svc = components.serviceOrNull(),
+                    listDirFn = { fid -> runCatching { listEntries(item.sourceId, fid) }.getOrDefault(emptyList()) },
+                )
+                if (tmdbId > 0 && title.isNotBlank() && components.library.metaStale(tmdbId) == null) {
+                    components.tmdb?.let { tmdb ->
+                        runCatching {
+                            tmdb.detail(tmdbId, mediaType)?.let { detail ->
+                                components.library.putMeta(MediaLibrary.metaOf(detail))
+                            }
+                        }
+                    }
+                }
+                res
+            }.getOrElse { fail(it.message ?: "认领失败") }
+        }
+
+    private fun fail(message: String): String = Companion.fail(message)
+
+    companion object {
+        internal suspend fun claimFromOther(
+            item: OtherMediaStore.Item,
+            tmdbId: Int,
+            title: String,
+            mediaType: Int,
+            store: ScrapeStore,
+            otherMedia: OtherMediaStore,
+            svc: ScrapeService? = null,
+            listDirFn: suspend (String) -> List<DriveEntry> = { emptyList() },
+        ): String {
+            if (tmdbId <= 0 || title.isBlank()) return fail("请选择有效的影视作品")
+            val now = System.currentTimeMillis()
+            val claimedFileFids = ArrayList<String>()
+
+            if (!item.isDir) {
+                val updated = store.correctFile(
                     fileFid = item.fid,
                     tmdbId = tmdbId,
                     tmdbName = title,
                     mediaType = mediaType,
                 )
-                if (done) {
-                    components.otherMedia.remove(item.fid)
-                    JSONObject().apply {
-                        put("ok", true)
-                    }.toString()
-                } else {
-                    fail("这条不在绑定表里，认领不了")
+                if (!updated) {
+                    val parsed = NameParser.parseFile(item.name)
+                    store.saveFile(
+                        ScrapeStore.FileBinding(
+                            fileFid = item.fid,
+                            fileName = item.name,
+                            mediaType = mediaType,
+                            tmdbId = tmdbId,
+                            tmdbName = title,
+                            season = parsed.season ?: 1,
+                            episode = parsed.episode ?: 1,
+                            confidence = 1f,
+                            manual = true,
+                            updatedAt = now,
+                            sourceId = item.sourceId,
+                        )
+                    )
                 }
-            }.getOrElse { fail(it.message ?: "认领失败") }
+                claimedFileFids.add(item.fid)
+            } else {
+                val existing = store.loadSeries(item.fid)
+                if (existing != null) {
+                    store.correctSeries(item.fid, tmdbId, title, mediaType)
+                    existing.episodes.forEach { claimedFileFids.add(it.fileFid) }
+                } else {
+                    val topFiles = listDirFn(item.fid)
+                        .filter { it.isMedia || it.isArchive }
+                        .map {
+                            ScrapeService.FileInput(
+                                fid = it.fid,
+                                name = it.name,
+                                dirHint = item.name,
+                            )
+                        }
+                    val subFiles = MediaTreeWalker.collect(item.fid, listDirFn)
+                    val inputs = (topFiles + subFiles).distinctBy { it.fid }
+                    val seasonNum = svc?.resolveSeason(item.name, tmdbId, mediaType) ?: 1
+                    val storedEps = if (svc != null) {
+                        svc.assignEpisodes(inputs, seasonNum).map {
+                            ScrapeStore.SeriesBinding.EpisodeAssignment(
+                                fileFid = it.fileFid,
+                                fileName = it.fileName,
+                                season = it.season,
+                                episode = it.episode,
+                                dirHint = it.dirHint,
+                                partHint = it.partHint,
+                            )
+                        }
+                    } else {
+                        inputs.mapNotNull { fi ->
+                            val parsed = NameParser.parseFile(fi.name)
+                            val ep = parsed.episode ?: parsed.bareNumber ?: return@mapNotNull null
+                            ScrapeStore.SeriesBinding.EpisodeAssignment(
+                                fileFid = fi.fid,
+                                fileName = fi.name,
+                                season = parsed.season ?: seasonNum,
+                                episode = ep,
+                                dirHint = fi.dirHint,
+                                partHint = parsed.partHint,
+                            )
+                        }
+                    }
+                    store.saveSeries(
+                        ScrapeStore.SeriesBinding(
+                            dirFid = item.fid,
+                            dirName = item.name,
+                            mediaType = mediaType,
+                            tmdbId = tmdbId,
+                            tmdbName = title,
+                            season = if (seasonNum != 1) seasonNum else null,
+                            confidence = 1f,
+                            manual = true,
+                            updatedAt = now,
+                            sourceId = item.sourceId,
+                            episodes = storedEps,
+                        )
+                    )
+                    inputs.forEach { claimedFileFids.add(it.fid) }
+                }
+            }
+
+            otherMedia.remove(item.fid)
+            claimedFileFids.forEach { otherMedia.remove(it) }
+
+            return JSONObject().apply {
+                put("ok", true)
+            }.toString()
         }
 
-    private fun fail(message: String): String = JSONObject().apply {
-        put("ok", false)
-        put("error", message)
-    }.toString()
+        private fun fail(message: String): String = JSONObject().apply {
+            put("ok", false)
+            put("error", message)
+        }.toString()
+    }
 }

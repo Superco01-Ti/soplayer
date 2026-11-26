@@ -484,9 +484,10 @@ class LibraryScanner(
          */
         if (!cancelled) {
             val idx = driveIndex
-            if (idx != null) {
-                rebuildOtherFromIndex(idx)
-            } else {
+            val dest = otherMedia
+            if (idx != null && dest != null) {
+                rebuildOtherFromIndex(idx, store, dest, sourceId)
+            } else if (idx == null) {
                 /*
                  * 没有索引 → 不做「其他」收集。
                  *
@@ -576,81 +577,8 @@ class LibraryScanner(
      * 不影响「收不收」的判定。
      */
     private fun rebuildOtherFromIndex(idx: DriveIndex) {
-        // dest = 目标容器；store 是绑定表，两者别混
         val dest = otherMedia ?: return
-
-        // ① 媒体库已收纳的 fileFid
-        val taken = HashSet<String>(1024)
-        for (s in store.allSeries()) {
-            for (e in s.episodes) taken.add(e.fileFid)
-        }
-        for (f in store.allFiles()) taken.add(f.fileFid)
-
-        // ② 索引里的全部视频，按父目录分组
-        val byParent = LinkedHashMap<String, MutableList<DriveIndex.Node>>()
-        var total = 0
-        for (n in idx.allMediaFiles()) {
-            // 索引的 isMedia 含音频，「其他视频」只要视频
-            if (!VideoGuard.isVideoName(n.name)) continue
-            total++
-            if (n.fid in taken) continue
-            byParent.getOrPut(n.parentFid) { ArrayList() }.add(n)
-        }
-
-        // ③ 写成「其他」条目
-        val now = System.currentTimeMillis()
-        val fresh = ArrayList<OtherMediaStore.Item>()
-        for ((parentFid, nodes) in byParent) {
-            if (nodes.size >= BUNDLE_AS_DIR) {
-                /*
-                 * 同一目录下视频够多 → 收目录条目。
-                 *
-                 * 名字取目录名而不是「N 个视频」：用户认得自己的文件夹。
-                 * 索引里查不到目录名时退回父 fid，宁可难看也别丢。
-                 */
-                val dirName = idx.node(parentFid)?.name ?: parentFid
-                fresh.add(
-                    OtherMediaStore.Item(
-                        fid = parentFid,
-                        name = dirName,
-                        parentFid = "",
-                        sourceId = sourceId,
-                        isDir = true,
-                        addedAt = now,
-                    )
-                )
-            } else {
-                for (n in nodes) {
-                    fresh.add(
-                        OtherMediaStore.Item(
-                            fid = n.fid,
-                            name = n.name,
-                            parentFid = n.parentFid,
-                            sourceId = sourceId,
-                            isDir = false,
-                            size = n.size,
-                            addedAt = now,
-                        )
-                    )
-                }
-            }
-        }
-
-        /*
-         * 顺序：目录在前、文件在后，各自按名字。
-         * 用户翻「其他」时先看到成堆的，再看到散装的。
-         */
-        fresh.sortWith(
-            compareByDescending<OtherMediaStore.Item> { it.isDir }
-                .thenBy { it.name.lowercase() }
-        )
-
-        // addedAt 由 store 保留原值，这里传 now 只是给新条目用
-        dest.replaceAll(fresh)
-        DevLog.i(
-            "Scan",
-            "「其他」重建：索引视频 $total 个，已收纳 ${taken.size} 个，剩 ${fresh.size} 条",
-        )
+        Companion.rebuildOtherFromIndex(idx, store, dest, sourceId)
     }
 
     /**
@@ -826,6 +754,77 @@ class LibraryScanner(
          * 按目录收很容易在内容校验阶段被整体否决，视频就失踪了。
          */
         private const val BUNDLE_AS_DIR = 3
+
+        /**
+         * 用索引差集重建「其他视频」（所有视频 − 媒体库已收纳）。
+         * 保留来自其它存储源的手动降级条目，避免覆盖丢数据。
+         */
+        internal fun rebuildOtherFromIndex(
+            idx: DriveIndex,
+            store: ScrapeStore,
+            dest: OtherMediaStore,
+            sourceId: String = SourceRegistry.QUARK_ID,
+        ): Int {
+            val taken = HashSet<String>(1024)
+            for (s in store.allSeries()) {
+                for (e in s.episodes) taken.add(e.fileFid)
+            }
+            for (f in store.allFiles()) taken.add(f.fileFid)
+
+            val byParent = LinkedHashMap<String, MutableList<DriveIndex.Node>>()
+            var total = 0
+            for (n in idx.allMediaFiles()) {
+                if (!VideoGuard.isVideoName(n.name)) continue
+                total++
+                if (n.fid in taken) continue
+                byParent.getOrPut(n.parentFid) { ArrayList() }.add(n)
+            }
+
+            val now = System.currentTimeMillis()
+            val fresh = ArrayList<OtherMediaStore.Item>()
+            for ((parentFid, nodes) in byParent) {
+                if (nodes.size >= BUNDLE_AS_DIR) {
+                    val dirName = idx.node(parentFid)?.name ?: parentFid
+                    fresh.add(
+                        OtherMediaStore.Item(
+                            fid = parentFid,
+                            name = dirName,
+                            parentFid = "",
+                            sourceId = sourceId,
+                            isDir = true,
+                            addedAt = now,
+                        )
+                    )
+                } else {
+                    for (n in nodes) {
+                        fresh.add(
+                            OtherMediaStore.Item(
+                                fid = n.fid,
+                                name = n.name,
+                                parentFid = n.parentFid,
+                                sourceId = sourceId,
+                                isDir = false,
+                                size = n.size,
+                                addedAt = now,
+                            )
+                        )
+                    }
+                }
+            }
+
+            val merged = dest.all().filter { it.sourceId != sourceId } + fresh
+            val sorted = merged.sortedWith(
+                compareByDescending<OtherMediaStore.Item> { it.isDir }
+                    .thenBy { it.name.lowercase() }
+            )
+
+            dest.replaceAll(sorted)
+            DevLog.i(
+                "Scan",
+                "「其他」重建：索引视频 $total 个，已收纳 ${taken.size} 个，剩 ${fresh.size} 条",
+            )
+            return sorted.size
+        }
 
 
         /**

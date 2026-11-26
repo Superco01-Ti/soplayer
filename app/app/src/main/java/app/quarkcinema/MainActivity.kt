@@ -247,12 +247,19 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
     }
 
     /* 纠错业务逻辑（纯 Kotlin，与 Composable 共用同一份） */
-    val correctService = remember(viewModel, quark) {
+    val correctService = remember(viewModel, quark, registry) {
         CorrectService(
             components = viewModel.scrape,
             listDir = { fid ->
                 /* 降级到「其他」前要复核目录里有没有视频 */
                 quark.listDrive(store.cookie, fid)
+            },
+            listSourceDir = { sourceId, fid ->
+                if (sourceId == SourceRegistry.QUARK_ID) {
+                    quark.listDrive(store.cookie, fid)
+                } else {
+                    registry.get(sourceId)?.listDir(fid) ?: emptyList()
+                }
             },
         )
     }
@@ -876,12 +883,17 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             deliver(json)
                         }
                     },
-                    onPlay = { fid, name, isArchive ->
+                    onPlay = { fid, name, isArchive, sourceId ->
                         scope.launch {
+                            val resolvedSource = sourceId.ifBlank {
+                                viewModel.scrape.otherMedia.get(fid)?.sourceId
+                                    ?: SourceRegistry.QUARK_ID
+                            }
                             playVideo(
                                 fid = fid,
                                 siblings = null,
                                 displayName = name.ifBlank { null },
+                                sourceId = resolvedSource,
                                 origin = PlayOrigin.FromLibrary(null),
                                 isArchive = isArchive,
                             )

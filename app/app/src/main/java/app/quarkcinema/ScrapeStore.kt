@@ -256,6 +256,66 @@ class ScrapeStore(
         persist()
     }
 
+    /**
+     * 清掉网盘里已经不存在的绑定。
+     *
+     * ## 为什么必须有这一步（真机 bug）
+     *
+     * 网盘里的文件被删掉后，索引会跟着更新（[DriveIndex.replaceChildren]
+     * 用完整列表替换子项，删掉的不再出现），但**绑定表从来没人清理** ——
+     * 于是媒体库里那些作品还在，点进去一个可播放文件都没有。
+     *
+     * 实测：用户删了一批文件后，「庆余年」仍显示 83 集，
+     * 但打开后 `variantCount == 0`，一集都播不了。
+     *
+     * 根因是 `Change.Remove` 只有产生方（[DriveIndex.diffAgainst]），
+     * 全项目没有任何消费方 —— 索引知道文件没了，绑定层不知道。
+     *
+     * ## 为什么按「存活集合」清，而不是逐条处理 Remove
+     *
+     * `Change.Remove` 只覆盖**这一轮**新删的。历史遗留（早先删掉的）
+     * 永远不会再出现在 changes 里，逐条处理修不干净。
+     *
+     * 按索引的存活 fid 反查，一次把陈年旧账一起清了。
+     *
+     * ## 安全边界
+     *
+     * · 只清「索引里确实没有」的条目 —— 索引为空时**直接返回**，
+     *   不给「索引没同步成功」的情况造成误删
+     * · 只清绑定，不碰 [MediaLibrary] 的元信息缓存（那是 TMDB 数据，
+     *   重新绑定时还能复用，不占用户容量）
+     * · 外部源（WebDAV/SMB）的条目不在索引里，按 sourceId 跳过 ——
+     *   索引只反映夸克
+     *
+     * @param aliveFids 索引里还活着的 fid 集合
+     * @param sourceId 只清这个源的绑定（索引只覆盖夸克）
+     * @return 清掉的条数（series + files）
+     */
+    fun pruneMissing(aliveFids: Set<String>, sourceId: String = SourceRegistry.QUARK_ID): Int {
+        ensureLoaded()
+        /*
+         * 索引为空 → 不解绑任何东西。
+         *
+         * 「一个文件都没有了」和「索引还没同步」从数据上分不出来，
+         * 前者概率极低，后者一旦误判就把用户所有绑定清光 ——
+         * 取小：宁可不删。
+         */
+        if (aliveFids.isEmpty()) return 0
+
+        val deadSeries = series.entries.filter { (fid, b) ->
+            b.sourceId == sourceId && fid !in aliveFids
+        }
+        val deadFiles = files.entries.filter { (fid, b) ->
+            b.sourceId == sourceId && fid !in aliveFids
+        }
+        if (deadSeries.isEmpty() && deadFiles.isEmpty()) return 0
+
+        deadSeries.forEach { series.remove(it.key) }
+        deadFiles.forEach { files.remove(it.key) }
+        persist()
+        return deadSeries.size + deadFiles.size
+    }
+
     // ============================================================ 内部
 
     private val series = HashMap<String, SeriesBinding>()

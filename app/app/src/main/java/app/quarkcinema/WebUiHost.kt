@@ -41,7 +41,7 @@ fun WebUiHost(
     data: WebData? = null,
     /** 杂项能力（AI 配置 / 自建源 / 缩略图 / 搜索历史）。 */
     support: WebSupport? = null,
-    onPlay: (String, String, Boolean) -> Unit = { _, _, _ -> },
+    onPlay: (String, String, Boolean, String) -> Unit = { _, _, _, _ -> },
     onListDir: (fid: String, sourceId: String, deliver: (String) -> Unit) -> Unit =
         { _, _, deliver -> deliver("{}") },
     onSearch: (keyword: String, deliver: (String) -> Unit) -> Unit =
@@ -240,8 +240,8 @@ fun WebUiHost(
             onLoadSeasonRequest = { tmdbId, season ->
                 onLoadSeason(tmdbId, season) { json -> evalCallback("__onSeasonEpisodes", json) }
             },
-            onPlay = { fid, name, isArchive ->
-                mainHandler.post { if (fid.isNotBlank()) onPlay(fid, name, isArchive) }
+            onPlay = { fid, name, isArchive, sourceId ->
+                mainHandler.post { if (fid.isNotBlank()) onPlay(fid, name, isArchive, sourceId) }
             },
             onListDir = { fid, sourceId ->
                 onListDir(fid, sourceId) { json -> evalCallback("__onDir", json) }
@@ -543,7 +543,7 @@ class WebBridge(
     private val onSaveContext: () -> String = { "{}" },
     private val onSaveFoldersRequest: (String) -> Unit = {},
     private val onLoadSeasonRequest: (Int, Int) -> Unit = { _, _ -> },
-    private val onPlay: (String, String, Boolean) -> Unit = { _, _, _ -> },
+    private val onPlay: (String, String, Boolean, String) -> Unit = { _, _, _, _ -> },
     private val onListDir: (String, String) -> Unit = { _, _ -> },
     private val onSearch: (String) -> Unit = {},
     /* ---- 全量适配新增 ---- */
@@ -680,7 +680,12 @@ class WebBridge(
      */
     @JavascriptInterface
     fun play(fid: String, name: String, isArchive: Boolean) =
-        onPlay(fid, name, isArchive)
+        onPlay(fid, name, isArchive, "")
+
+    /** 从指定资源源播放某个文件（「其他视频」等多源直播用）。 */
+    @JavascriptInterface
+    fun playFrom(fid: String, name: String, isArchive: Boolean, sourceId: String) =
+        onPlay(fid, name, isArchive, sourceId)
 
     @JavascriptInterface
     fun getTheme(): String = onGetTheme()

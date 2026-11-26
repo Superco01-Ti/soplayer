@@ -29,6 +29,8 @@ class IncrementalSyncTest {
 
         var listCalls = 0
         var pathListCalls = 0
+        /** 每次 list(fid) 都记一笔，用来断言「列了哪些目录」。 */
+        val listLog = ArrayList<String>()
 
         fun addDir(fid: String, parent: String, name: String, updatedAt: Long, items: Int) {
             dirs.getOrPut(parent) { ArrayList() }.add(
@@ -48,6 +50,7 @@ class IncrementalSyncTest {
 
         suspend fun list(fid: String): List<DriveEntry> {
             listCalls++
+            listLog.add(fid)
             return dirs[fid] ?: emptyList()
         }
 
@@ -80,7 +83,7 @@ class IncrementalSyncTest {
     }
 
     @Test
-    fun `什么都没变时 零次列目录`() = runBlocking {
+    fun `什么都没变时 只重列根目录`() = runBlocking {
         val drive = FakeDrive().apply {
             addDir("d1", "0", "剧A", 1000L, 1)
             addFile("f1", "d1", "01.mkv")
@@ -92,7 +95,16 @@ class IncrementalSyncTest {
         val sync = IncrementalSync(drive::pathList, drive::list, idx, log = {})
         val r = sync.run()
 
-        assertEquals("指纹没变就不该列任何目录", 0, drive.listCalls)
+        /*
+         * 根目录无条件重列（见 IncrementalSync.run 的「③·五」）。
+         *
+         * 索引里没有 `fid="0"` 这条节点，`allDirs()` 收不到「根」这一层；
+         * 不显式重列它，用户删掉根下的文件夹后索引永远不知道 ——
+         * 媒体库作品还在、点进去一个可播放文件都没有（真机踩到）。
+         *
+         * 别的目录照旧：指纹没变就不列。
+         */
+        assertEquals("只该重列根目录", 1, drive.listCalls)
         assertTrue("应该是 noop", r.isNoop)
         assertTrue("不该有变动", r.changes.isEmpty())
         assertTrue("应该问过指纹", drive.pathListCalls > 0)
@@ -116,8 +128,13 @@ class IncrementalSyncTest {
         val sync = IncrementalSync(drive::pathList, drive::list, idx, log = {})
         val r = sync.run()
 
-        assertEquals("只该列变了的 d1", 1, drive.listCalls)
-        assertEquals(1, r.relisted)
+        /*
+         * 根目录每轮固定重列一次（见 IncrementalSync.run 的「③·五」），
+         * 所以这里数的是「除根之外」的列目录次数。
+         */
+        val nonRoot = drive.listLog.filter { it != IncrementalSync.ROOT_FID }
+        assertEquals("除根之外只该列变了的 d1", listOf("d1"), nonRoot)
+        assertTrue("根目录必须每次都重列", drive.listLog.contains(IncrementalSync.ROOT_FID))
         assertTrue("应报出新增", r.changes.any { it is DriveIndex.Change.Create })
     }
 
@@ -142,7 +159,8 @@ class IncrementalSyncTest {
         val sync = IncrementalSync(drive::pathList, drive::list, idx, log = {})
         val r = sync.run()
 
-        assertEquals("items 变了也该列", 1, drive.listCalls)
+        val nonRoot = drive.listLog.filter { it != IncrementalSync.ROOT_FID }
+        assertEquals("除根之外只该列 items 变了的 d1", listOf("d1"), nonRoot)
         assertTrue("应报出删除", r.changes.any { it is DriveIndex.Change.Remove })
     }
 
@@ -217,7 +235,16 @@ class IncrementalSyncTest {
         // 失败后不该把 d1 的子项清空
         val kids = idx.children("d1")
         assertTrue("列失败不该清空子项，实际 ${kids.size} 个", kids.isNotEmpty())
-        assertTrue("失败的目录应进 recheck 下轮再试", r.relisted == 0)
+        /*
+         * 断言 d1 没被当成「空目录」处理。
+         *
+         * 不能再用 `r.relisted == 0` —— 根目录现在每轮固定重列一次
+         * （见 IncrementalSync.run 的「③·五」）。
+         */
+        assertTrue(
+            "失败的目录不该计入重列成功",
+            r.relistedFids.none { it == "d1" },
+        )
     }
 
     @Test

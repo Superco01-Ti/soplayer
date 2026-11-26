@@ -232,22 +232,36 @@ class WebData(
      * 用户能在「其他视频」里长按某条 → 认领成影视（见 CorrectService.claimFromOther）。
      */
     fun otherMedia(): String = runCatching {
-        val store = viewModel.scrape.otherMedia
+        val scrape = viewModel.scrape
+        val store = scrape.otherMedia
+        if (!store.hasPersistedFile() && !scrape.driveIndex.isEmpty()) {
+            LibraryScanner.rebuildOtherFromIndex(
+                idx = scrape.driveIndex,
+                store = scrape.store,
+                dest = store,
+                sourceId = SourceRegistry.QUARK_ID,
+            )
+        }
+        val alive = scrape.library.aliveSourceIds
+        val visible = store.all().let { list ->
+            if (alive == null) list else list.filter { it.sourceId in alive }
+        }
         JSONObject().apply {
             put("ok", true)
             put("items", JSONArray().also { arr ->
-                store.all().forEach { it ->
+                visible.forEach { it ->
                     arr.put(JSONObject().apply {
                         put("fid", it.fid)
                         put("name", it.name)
                         put("parentFid", it.parentFid)
                         put("sourceId", it.sourceId)
                         put("isDir", it.isDir)
+                        put("size", it.size)
                         put("addedAt", it.addedAt)
                     })
                 }
             })
-            put("total", store.count())
+            put("total", visible.size)
         }.toString()
     }.getOrElse { err(it) }
 

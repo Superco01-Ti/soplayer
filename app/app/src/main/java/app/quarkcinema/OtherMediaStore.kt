@@ -64,11 +64,13 @@ class OtherMediaStore(private val dir: File) {
     private val items = LinkedHashMap<String, Item>()
     private var loaded = false
 
+    fun hasPersistedFile(): Boolean = File(dir, STORE_FILE).exists()
+
     private fun ensureLoaded() {
         if (loaded) return
         loaded = true
         try {
-            val f = File(dir, "other_media.json")
+            val f = File(dir, STORE_FILE)
             if (!f.exists()) return
             val root = JSONObject(f.readText())
             val arr = root.optJSONArray("items") ?: return
@@ -107,7 +109,7 @@ class OtherMediaStore(private val dir: File) {
                         .put("addedAt", it.addedAt),
                 )
             }
-            File(dir, "other_media.json").writeText(
+            File(dir, STORE_FILE).writeText(
                 JSONObject().put("items", arr).toString(),
             )
         } catch (e: Exception) {
@@ -235,4 +237,7 @@ class OtherMediaStore(private val dir: File) {
         persist()
     }
 
+    companion object {
+        private const val STORE_FILE = "other_media.json"
+    }
 }

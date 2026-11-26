@@ -399,25 +399,20 @@ class LibraryScanner(
                              * 剧集目录，逐文件识别会把每集当独立作品。
                              */
                             /*
-                             * 逐文件兜底要**限量**。
+                             * 逐文件兜底的条件（真机两头都踩过）
                              *
-                             * ## 为什么（真机卡死）
+                             * · **剧集目录**（`S01E01.mkv … S01E148.mkv`）：
+                             *   逐文件识别会把一部剧拆成 148 部作品，结果本身就是错的 ——
+                             *   跳过，交给目录级识别
+                             * · **混放合集**（`《甜蜜蜜》…mp4`、`《偷窥者2021》…mp4`）：
+                             *   每部片子一个文件，逐文件识别才对
                              *
-                             * 「4K HDR 高码率 60帧」里有 148 个文件。
-                             * 目录名识别失败后走到这里，对 148 个文件
-                             * 逐个搜 TMDB —— 串行 148 次请求，实测卡死
-                             * 十几分钟没有进展。
-                             *
-                             * 而这个目录其实是**一部剧的 148 集**
-                             * （`S01E01.mkv` 这种），逐文件识别会把它们
-                             * 当成 148 部不同的作品，结果本身就是错的。
-                             *
-                             * 所以：
-                             * · 超过 [MAX_FLAT_FILES] 个文件 → 不逐文件兜底，
-                             *   只记跳过（那更像剧集目录，不是散装合集）
-                             * · 少量文件（云收藏那种 3~5 个不同片子）才兜底
+                             * 早先只看「文件数 ≤ 12」一刀切，把后者也杀了 ——
+                             * 实测「来自：云收藏」133 个散装视频（0 个子目录）里
+                             * 真躺着《甜蜜蜜》《偷窥者》，整个目录被跳过，一部片都刮不出来。
                              */
-                            if (files.isNotEmpty() && files.size <= MAX_FLAT_FILES) {
+                            val episodeCollection = isEpisodeCollection(files.map { it.name })
+                            if (files.isNotEmpty() && !episodeCollection && files.size <= MAX_FLAT_FILES) {
                                 val each = scrape.scrapeFlatEach(files, sourceId = sourceId)
                                 if (each > 0) {
                                     hit.incrementAndGet()
@@ -432,11 +427,16 @@ class LibraryScanner(
                                     skip.incrementAndGet()
                                 }
                             } else {
-                                if (files.size > MAX_FLAT_FILES) {
+                                if (episodeCollection) {
+                                    DevLog.i(
+                                        "Scan",
+                                        "「$name」看起来是一部剧的多集（${files.size} 个文件带季集标记），交给目录级识别",
+                                    )
+                                } else if (files.size > MAX_FLAT_FILES) {
                                     DevLog.w(
                                         "Scan",
                                         "「$name」有 ${files.size} 个文件，超过逐文件兜底上限" +
-                                            "（$MAX_FLAT_FILES），跳过 —— 更像剧集目录而非散装合集",
+                                            "（$MAX_FLAT_FILES），跳过",
                                     )
                                 }
                                 skip.incrementAndGet()
@@ -738,13 +738,55 @@ class LibraryScanner(
          * 「4K HDR 高码率 60帧」有 148 个文件，目录名识别失败后
          * 逐文件搜 TMDB —— 串行 148 次请求，实测卡死十几分钟。
          *
-         * 而那种目录其实是**一部剧的 148 集**，逐文件识别会把它们
-         * 当成 148 部不同作品，结果本身就是错的。
+         * ## 但这个上限会误伤「混放合集」
          *
-         * 取 12：够覆盖「云收藏里几个不同片子」的真实场景，
-         * 又不会把剧集目录拖死。
+         * 早先这里靠「文件数 ≤ 12」一刀切，把两类完全不同的目录
+         * 当成一回事：
+         *
+         * · **剧集目录**：`S01E01.mkv … S01E148.mkv` —— 一部剧的很多集，
+         *   逐文件识别会把它们当成 148 部不同作品，结果本身就是错的
+         * · **混放合集**：`《甜蜜蜜》…mp4`、`《偷窥者2021》…mp4` ——
+         *   每部片子一个文件，逐文件识别才对
+         *
+         * 真实数据里「来自：云收藏」有 **133 个散装视频、0 个子目录**，
+         * 里面确实躺着《甜蜜蜜》《偷窥者》这些片子 ——
+         * 一刀切把这个目录整个跳过了，一部片都刮不出来。
+         *
+         * 现在改用 [isEpisodeCollection] 按**文件名的形态**区分：
+         * 剧集目录跳过，混放合集放行。数量上限只作为兜底保护。
          */
-        private const val MAX_FLAT_FILES = 12
+        private const val MAX_FLAT_FILES = 400
+
+        /**
+         * 这个目录是不是「一部剧的多集」。
+         *
+         * ## 判据
+         *
+         * 数文件名里的**季集标记**（`S01E01` / `第3集` / `EP05`）：
+         * 过半文件带标记 → 是剧集目录。
+         *
+         * 为什么用「过半」而不是「全部」：真实目录常混着花絮、字幕、
+         * 样本文件，要求全部带标记会把剧集目录误判成混放合集。
+         *
+         * ## 为什么不能只看文件数
+         *
+         * 148 集和 133 部电影的**文件数几乎一样**，但该走的路完全相反：
+         * 前者必须整目录当一部剧、后者必须逐个文件当独立作品。
+         */
+        internal fun isEpisodeCollection(names: List<String>): Boolean {
+            if (names.isEmpty()) return false
+            var marked = 0
+            for (n in names) {
+                val p = NameParser.parseFile(n)
+                /*
+                 * hasEpisodeMark 是解析层给的结论（`S01E01`、`第3集`、
+                 * `EP05` 都算），比在这里另写正则靠谱 ——
+                 * 判据收在解析层，改口径只改一处。
+                 */
+                if (p.hasEpisodeMark) marked++
+            }
+            return marked * 2 > names.size
+        }
 
         /**
          * 「其他视频」里，一个目录要装多少个视频才打包成目录条目。

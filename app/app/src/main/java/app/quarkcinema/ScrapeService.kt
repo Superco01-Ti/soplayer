@@ -1,5 +1,11 @@
 package app.quarkcinema
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+
 /**
  * 刮削编排：三级降级链。
  *
@@ -89,6 +95,22 @@ class ScrapeService(
          * 余量充足；对 30 集的真人剧则差得远，不会误选。
          */
         private const val EPISODE_TOLERANCE = 10
+
+        /**
+         * 逐文件兜底时的并发度。
+         *
+         * ## 为什么需要（真机卡死）
+         *
+         * 散装合集动辄上百个文件（「来自：云收藏」133 个），
+         * 每个都要搜一次 TMDB。串行跑实测十几分钟没有进展。
+         *
+         * 取 4 和目录扫描的 [LibraryScanner.SCAN_CONCURRENCY] 一致：
+         * TMDB 免费额度对突发请求不友好，开太大会被限流。
+         *
+         * 注意只并发**网络搜索**，写库仍串行 ——
+         * [ScrapeStore] 的 map + batchDepth 不是线程安全的。
+         */
+        internal const val FLAT_EACH_CONCURRENCY = 4
 
         /**
          * 按配置造一个 Service；**没配 key 时返回 null**。
@@ -601,86 +623,119 @@ class ScrapeService(
             .let { eps -> bareNumbers.filter { it.second in eps }.map { it.first }.toSet() }
 
         var ok = 0
-        var idx = 0
-        for (f in files) {
-            idx++
-            onProgress(idx, files.size, f.name)
-
-            val parsed = NameParser.parseFile(f.name)
-
-            /*
-             * 判定为集号的纯数字文件跳过。
-             *
-             * 它们的正确归属由**目录级识别**决定（整个目录当一部剧），
-             * 不该在这里单独识别。
-             */
-            if (f.fid in episodeFids) continue
-
-            var hit: TmdbClient.Candidate? = null
-
-            /*
-             * 待搜的候选名。
-             *
-             * ## 纯数字片名要手动补一个候选（真机踩过）
-             *
-             * `NameParser` 对「整名是数字」返回**空候选** ——
-             * 那是刻意的：它不知道 `01` 是集号还是片名，
-             * 交给调用方判断（见 [Parsed.shape] == BareNumber）。
-             *
-             * 但这里已经判定过「不是集号」，那它就只能是片名
-             * （`2012.mp4` / `731.mp4` / `1917.mp4`）。
-             * 不补这个候选，这类片子永远搜不到。
-             *
-             * ## 为什么不改 NameParser
-             *
-             * 集数分配那条路依赖「纯数字不产生候选」这个性质 ——
-             * 一旦 NameParser 开始返回候选，`assignEpisodes` 会把
-             * `1920.mp4` 当片名处理。两边需求相反，只能在这里补。
-             */
-            val queries = when (parsed.shape) {
-                NameParser.Parsed.Shape.BareNumber ->
-                    listOfNotNull(parsed.bareNumber?.toString())
-                else -> parsed.candidates
-            }
-
-            for (q in queries) {
-                if (q.isBlank()) continue
-                val found = try {
-                    search(q, parsed.hasEpisodeMark, parsed.year)
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    continue
+        val idx = java.util.concurrent.atomic.AtomicInteger(0)
+        /*
+         * 并发搜索，串行落库。
+         *
+         * ## 为什么要并发（真机卡死）
+         *
+         * 这里原来是纯串行 for 循环。散装合集动辄上百个文件
+         * （实测「来自：云收藏」133 个），每个都要搜一次 TMDB ——
+         * 串行跑十几分钟没有进展，用户以为卡死。
+         *
+         * 并发度取 [FLAT_EACH_CONCURRENCY] = 4，和目录扫描那边一致：
+         * TMDB 免费额度对突发请求不友好，开太大会被限流。
+         *
+         * ## 为什么不能连写库一起并发
+         *
+         * [ScrapeStore.batch] 是 `batchDepth` 计数 + 内存 map，
+         * 并发调用会互相踩（`persist` 里遍历 map 时被改 → 崩）。
+         * 所以只把**网络搜索**放进并发，结果收回来再串行写。
+         */
+        val gate = Semaphore(FLAT_EACH_CONCURRENCY)
+        val results = coroutineScope {
+            files.map { f ->
+                async {
+                    gate.withPermit {
+                        val done = idx.incrementAndGet()
+                        onProgress(done, files.size, f.name)
+                        matchOneFlat(f, episodeFids, sourceId)
+                    }
                 }
-                if (found.isEmpty()) continue
+            }.awaitAll()
+        }
 
-                val ranked = rankCandidates(q, parsed.year, found)
-                val best = ranked.firstOrNull() ?: continue
-                if (decideConfidence(q, parsed.year, ranked) == Confidence.LOW) continue
-                hit = best
-                break
-            }
-
-            if (hit == null) continue
-
-            store.saveFile(
-                ScrapeStore.FileBinding(
-                    fileFid = f.fid,
-                    fileName = f.name,
-                    mediaType = hit.mediaType,
-                    tmdbId = hit.id,
-                    tmdbName = hit.localizedName.ifEmpty { hit.originalName },
-                    season = parsed.season ?: 1,
-                    episode = parsed.episode ?: 1,
-                    confidence = 0.6f,
-                    manual = false,
-                    updatedAt = System.currentTimeMillis(),
-                    sourceId = sourceId,
-                )
-            )
+        for (r in results) {
+            if (r == null) continue
+            store.saveFile(r)
             ok++
         }
         return ok
+    }
+
+    /**
+     * 识别单个散装文件，返回要写的绑定（认不出返回 null）。
+     *
+     * 纯函数式：只读 store 之外的状态、不发写操作 ——
+     * 这样才能安全地并发调用（见 [scrapeFlatEach]）。
+     */
+    private suspend fun matchOneFlat(
+        f: FileInput,
+        episodeFids: Set<String>,
+        sourceId: String,
+    ): ScrapeStore.FileBinding? {
+        val parsed = NameParser.parseFile(f.name)
+
+        /*
+         * 判定为集号的纯数字文件跳过。
+         *
+         * 它们的正确归属由**目录级识别**决定（整个目录当一部剧），
+         * 不该在这里单独识别。
+         */
+        if (f.fid in episodeFids) return null
+
+        /*
+         * 待搜的候选名。
+         *
+         * ## 纯数字片名要手动补一个候选（真机踩过）
+         *
+         * `NameParser` 对「整名是数字」返回**空候选** ——
+         * 那是刻意的：它不知道 `01` 是集号还是片名，
+         * 交给调用方判断（见 [Parsed.shape] == BareNumber）。
+         *
+         * 但这里已经判定过「不是集号」，那它就只能是片名
+         * （`2012.mp4` / `731.mp4` / `1917.mp4`）。
+         * 不补这个候选，这类片子永远搜不到。
+         */
+        val queries = when (parsed.shape) {
+            NameParser.Parsed.Shape.BareNumber ->
+                listOfNotNull(parsed.bareNumber?.toString())
+            else -> parsed.candidates
+        }
+
+        var hit: TmdbClient.Candidate? = null
+        for (q in queries) {
+            if (q.isBlank()) continue
+            val found = try {
+                search(q, parsed.hasEpisodeMark, parsed.year)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                continue
+            }
+            if (found.isEmpty()) continue
+
+            val ranked = rankCandidates(q, parsed.year, found)
+            val best = ranked.firstOrNull() ?: continue
+            if (decideConfidence(q, parsed.year, ranked) == Confidence.LOW) continue
+            hit = best
+            break
+        }
+
+        val found = hit ?: return null
+        return ScrapeStore.FileBinding(
+            fileFid = f.fid,
+            fileName = f.name,
+            mediaType = found.mediaType,
+            tmdbId = found.id,
+            tmdbName = found.localizedName.ifEmpty { found.originalName },
+            season = parsed.season ?: 1,
+            episode = parsed.episode ?: 1,
+            confidence = 0.6f,
+            manual = false,
+            updatedAt = System.currentTimeMillis(),
+            sourceId = sourceId,
+        )
     }
 
     // ============================================================ 第 1 级：目录名
@@ -1393,3 +1448,4 @@ class ScrapeService(
         }
     }
 }
+

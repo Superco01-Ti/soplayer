@@ -442,6 +442,84 @@
     showBlank('\u8bfb\u53d6\u4f5c\u54c1\u4fe1\u606f\u5931\u8d25\n\u8bf7\u7a0d\u540e\u91cd\u8bd5');
   }
 
+  /*
+   * ==================== 上滑收起海报，扩大下方信息可视区 ====================
+   *
+   * 意图：默认竖屏海报（520px）好看，保持不变；但下方简介/选集区
+   * 可视面积太小。用户从海报/标题区往上滑 → 海报平滑收起 →
+   * 腾出的空间给下方 .scroll（flex:1 会自动变大），
+   * 于是「从标题到 src-note 这一整块」的可视范围扩大。
+   *
+   * ## 为什么改海报高度而不是搬动标题
+   *
+   * 海报是 .scroll 之外的兄弟节点，收起它会直接扩大 .scroll，
+   * 这正是「下方信息获得更大可视性」要的效果。
+   * 搬动标题只会让文字换个位置，下方区域一点没变大。
+   *
+   * ## 手势边界
+   *
+   * 只监听海报区（含标题、返回键之外的部分），不碰 .scroll ——
+   * 下方简介/选集原本的滚动交互完全不变。
+   * 横向手势留给海报轮播（touch-action + 方向判定）。
+   */
+  (function () {
+    var info = B.q('.hero-info');
+    var hero = B.q('.poster-hero');
+    var screen = B.q('.screen');
+    if (!info || !hero || !screen) return;
+
+    var startY = 0;
+    var startX = 0;
+    var startCollapse = 0;
+    var dragging = false;
+    var maxCollapse = 0;
+
+    function computeMax() {
+      var screenH = screen.clientHeight || 844;
+      /* 海报最低收到 1/3 屏：让出约 2/3 屏给下方信息 */
+      var minHero = screenH / 3;
+      return Math.max(0, (hero.offsetHeight || 520) - minHero);
+    }
+
+    function setCollapse(px) {
+      screen.style.setProperty('--hero-collapse', px + 'px');
+    }
+
+    /* 从标题/海报区起手；返回键单独排除，别抢返回 */
+    function onStart(e) {
+      if (e.touches.length !== 1) return;
+      if (e.target.closest && e.target.closest('.hero-back')) return;
+      maxCollapse = computeMax();
+      startY = e.touches[0].clientY;
+      startX = e.touches[0].clientX;
+      startCollapse = parseFloat(screen.style.getPropertyValue('--hero-collapse')) || 0;
+      dragging = true;
+      screen.classList.add('collapsing');
+    }
+
+    function onMove(e) {
+      if (!dragging || e.touches.length !== 1) return;
+      var dy = startY - e.touches[0].clientY;
+      /* 横向意图优先：不抢海报轮播 */
+      var dx = Math.abs(e.touches[0].clientX - startX);
+      if (dx > Math.abs(dy)) return;
+      var next = Math.max(0, Math.min(maxCollapse, startCollapse + dy));
+      setCollapse(next);
+      if (Math.abs(dy) > 4 && e.cancelable) e.preventDefault();
+    }
+
+    function onEnd() {
+      if (!dragging) return;
+      dragging = false;
+      screen.classList.remove('collapsing');
+      /* 松手定格：过渡恢复后平滑落到当前高度 */
+    }
+    hero.addEventListener('touchstart', onStart, { passive: true });
+    hero.addEventListener('touchmove', onMove, { passive: false });
+    hero.addEventListener('touchend', onEnd, { passive: true });
+    hero.addEventListener('touchcancel', onEnd, { passive: true });
+  })();
+
   B.cleanFakes();
 })();
 

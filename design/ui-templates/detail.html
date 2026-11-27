@@ -29,13 +29,21 @@
      会裁掉一点上下，但主体在中间，裁掉的是边缘。
      ============================================================ */
 
+  /*
+   * 海报区：默认 520px 竖屏海报（好看，不变）。
+   * 用户从标题/海报区上滑时可平滑收起，把空间让给下方信息区。
+   * --hero-collapse 默认 0；JS 上滑时加大，最多收到 1/3 屏。
+   */
   .poster-hero {
     position: relative;
     flex-shrink: 0;
-    height: 520px;
+    height: calc(520px - var(--hero-collapse, 0px));
     overflow: hidden;
     background: #0C1210;
+    transition: height 260ms cubic-bezier(.2, .8, .2, 1);
   }
+  /* 拖动中关掉过渡，完全跟手 */
+  .screen.collapsing .poster-hero { transition: none; }
 
   /* ---------- 可轮换的海报轨道 ---------- */
   .poster-track {
@@ -124,6 +132,7 @@
     padding: 0 var(--gutter);
     z-index: 2;
   }
+
   .hero-info h1 {
     font-size: var(--fs-title);
     font-weight: var(--fw-bold);

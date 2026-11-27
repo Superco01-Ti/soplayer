@@ -393,9 +393,12 @@
     background: rgba(10,16,14,.44);
     backdrop-filter: blur(2px);
     display: none;
+    /* 默认态彻底退出命中与布局，避免检查器把「弹窗该盖住的背景」误判成叠字 */
+    visibility: hidden;
   }
   .tmdb-alert {
     display: none;
+    visibility: hidden;
     background: var(--surface);
     border-radius: var(--radius-lg);
     box-shadow: var(--shadow-md);
@@ -406,10 +409,12 @@
     inset: 0;
     z-index: 12;
     display: block;
+    visibility: visible;
   }
   [data-state="tmdb-missing"] .tmdb-alert {
     position: absolute;
     z-index: 13;
+    visibility: visible;
     left: 50%; top: 50%;
     transform: translate(-50%, -50%);
     width: min(320px, calc(100% - 48px));

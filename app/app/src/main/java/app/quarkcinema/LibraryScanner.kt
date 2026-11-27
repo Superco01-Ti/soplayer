@@ -189,6 +189,22 @@ class LibraryScanner(
                     DevLog.w("Scan", "重扫：找不到目录 $fid 的绑定，跳过")
                 }
             }
+            /*
+             * 已认领但 episodes=0 的历史绑定，每轮补一次。
+             *
+             * 真机 bug：用户认领《奥德赛》从剧集改成 2026 电影后，
+             * 旧逻辑只改 tmdbId、不补集 → episodes=0 → 电影不可播，
+             * 而且它已从「其他」移除，没法再认领一次 —— 死局。
+             *
+             * 这类绑定是明确异常态，补集只用列目录 + 本地分配，
+             * 不搜 TMDB，成本很低。命中分支会走 episodesForClaim，
+             * 电影当 ep=1 多版本，一次补齐。
+             */
+            for (b in store.allSeries()) {
+                if (b.tmdbId > 0 && b.episodes.isEmpty() && b.dirFid !in found) {
+                    fromBfs.add(b.dirFid to b.dirName)
+                }
+            }
             fromBfs
         }
         val total = candidates.size
@@ -282,23 +298,21 @@ class LibraryScanner(
                                     "Scrape", "补集分配 [$name] 本层=${fs.size} 合计=${deep.size}"
                                 )
                                 if (deep.isNotEmpty()) {
-                                    val eps = scrape.assignEpisodes(deep, 1)
+                                    /*
+                                     * 用统一的集分配口径（和手动认领同一处）。
+                                     *
+                                     * 早先只调 assignEpisodes —— 电影目录里
+                                     * 全是「2160p/iMAX/HDR」多版本文件，
+                                     * 解析不出集号 → 补完还是 0 集、不可播。
+                                     * episodesForClaim 对电影统一当 ep=1
+                                     * 的多个版本，正好修掉这个历史遗留。
+                                     */
+                                    val eps = CorrectService.episodesForClaim(
+                                        deep, existing.mediaType, scrape, 1,
+                                    )
                                     android.util.Log.i("Scrape", "补集分配 [$name] 解析出 ${eps.size} 集")
                                     if (eps.isNotEmpty()) {
-                                        store.saveSeries(
-                                            existing.copy(
-                                                episodes = eps.map {
-                                                    ScrapeStore.SeriesBinding.EpisodeAssignment(
-                                                        fileFid = it.fileFid,
-                                                        fileName = it.fileName,
-                                                        season = it.season,
-                                                        episode = it.episode,
-                                                        dirHint = it.dirHint,
-                                                        partHint = it.partHint,
-                                                    )
-                                                },
-                                            )
-                                        )
+                                        store.saveSeries(existing.copy(episodes = eps))
                                     }
                                 }
                             }.onFailure {

@@ -293,6 +293,60 @@ class CorrectService(
     private fun fail(message: String): String = Companion.fail(message)
 
     companion object {
+        /**
+         * 认领时把文件列表转成集条目。
+         *
+         * ## 电影必须当 ep=1 的多版本（真机 bug）
+         *
+         * 电影没有「第几集」，一个目录下常是同一部片的多个版本
+         * （2160p / iMAX / HDR…）。`assignEpisodes` 从这种文件名里
+         * 解析不出集号 → 返回空 → 认领后 episodes=0 → 不可播。
+         *
+         * 电影统一当 ep=1 的多个变体：详情页显示「N 个版本」，
+         * 进播放器后再选 —— 这正是多版本片该有的样子。
+         */
+        internal fun episodesForClaim(
+            inputs: List<ScrapeService.FileInput>,
+            mediaType: Int,
+            svc: ScrapeService?,
+            seasonNum: Int,
+        ): List<ScrapeStore.SeriesBinding.EpisodeAssignment> {
+            if (mediaType == 2) {
+                return inputs.map {
+                    ScrapeStore.SeriesBinding.EpisodeAssignment(
+                        fileFid = it.fid,
+                        fileName = it.name,
+                        season = 1,
+                        episode = 1,
+                        dirHint = it.dirHint,
+                    )
+                }
+            }
+            val assigned = svc?.assignEpisodes(inputs, seasonNum)?.map {
+                ScrapeStore.SeriesBinding.EpisodeAssignment(
+                    fileFid = it.fileFid,
+                    fileName = it.fileName,
+                    season = it.season,
+                    episode = it.episode,
+                    dirHint = it.dirHint,
+                    partHint = it.partHint,
+                )
+            }
+            if (assigned != null) return assigned
+            return inputs.mapNotNull { fi ->
+                val parsed = NameParser.parseFile(fi.name)
+                val ep = parsed.episode ?: parsed.bareNumber ?: return@mapNotNull null
+                ScrapeStore.SeriesBinding.EpisodeAssignment(
+                    fileFid = fi.fid,
+                    fileName = fi.name,
+                    season = parsed.season ?: seasonNum,
+                    episode = ep,
+                    dirHint = fi.dirHint,
+                    partHint = parsed.partHint,
+                )
+            }
+        }
+
         /** 手动认领面板里，最多为前几条候选查导演（其余只显示海报）。 */
         private const val DIRECTOR_LOOKUP_LIMIT = 8
 
@@ -344,6 +398,46 @@ class CorrectService(
                 if (existing != null) {
                     store.correctSeries(item.fid, tmdbId, title, mediaType)
                     existing.episodes.forEach { claimedFileFids.add(it.fileFid) }
+                    /*
+                     * 已有绑定但 episodes=0 → 必须补集，否则作品不可播。
+                     *
+                     * 真机 bug：认领「奥德赛」（11 个不同版本，没有集号）
+                     * 从 1997 剧集改成 2026 电影时，只改了 tmdbId/mediaType，
+                     * episodes 还是 0 —— 媒体库里这部电影存在但点不开、
+                     * 没有可播文件。
+                     *
+                     * 补法按类型分流：
+                     * · 电影（mediaType=2）：所有文件都当 ep=1 的**多版本**，
+                     *   进播放器后再选 —— 这正是多版本电影该有的样子
+                     * · 剧集：交给 assignEpisodes 按文件名解析集号
+                     */
+                    if (existing.episodes.isEmpty()) {
+                        val inputs = listDirFn(item.fid)
+                            .filter { it.isMedia || it.isArchive }
+                            .map {
+                                ScrapeService.FileInput(
+                                    fid = it.fid,
+                                    name = it.name,
+                                    dirHint = item.name,
+                                )
+                            }
+                        val fresh = episodesForClaim(inputs, mediaType, svc, 1)
+                        /*
+                         * 一个文件都没列到就不写空集 —— 那还是不可播。
+                         * 不移除「其他」条目，用户还能重试。
+                         */
+                        if (fresh.isNotEmpty()) {
+                            store.saveSeries(
+                                existing.copy(
+                                    tmdbId = tmdbId,
+                                    tmdbName = title,
+                                    mediaType = mediaType,
+                                    episodes = fresh,
+                                )
+                            )
+                            fresh.forEach { claimedFileFids.add(it.fileFid) }
+                        }
+                    }
                 } else {
                     val topFiles = listDirFn(item.fid)
                         .filter { it.isMedia || it.isArchive }
@@ -357,31 +451,7 @@ class CorrectService(
                     val subFiles = MediaTreeWalker.collect(item.fid, listDirFn)
                     val inputs = (topFiles + subFiles).distinctBy { it.fid }
                     val seasonNum = svc?.resolveSeason(item.name, tmdbId, mediaType) ?: 1
-                    val storedEps = if (svc != null) {
-                        svc.assignEpisodes(inputs, seasonNum).map {
-                            ScrapeStore.SeriesBinding.EpisodeAssignment(
-                                fileFid = it.fileFid,
-                                fileName = it.fileName,
-                                season = it.season,
-                                episode = it.episode,
-                                dirHint = it.dirHint,
-                                partHint = it.partHint,
-                            )
-                        }
-                    } else {
-                        inputs.mapNotNull { fi ->
-                            val parsed = NameParser.parseFile(fi.name)
-                            val ep = parsed.episode ?: parsed.bareNumber ?: return@mapNotNull null
-                            ScrapeStore.SeriesBinding.EpisodeAssignment(
-                                fileFid = fi.fid,
-                                fileName = fi.name,
-                                season = parsed.season ?: seasonNum,
-                                episode = ep,
-                                dirHint = fi.dirHint,
-                                partHint = parsed.partHint,
-                            )
-                        }
-                    }
+                    val storedEps = episodesForClaim(inputs, mediaType, svc, seasonNum)
                     store.saveSeries(
                         ScrapeStore.SeriesBinding(
                             dirFid = item.fid,

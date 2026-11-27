@@ -277,6 +277,8 @@
     railRefreshTimer = setTimeout(function () {
       railRefreshTimer = null;
       renderHomeRails();
+      /* 分类页同样按节流重绘（函数内部自己判断是不是分类页） */
+      renderAllGrid();
     }, typeof delayMs === 'number' ? delayMs : 600);
   }
 
@@ -501,6 +503,8 @@
         railRefreshTimer = null;
       }
       renderHomeRails();
+      /* 分类页补一次最终重绘 —— 和首页一样，刮完不用手动刷新 */
+      renderAllGrid();
       /*
        * 完成提示自动收起。
        *
@@ -541,7 +545,15 @@
     if (fill && typeof d.percent === 'number') fill.style.width = d.percent + '%';
   };
 
-  if (page === 'all-tv.html' || page === 'all-movie.html' || page === 'all-variety.html') {
+  /*
+   * 分类页（全部剧集 / 电影 / 综艺）渲染。
+   *
+   * 抽成函数是为了让刮削状态回调也能重绘 —— 早先只有首页订阅
+   * __onScrapeState，分类页停在进来那一刻的数据，用户刮完切过去
+   * 看到的是旧列表（要么缺新片、要么海报还是空的）。
+   */
+  function renderAllGrid() {
+    if (page !== 'all-tv.html' && page !== 'all-movie.html' && page !== 'all-variety.html') return;
     try {
       var cAll = JSON.parse(AndroidBridge.catalog());
       var list = null;
@@ -562,6 +574,18 @@
         }
       }
     } catch (e3) {}
+  }
+
+  renderAllGrid();
+  /*
+   * 分类页也要订阅刮削状态。
+   *
+   * 订阅动作原本只在 home.html 分支里做 —— 结果分类页虽然写了
+   * __onScrapeState 处理函数，却永远收不到推送，刮削时的重绘
+   * 根本不会触发。用户切到「全部剧集」看的是进页那一刻的旧列表。
+   */
+  if (page === 'all-tv.html' || page === 'all-movie.html' || page === 'all-variety.html') {
+    try { AndroidBridge.subscribeScrape(); } catch (e) {}
   }
 
   if (page === 'other.html') {

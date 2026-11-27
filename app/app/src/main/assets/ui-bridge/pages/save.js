@@ -356,6 +356,39 @@
     });
   }
 
+  /*
+   * 内部返回栈：让手势返回在 save 页内逐级回退，
+   * 而不是一步跳出到搜索主页（Master 强调的「逐级返回」）。
+   * 返回 true 表示已处理；false 交给外层 WebView goBack。
+   */
+  window.__pageBack = function () {
+    var st = root.getAttribute('data-state');
+    if (st === 'pick') {
+      if (pickStack.length) {
+        /* 分享目录内逐级返回（用 dirCache，不重拉） */
+        pickStack.pop();
+        var fid2 = pickStack.length ? pickStack[pickStack.length - 1][0] : '0';
+        showDir(fid2);
+        return true;
+      }
+      return false; /* 已在分享根目录 → 退出 save 页 */
+    }
+    if (st === 'browse') {
+      setState('pick');
+      refreshPickBar();
+      return true;
+    }
+    if (st === 'done' || st === 'failed') {
+      /* 成功/失败页 → 回到选目标文件夹，保留已选内容 */
+      var go = B.q('.confirm .go');
+      if (go) go.removeAttribute('data-busy');
+      setState('browse');
+      return true;
+    }
+    if (st === 'saving') return true; /* 转存中吞掉返回，防误操作 */
+    return false;
+  };
+
   /* browse 态「转存」按钮：有分享来源就批量转存选中项，否则走原 doSave */
   function bindBrowseSave() {
     var goBtn = B.q('.confirm .go');

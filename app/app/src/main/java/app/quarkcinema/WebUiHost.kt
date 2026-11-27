@@ -192,7 +192,26 @@ fun WebUiHost(
     }
 
     BackHandler(enabled = active && historyState.intValue > 0) {
-        navigateOrBack("home.html", tryHistoryBack = true)
+        /*
+         * 先问页面自己要不要消费返回键 ——
+         * 转存页内部有 pick → browse → saving → done 多级状态，
+         * 这些是同一个 WebView 页面里的 data-state 切换，不在 WebView
+         * 历史栈里。页面覆盖了 window.__pageBack() 就能逐级回退；
+         * 返回 false 才轮到外层 WebView goBack（）。
+         *
+         * evaluateJavascript 是异步的，但返回手势本身有动画，
+         * 这点延迟用户感知不到。
+         */
+        val wv = webRef.value
+        if (wv == null) {
+            navigateOrBack("home.html", tryHistoryBack = true)
+            return@BackHandler
+        }
+        wv.evaluateJavascript("(function(){return !!(window.__pageBack && window.__pageBack());})()") { consumed ->
+            if (consumed != "true") {
+                mainHandler.post { navigateOrBack("home.html", tryHistoryBack = true) }
+            }
+        }
     }
 
     /*

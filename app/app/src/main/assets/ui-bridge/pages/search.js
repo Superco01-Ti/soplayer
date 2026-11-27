@@ -69,6 +69,77 @@
   var stateKey = 'so_search_state';
   var currentTab = 'results';
 
+  /*
+   * 资源有效性检测开关：用户主动勾上后，搜索结果逐条送 kuakeku.com
+   * 检测，明确失效的（valid=false）流式隐藏。开关状态存 sessionStorage，
+   * 切页/后台回来不丢。
+   */
+  var checkKey = 'so_check_valid';
+  var checkToggle = B.q('#check-valid-toggle');
+  var checking = false;
+  var currentHits = [];   /* 当前展示的结果，检测时按 shareId 定位 */
+
+  function loadCheckEnabled() {
+    try { return sessionStorage.getItem(checkKey) === '1'; } catch (e) { return false; }
+  }
+  function setCheckEnabled(on) {
+    try { sessionStorage.setItem(checkKey, on ? '1' : '0'); } catch (e) {}
+    if (checkToggle) checkToggle.checked = on;
+  }
+  if (checkToggle) {
+    checkToggle.checked = loadCheckEnabled();
+    checkToggle.addEventListener('change', function () {
+      setCheckEnabled(checkToggle.checked);
+      /* 开关刚打开时，对当前已有结果补检一次 */
+      if (checkToggle.checked) startLinkCheck();
+    });
+  }
+
+  /* 已检测过的 shareId，避免流式批次重复送检 */
+  var checkedIds = {};
+
+  function setCheckingUI(on) {
+    checking = on;
+    root.setAttribute('data-checking', on ? '1' : '0');
+  }
+
+  /* 把当前结果逐条送检；开关没开 / 没结果 / 已在检测时跳过 */
+  function startLinkCheck() {
+    if (!loadCheckEnabled() || checking || !currentHits.length) return;
+    var pending = currentHits.filter(function (h) {
+      return h.shareUrl && h.shareId && !checkedIds[h.shareId];
+    });
+    if (!pending.length) return;
+    pending.forEach(function (h) { checkedIds[h.shareId] = 1; });
+    setCheckingUI(true);
+    try {
+      AndroidBridge.checkLinks(JSON.stringify(pending.map(function (h) {
+        return { url: h.shareUrl, shareId: h.shareId };
+      })));
+    } catch (e) {
+      setCheckingUI(false);
+    }
+  }
+
+  /* 原生逐条推回检测结果：只有明确失效才隐藏，未知不动 */
+  window.__onLinkChecked = function (json) {
+    var d;
+    try { d = JSON.parse(json); } catch (e) { return; }
+    if (d.done) {
+      setCheckingUI(false);
+      return;
+    }
+    if (d.valid === false && d.shareId) {
+      var el = resHost ? resHost.querySelector('[data-share-id="' + d.shareId + '"]') : null;
+      if (el) {
+        el.style.display = 'none';
+        /* 紧跟其后的分隔线也一起隐藏（对齐 kuakeku 站点做法） */
+        var hr = el.nextElementSibling;
+        if (hr && hr.tagName === 'HR') hr.style.display = 'none';
+      }
+    }
+  };
+
   function saveSearchState(keyword, hits, tab, searching) {
     try {
       sessionStorage.setItem(stateKey, JSON.stringify({
@@ -343,6 +414,7 @@
     }
 
     var hits = d.hits || [];
+    currentHits = hits;
 
     /*
      * attachSearch 推来的「仍在搜索中」状态：显示搜索中，不渲染列表。
@@ -394,6 +466,8 @@
       var item = document.createElement('div');
       item.className = 'hit';
       item.setAttribute('data-kind', 'online');
+      /* 检测有效性后按 shareId 精准隐藏失效项 */
+      if (h.shareId) item.setAttribute('data-share-id', h.shareId);
       item.innerHTML =
         '<div class="thumb cloud">' +
         '<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
@@ -466,6 +540,9 @@
       }
       resHost.appendChild(item);
     });
+
+    /* 开关开着时，每批新结果都补送检测（已检的 checkedIds 会跳过） */
+    startLinkCheck();
   };
 
   var sp = B.query();

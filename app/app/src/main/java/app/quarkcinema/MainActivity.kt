@@ -2,6 +2,9 @@ package app.quarkcinema
 
 import android.content.Intent
 import android.os.Bundle
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import androidx.activity.ComponentActivity
 import android.util.Log
 import androidx.activity.compose.BackHandler
@@ -1002,6 +1005,43 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                                 )
                                 deliver(webData.searchError(e.message ?: "搜索失败"))
                             }
+                        }
+                    },
+                    /*
+                     * 资源有效性检测：接入 kuakeku.com /api/link_check。
+                     *
+                     * 用户主动开了开关就是满血版：全部检测，不设条数上限。
+                     * 小并发 6 分批（对齐 kuakeku 站点自己的 checkBatchSize），
+                     * 每条完成即推给页面 —— 收到一条就屏蔽一条，流式视觉。
+                     * 并发 6 而不是几百，是不轰炸上游；不是阉割检测范围。
+                     */
+                    onCheckLinks = { urlsJson, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val arr = runCatching { org.json.JSONArray(urlsJson) }.getOrNull()
+                                ?: return@launch
+                            val items = (0 until arr.length()).mapNotNull { i ->
+                                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                                val url = o.optString("url", "")
+                                if (url.isBlank()) return@mapNotNull null
+                                url to o.optString("shareId", "")
+                            }
+                            coroutineScope {
+                                for (batch in items.chunked(6)) {
+                                    batch.map { pair ->
+                                        val url = pair.first
+                                        val shareId = pair.second
+                                        async(kotlinx.coroutines.Dispatchers.IO) {
+                                            val valid = kuakeku.checkLink(url, "夸克网盘")
+                                            deliver(org.json.JSONObject()
+                                                .put("shareId", shareId)
+                                                .put("valid", valid)
+                                                .toString())
+                                        }
+                                    }.awaitAll()
+                                }
+                            }
+                            /* 全部检完：推一个 done，页面收起「正在检测」 */
+                            deliver(org.json.JSONObject().put("done", true).toString())
                         }
                     },
                     /* ---- 全量适配：登录 / 刮削 / 转存 ---- */

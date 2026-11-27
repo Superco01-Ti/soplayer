@@ -2,8 +2,10 @@ package app.quarkcinema
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URL
@@ -198,6 +200,43 @@ class KuakekuClient(
             shareId = segments[1],
             curated = tag == "hot",
         )
+    }
+
+    /**
+     * 检测一条分享链接是否有效（上游 kuakeku.com /api/link_check 的能力）。
+     *
+     * 返回 null 表示「未知」（超时/异常）—— 前端遇到未知不动它，
+     * 只有明确 valid=false 才屏蔽，避免误杀。
+     *
+     * ## 为什么单条方法、不做批量
+     *
+     * 上游接口一次只收一条 url；流式屏蔽要的是「检测出一条就隐藏一条」，
+     * 由调用方串行调度、逐条推给页面，比攒批更贴体验。
+     */
+    suspend fun checkLink(url: String, netdiskName: String): Boolean? = withContext(Dispatchers.IO) {
+        if (url.isBlank()) return@withContext null
+        val body = org.json.JSONObject()
+            .put("url", url)
+            .put("netdisk_name", netdiskName)
+            .toString()
+        val request = Request.Builder()
+            .url("$UPSTREAM/api/link_check")
+            .header("Content-Type", "application/json")
+            .header("user-agent", USER_AGENT)
+            .post(body.toRequestBody("application/json".toMediaTypeOrNull()))
+            .build()
+        runCatching {
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                val data = org.json.JSONObject(resp.body?.string().orEmpty())
+                if (!data.optBoolean("success", false)) return@withContext null
+                when (data.opt("valid")) {
+                    true -> true
+                    false -> false
+                    else -> null  /* null / 缺失 = 未知 */
+                }
+            }
+        }.getOrNull()
     }
 
     companion object {

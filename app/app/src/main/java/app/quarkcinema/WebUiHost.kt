@@ -46,6 +46,12 @@ fun WebUiHost(
         { _, _, deliver -> deliver("{}") },
     onSearch: (keyword: String, deliver: (String) -> Unit) -> Unit =
         { _, deliver -> deliver("{}") },
+    /**
+     * 检测搜索结果的资源有效性：逐条推 {index, valid}（页面 __onLinkChecked）。
+     * 只有 valid=false 会被页面屏蔽，null/未知不动。
+     */
+    onCheckLinks: (urlsJson: String, deliver: (String) -> Unit) -> Unit =
+        { _, deliver -> deliver("{}") },
     onSaveFolders: (fid: String, deliver: (String) -> Unit) -> Unit =
         { _, deliver -> deliver("{}") },
     onLoadSeason: (tmdbId: Int, season: Int, deliver: (String) -> Unit) -> Unit =
@@ -294,6 +300,9 @@ fun WebUiHost(
             },
             onSearch = { keyword ->
                 onSearch(keyword) { json -> evalCallback("__onSearch", json) }
+            },
+            onCheckLinks = { urlsJson ->
+                onCheckLinks(urlsJson) { json -> evalCallback("__onLinkChecked", json) }
             },
             /* ---- 全量适配新增：登录 / 刮削 / 转存 ---- */
             onLoginRequest = { mainHandler.post { onLogin() } },
@@ -604,6 +613,7 @@ class WebBridge(
     private val onPlay: (String, String, Boolean, String) -> Unit = { _, _, _, _ -> },
     private val onListDir: (String, String) -> Unit = { _, _ -> },
     private val onSearch: (String) -> Unit = {},
+    private val onCheckLinks: (String) -> Unit = {},
     /* ---- 全量适配新增 ---- */
     private val onLoginRequest: () -> Unit = {},
     private val onStartScrapeRequest: (String) -> Unit = {},
@@ -742,6 +752,13 @@ class WebBridge(
 
     @JavascriptInterface
     fun search(keyword: String) = onSearch(keyword)
+
+    /**
+     * 检测搜索结果的资源有效性。
+     * @param urlsJson [{url, shareId},…]，逐条结果推 window.__onLinkChecked
+     */
+    @JavascriptInterface
+    fun checkLinks(urlsJson: String) = onCheckLinks(urlsJson)
 
     /**
      * 页面重建后取回当前搜索状态（不重发请求）。

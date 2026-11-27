@@ -64,9 +64,8 @@
   }
   .searchfield .q { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   /* 搜索框内容跟状态走：有结果时显示关键词，空状态显示占位提示 */
-  .q::before { content: '长征'; }
   [data-state="default"] .q::before {
-    content: '搜索片名、演员、文件名';
+    content: '搜索片名';
     color: var(--text-dim);
   }
   [data-state="default"] .caret,

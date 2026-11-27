@@ -228,7 +228,7 @@
     realInput = document.createElement('input');
     realInput.type = 'search';
     realInput.className = 'search-real-input';
-    realInput.placeholder = '\u641c\u7d22\u7247\u540d\u3001\u6f14\u5458\u3001\u6587\u4ef6\u540d';
+    realInput.placeholder = '\u641c\u7d22\u7247\u540d';
     realInput.setAttribute('enterkeyhint', 'search');
     field.insertBefore(realInput, clearBtn || null);
 

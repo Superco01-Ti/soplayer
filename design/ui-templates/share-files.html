@@ -321,29 +321,23 @@
         <path d="m15 18-6-6 6-6"/>
       </svg>
     </a>
-    <div class="sharer">
-      <div class="ava" data-mock-text="share.sharer.avatar">影</div>
-      <div class="who">
-        <div class="nm" data-mock-text="share.sharer.name">影视收藏家</div>
-        <div class="st" data-mock-text="share.sharer.timeLabel">分享于 3 天前</div>
-      </div>
-    </div>
+    <!--
+      分享者信息：后端没有分享者昵称/头像/时间的数据源。
+      设计稿原有「影视收藏家 / 影 / 3 天前」是底稿 ——
+      真机没有 mock 运行时，这些假文案会原样露出（真机踩到）。
+      没有真数据源，就整块不渲染。
+    -->
+    <div class="sharer" hidden></div>
   </div>
 
-  <!-- 分享标题卡 -->
+  <!--
+    分享标题卡：所有文本由脚本按真实数据填。
+    设计稿原有的「谷雨 2026 全 30 集 / 62 个文件 / 218 GB / 可转存」
+    全是底稿假值，真机没有 mock 运行时会原样露出 —— 已清空为槽位。
+  -->
   <div class="share-title-card">
-    <div class="tt" data-mock-text="share.title">谷雨 2026 全 30 集 4K HDR 内封中字</div>
-    <div class="meta">
-      <span><span data-mock-text="share.fileCount">62</span> 个文件</span>
-      <span class="sep">·</span>
-      <span data-mock-text="share.sizeLabel">218 GB</span>
-      <span class="tag-ok" data-mock-show="share.savable">
-        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
-          <path d="m5 12 5 5L20 7"/>
-        </svg>
-        可转存
-      </span>
-    </div>
+    <div class="tt" data-slot="share-title"></div>
+    <div class="meta" data-slot="share-meta"></div>
   </div>
 
   <!-- 已转存提示（saved 态显示） -->
@@ -351,7 +345,7 @@
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="m5 12 5 5L20 7"/>
     </svg>
-    <span data-mock-text="share.savedBanner">已转存到「我的网盘」，可以在网盘里直接播放了</span>
+    <span data-slot="saved-banner-text"></span>
   </div>
 
   <div class="scroll share-scroll">
@@ -386,7 +380,7 @@
     <div class="sum">
       <div class="n">转存整份分享</div>
       <!-- 数量与体积由脚本按真实目录统计填 -->
-      <div class="s" data-slot="share-summary">2 个文件夹 · 3 个视频</div>
+      <div class="s" data-slot="share-summary"></div>
     </div>
     <button class="btn-save" data-action="save-all">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">

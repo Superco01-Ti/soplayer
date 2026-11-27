@@ -12,15 +12,37 @@
     root.setAttribute('data-state', s);
   }
 
-  /* ---------- 顶栏标题：当前目录名，或分享标题 ---------- */
+  /* ---------- 顶栏标题：当前目录名；根目录用分享根名 ----------
+   * 设计稿原有写死的「谷雨 2026 全 30 集…」是底稿 ——
+   * 真机没有 mock 运行时会原样露出，已清空为槽位，这里按真实数据填。
+   */
   function paintTitle() {
-    var tt = B.q('.share-title-card .tt');
+    var tt = B.q('[data-slot="share-title"]');
     if (!tt) return;
     var last = crumbPath[crumbPath.length - 1];
-    if (last && last[0] !== '0') {
-      tt.textContent = last[1];
+    /* 根目录（fid=0）时用分享根名，子目录用当前目录名 */
+    tt.textContent = (last && last[1]) || '';
+  }
+
+  /* 文件数 / 总大小：从真实条目统计，不用设计稿假值 */
+  function paintMeta(items) {
+    var el = B.q('[data-slot="share-meta"]');
+    if (!el) return;
+    el.innerHTML = '';
+    var list = items || [];
+    var n = document.createElement('span');
+    n.textContent = list.length + ' 个文件';
+    el.appendChild(n);
+    var size = B.fmtFileSize(list.reduce(function (sum, x) { return sum + (x.sizeBytes || 0); }, 0));
+    if (size) {
+      var sep = document.createElement('span');
+      sep.className = 'sep';
+      sep.textContent = '·';
+      var sz = document.createElement('span');
+      sz.textContent = size;
+      el.appendChild(sep);
+      el.appendChild(sz);
     }
-    /* 根目录时保持分享标题（原生已经填过，不覆盖） */
   }
 
   /* ---------- 底部统计 ---------- */
@@ -168,6 +190,7 @@
       crumbPath = d.crumbs.map(function (c) { return [c.fid, c.name]; });
     }
     paintTitle();
+    paintMeta(d.items);
     paintSummary(d.items);
     renderList(d);
   };
@@ -178,7 +201,7 @@
     try { d = JSON.parse(json); } catch (e) { return; }
     if (d && d.ok) {
       setState('saved');
-      var banner = B.q('.saved-banner span');
+      var banner = B.q('[data-slot="saved-banner-text"]');
       if (banner && d.target && d.target.name) {
         banner.textContent = '\u5df2\u8f6c\u5b58\u5230\u300c' + d.target.name + '\u300d\uff0c\u53ef\u4ee5\u5728\u7f51\u76d8\u91cc\u76f4\u63a5\u64ad\u653e\u4e86';
       }

@@ -1,42 +1,4 @@
 {
-  "save": {
-    "entry": {
-      "name": "伟大的长征 2026 全60集 4K 珍藏版",
-      "sizeLabel": "128.5 GB",
-      "origin": "来自夸克云搜索"
-    },
-    "target": {
-      "name": "我的网盘",
-      "path": "我的网盘",
-      "fid": "0",
-      "href": "drive-files.html?src=quark&fid=0"
-    },
-    "saved": {
-      "name": "我的网盘",
-      "path": "我的网盘",
-      "href": "drive-files.html?src=quark&fid=0"
-    },
-    "failReason": "分享已失效，或这个资源不允许转存"
-  },
-  "share": {
-    "sharer": {
-      "avatar": "影",
-      "name": "影视收藏家",
-      "timeLabel": "分享于 3 天前"
-    },
-    "title": "谷雨 2026 全 30 集 4K HDR 内封中字",
-    "fileCount": 62,
-    "sizeLabel": "218 GB",
-    "savable": true,
-    "savedBanner": "已转存到「我的网盘」，可以在网盘里直接播放了",
-    "root": {
-      "name": "分享根目录",
-      "path": "分享内容",
-      "fid": "0"
-    },
-    "folderCount": 2,
-    "videoCount": 3
-  },
   "work": {
     "menuTitle": "伟大的长征",
     "menuSub": "当前识别：TMDB 220850 · 2 个资源",

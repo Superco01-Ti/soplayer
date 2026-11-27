@@ -121,7 +121,7 @@
       setState('done');
     } else {
       /* 失败：显示真实原因，切失败态 */
-      var reason = B.q('.failed-view .s');
+      var reason = B.q('[data-slot="fail-reason"]');
       if (reason) reason.textContent = (d && d.error) || '\u8f6c\u5b58\u5931\u8d25\uff0c\u8bf7\u91cd\u8bd5';
       setState('failed');
     }
@@ -148,9 +148,9 @@
       target = sc.target || null;
       if (sc.hasPending) {
         hasPending = true;
-        var tEl = B.q('.txt .t');
+        var tEl = B.q('[data-slot="entry-name"]');
         if (tEl) tEl.textContent = sc.entryName;
-        var sEl = B.q('.txt .s');
+        var sEl = B.q('[data-slot="entry-sub"]');
         if (sEl) {
           var sizeTxt = B.fmtFileSize(sc.sizeBytes);
           sEl.textContent = (sizeTxt ? sizeTxt + ' \u00b7 ' : '') + (sc.originLabel || '');

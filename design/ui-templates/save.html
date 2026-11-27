@@ -292,9 +292,14 @@
               <path d="M6.5 18a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17 9.5a3.5 3.5 0 0 1 .5 6.96"/>
             </svg>
           </div>
+          <!--
+            条目名/大小/来源由脚本按真实待转存上下文填。
+            原设计稿写死「伟大的长征 / 128.5 GB / 来自夸克云搜索」，
+            真机没有 mock 运行时会原样露出 —— 已清空为槽位。
+          -->
           <div class="txt">
-            <div class="t" data-mock-text="save.entry.name">伟大的长征 2026 全60集 4K 珍藏版</div>
-            <div class="s"><span data-mock-text="save.entry.sizeLabel">128.5 GB</span> · <span data-mock-text="save.entry.origin">来自夸克云搜索</span></div>
+            <div class="t" data-slot="entry-name"></div>
+            <div class="s" data-slot="entry-sub"></div>
           </div>
         </div>
       </div>
@@ -305,9 +310,7 @@
         真实网盘里没有「影视」这个目录，那是底稿。
         初始只留根目录一项，进子目录后脚本追加。
       -->
-      <nav class="crumbs" data-slot="crumbs">
-        <a class="crumb-lbl" href="#" data-fid="0" data-mock-text="save.target.name">我的网盘</a>
-      </nav>
+      <nav class="crumbs" data-slot="crumbs"></nav>
 
       <!-- 只列文件夹（后端 FolderPickerSheet 的规则） -->
       <!-- 只列文件夹（后端 FolderPickerSheet 的规则）；内容由脚本按真实目录填充 -->
@@ -321,9 +324,8 @@
             目标文件夹可点：跳到网盘里那个目录，用户能先看看存进去会是什么样。
             href 跟数据走（mock 的 save.target.href），真实值由桥接按用户选的目录填。
           -->
-          <a class="v target-link" data-mock-attr="href: save.target.href"
-             href="drive-files.html?src=quark&amp;fid=0">
-            <span data-mock-text="save.target.path">我的网盘</span>
+          <a class="v target-link" href="drive-files.html?src=quark&amp;fid=0">
+            <span></span>
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                  stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <path d="m9 6 6 6-6 6"/>
@@ -356,9 +358,7 @@
       <div class="t">转存完成</div>
       <div class="s">已存到
         <!-- 完成后也能点进去看：跳到刚存的那个目录 -->
-        <a class="saved-link" data-mock-attr="href: save.saved.href"
-           href="drive-files.html?src=quark&amp;fid=0"
-           data-mock-text="save.saved.path">我的网盘</a>
+        <a class="saved-link" href="drive-files.html?src=quark&amp;fid=0"></a>
         <br>去网盘播放，或继续搜索</div>
       <div class="done-actions">
         <a class="primary" href="drive-files.html">去播放</a>
@@ -376,7 +376,7 @@
         </svg>
       </div>
       <div class="t">转存失败</div>
-      <div class="s" data-mock-text="save.failReason">分享已失效，或这个资源不允许转存</div>
+      <div class="s" data-slot="fail-reason"></div>
       <div class="done-actions">
         <a class="primary" data-action="retry">重试</a>
         <a class="ghost" href="search.html?state=results">返回</a>

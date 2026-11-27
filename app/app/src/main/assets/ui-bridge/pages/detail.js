@@ -473,12 +473,20 @@
     var startCollapse = 0;
     var dragging = false;
     var maxCollapse = 0;
+    /* 海报原始高度，进入时量一次 —— 不能每次重算 */
+    var heroFullH = hero.offsetHeight || 520;
 
     function computeMax() {
       var screenH = screen.clientHeight || 844;
       /* 海报最低收到 1/3 屏：让出约 2/3 屏给下方信息 */
       var minHero = screenH / 3;
-      return Math.max(0, (hero.offsetHeight || 520) - minHero);
+      /*
+       * 用 heroFullH（原始高度）而不是 hero.offsetHeight（当前高度）。
+       * 早先用后者：上滑收起后当前高度变小 → maxCollapse 跟着变小 →
+       * 下一次下滑时上限被压到 0，海报被强制展开 ——
+       * 用户看到的就是「往下划直接弹回、不听手」。
+       */
+      return Math.max(0, heroFullH - minHero);
     }
 
     function setCollapse(px) {
@@ -497,30 +505,21 @@
       screen.classList.add('collapsing');
     }
 
-    var pendingCollapse = 0;
-    var rafPending = false;
-
-    function flushCollapse() {
-      rafPending = false;
-      if (dragging) setCollapse(pendingCollapse);
-    }
-
     function onMove(e) {
       if (!dragging || e.touches.length !== 1) return;
       var dy = startY - e.touches[0].clientY;
       /* 横向意图优先：不抢海报轮播 */
       var dx = Math.abs(e.touches[0].clientX - startX);
       if (dx > Math.abs(dy)) return;
-      pendingCollapse = Math.max(0, Math.min(maxCollapse, startCollapse + dy));
       /*
-       * rAF 节流：一个刷新帧里 touchmove 可能来好几次，
-       * 每次都写 CSS 变量会造成同一帧内反复 layout（卡顿感）。
-       * 合并成每帧一次，跟手感更稳。
+       * 直接写 CSS 变量，不经过 rAF 中转。
+       *
+       * 早先手动 rAF 节流：touchmove 若落在 rAF 回调之后，
+       * 要再多等一整帧才更新，连续下来就是「隔帧跳」——
+       * 正是滑动掉帧的来源。浏览器本来就会把同一帧里的多次
+       * 样式写入合并成一次 layout，不需要我们手动节流。
        */
-      if (!rafPending) {
-        rafPending = true;
-        requestAnimationFrame(flushCollapse);
-      }
+      setCollapse(Math.max(0, Math.min(maxCollapse, startCollapse + dy)));
       if (Math.abs(dy) > 4 && e.cancelable) e.preventDefault();
     }
 
@@ -538,11 +537,6 @@
        * 用 rAF 延后一帧再恢复过渡：那一帧里高度已按当前值落定，
        * 之后即使还有微小补间也是从正确位置出发，不再闪跳。
        */
-      /* 先把还没落到 DOM 的最后一帧写进去，别丢手速 */
-      if (rafPending) {
-        rafPending = false;
-        setCollapse(pendingCollapse);
-      }
       var current = parseFloat(screen.style.getPropertyValue('--hero-collapse')) || 0;
       setCollapse(current);
       void hero.offsetHeight; /* 强制同步布局，锁定起点 */

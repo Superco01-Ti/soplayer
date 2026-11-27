@@ -72,6 +72,66 @@ class DevMode(context: Context) {
 
         fun logFile(context: Context): File =
             File(context.filesDir, "devmode/app.log")
+
+        /**
+         * 进程启动时恢复调试开关的**副作用**。
+         *
+         * ## 为什么不恢复 prefs 就够了（真机缺口）
+         *
+         * `persistLogs` 存的是布尔值，但「真的写文件」要靠
+         * [DevLog.setPersistFile] 注入文件路径。那个调用原来只在
+         * 点开关那一刻发生 —— 进程重启后没人再调，于是：
+         *
+         * - prefs 里 `persist_logs=true`、页面 checkbox 也回显 true
+         * - 但日志根本没往文件里写（副作用丢了）
+         *
+         * 开关「存住了却没生效」，比存不住更隐蔽。启动时补一次即可。
+         */
+        fun restore(context: Context) {
+            val dev = DevMode(context)
+            DevLog.setPersistFile(if (dev.persistLogs) logFile(context) else null)
+        }
+
+        /**
+         * 写一个调试开关（权威分派，唯一的写口径）。
+         *
+         * ## 为什么收在一处
+         *
+         * 写开关有两个入口：HTTP 调试接口 [DevHandlers.setConfig] 和
+         * 页面 JS bridge（WebData）。分派逻辑（尤其互斥和日志落盘副作用）
+         * 要是写两份，早晚会分叉 —— 页面上开的和接口里读的对不上。
+         *
+         * 两个入口都调这里，规则只留一份。
+         *
+         * @return true 表示键认识并写入；false 表示未知键
+         */
+        fun applySwitch(context: Context, key: String, enabled: Boolean): Boolean {
+            val dev = DevMode(context)
+            when (key) {
+                "devMode" -> {
+                    dev.enabled = enabled
+                    /* 总开关关掉时，日志落盘也一起关 —— 不留后台写文件 */
+                    if (!enabled && dev.persistLogs) {
+                        dev.persistLogs = false
+                        DevLog.setPersistFile(null)
+                    }
+                }
+                "persistLogs" -> {
+                    dev.persistLogs = enabled
+                    DevLog.setPersistFile(if (enabled) DevMode.logFile(context) else null)
+                }
+                "forceFullSync" -> {
+                    dev.forceFullSync = enabled
+                    if (enabled) dev.forceIncremental = false
+                }
+                "forceIncremental" -> {
+                    dev.forceIncremental = enabled
+                    if (enabled) dev.forceFullSync = false
+                }
+                else -> return false
+            }
+            return true
+        }
     }
 }
 

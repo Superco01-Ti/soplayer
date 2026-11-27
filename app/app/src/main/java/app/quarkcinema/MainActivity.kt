@@ -91,6 +91,16 @@ class MainActivity : ComponentActivity() {
         SyncTrace.attach(this)
 
         /*
+         * 恢复开发者模式调试开关的副作用。
+         *
+         * `persist_logs` 存的是布尔值，但真正写文件要靠
+         * DevLog.setPersistFile 注入路径 —— 那个调用只在点开关那一刻发生。
+         * 不在这里补一次的话，重启后开关回显 true，日志却没落盘
+         * （存住了但没生效，比存不住更隐蔽）。
+         */
+        DevMode.restore(this)
+
+        /*
          * 开启免编译调参通道（仅 debug）。
          *
          *   adb shell am broadcast -a app.qc.config --es k subtitleScale --ef v 1.4

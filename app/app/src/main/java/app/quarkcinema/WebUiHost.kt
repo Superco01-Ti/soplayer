@@ -232,7 +232,7 @@ fun WebUiHost(
             onSettings = { data?.settings() ?: "{}" },
             onClearCache = { runCatching { PlayCache.clear(appCtx) }.getOrDefault(0L) },
             onDev = { data?.dev() ?: "{}" },
-            onSetDevMode = { enabled -> data?.setDevMode(enabled) ?: "{}" },
+            onSetDevSwitch = { key, enabled -> data?.setDevSwitch(key, enabled) ?: "{}" },
             onCrumbs = { data?.crumbs() ?: "{}" },
             onSaveContext = { data?.saveContext() ?: "{}" },
             onSaveFoldersRequest = { fid ->
@@ -540,7 +540,7 @@ class WebBridge(
     private val onSettings: () -> String = { "{}" },
     private val onClearCache: () -> Long = { 0L },
     private val onDev: () -> String = { "{}" },
-    private val onSetDevMode: (Boolean) -> String = { "{}" },
+    private val onSetDevSwitch: (String, Boolean) -> String = { _, _ -> "{}" },
     private val onCrumbs: () -> String = { "{}" },
     private val onSaveContext: () -> String = { "{}" },
     private val onSaveFoldersRequest: (String) -> Unit = {},
@@ -656,9 +656,9 @@ class WebBridge(
     @JavascriptInterface
     fun dev(): String = onDev()
 
-    /** 开发者模式总开关：写进 prefs，页面重载后仍在。 */
+    /** 开发者模式开关（含三个调试开关）：写进 prefs，页面重载后仍在。 */
     @JavascriptInterface
-    fun setDevMode(enabled: Boolean): String = onSetDevMode(enabled)
+    fun setDevSwitch(key: String, enabled: Boolean): String = onSetDevSwitch(key, enabled)
 
     @JavascriptInterface
     fun crumbs(): String = onCrumbs()

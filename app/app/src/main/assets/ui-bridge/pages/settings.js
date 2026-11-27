@@ -368,36 +368,53 @@
   if (badge) badge.textContent = sn.devMode ? '\u8fd0\u884c\u4e2d' : '\u672a\u5f00\u542f';
 
   /*
-   * 开发者模式开关（真机 bug 修复）
+   * 开发者模式的四个开关（真机 bug 修复）
    *
-   * 设计稿 dev.html 是纯 CSS 驱动：`[data-state="off"] :has(#dev-en:checked)`
-   * 决定工作区显隐。所以点开关只是改 DOM 里 checkbox 的 checked，
-   * 从不通知原生 —— 看着开了，返回主界面 WebView 重载 dev.html，
-   * checkbox 回到未选中、data-state 回 off，用户以为「自动关闭」。
+   * 设计稿 dev.html 全是纯 CSS 驱动：`:has(#xxx:checked)` 决定显隐。
+   * 点开关只是改 DOM 里 checkbox 的 checked，从不通知原生 ——
+   * 看着开了，返回主界面 WebView 重载 dev.html，checkbox 回到未选中，
+   * 用户以为「开了又自动关、状态存不住」。
    *
    * 这里把 checkbox 和 prefs 双向接上：
-   * · 进页面时按真实 devMode 初始化 checked（不是留设计稿的未选中）
-   * · change 时写 prefs，成功后同步 badge / data-state
+   * · 进页面按真实快照初始化 checked（不留设计稿的假状态）
+   * · change 写 prefs，成功后用回读值同步（含互斥结果）
+   * · 写失败回滚 UI，不让界面显示没落盘的假状态
    */
-  var devEn = document.getElementById('dev-en');
-  if (devEn) {
-    devEn.checked = !!sn.devMode;
-    if (!devEn.dataset.bound) {
-      devEn.dataset.bound = '1';
-      devEn.addEventListener('change', function () {
-        var want = !!devEn.checked;
+  function bindDevSwitch(id, key, initial, afterChange) {
+    var el = document.getElementById(id);
+    if (!el) return null;
+    el.checked = !!initial;
+    if (!el.dataset.bound) {
+      el.dataset.bound = '1';
+      el.addEventListener('change', function () {
+        var want = !!el.checked;
         try {
-          var r = JSON.parse(AndroidBridge.setDevMode(want));
+          var r = JSON.parse(AndroidBridge.setDevSwitch(key, want));
           if (!r || !r.ok) throw new Error((r && r.error) || '\u4fdd\u5b58\u5931\u8d25');
-          if (badge) badge.textContent = want ? '\u8fd0\u884c\u4e2d' : '\u672a\u5f00\u542f';
-          document.documentElement.setAttribute('data-state', want ? 'status' : 'off');
+          /* 用回读值同步：强制全量/增量互斥后，另一个开关要跟着回退 */
+          el.checked = !!r[key];
+          if (afterChange) afterChange(want, r);
         } catch (e) {
-          /* 写失败就回滚 UI，别让界面显示一个没落盘的假状态 */
-          devEn.checked = !want;
+          el.checked = !want;
         }
       });
     }
+    return el;
   }
+
+  bindDevSwitch('dev-en', 'devMode', sn.devMode, function (want) {
+    if (badge) badge.textContent = want ? '\u8fd0\u884c\u4e2d' : '\u672a\u5f00\u542f';
+    document.documentElement.setAttribute('data-state', want ? 'status' : 'off');
+  });
+  bindDevSwitch('log-disk', 'persistLogs', sn.persistLogs);
+  bindDevSwitch('sync-full', 'forceFullSync', sn.forceFull, function (want, r) {
+    var inc = document.getElementById('sync-inc');
+    if (inc && r.forceIncremental !== undefined) inc.checked = !!r.forceIncremental;
+  });
+  bindDevSwitch('sync-inc', 'forceIncremental', sn.forceIncremental, function (want, r) {
+    var full = document.getElementById('sync-full');
+    if (full && r.forceFullSync !== undefined) full.checked = !!r.forceFullSync;
+  });
 
   var spDev = B.query();
   var reqState = spDev.get('state');

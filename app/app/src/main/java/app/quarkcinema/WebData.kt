@@ -664,33 +664,40 @@ class WebData(
     }.getOrElse { err(it) }
 
     /**
-     * 开发者模式总开关（写）。
+     * 开发者模式开关（写，通用）。
      *
      * ## 为什么必须有这条写通道（真机 bug）
      *
-     * 设计稿 dev.html 用纯 CSS `:has(#dev-en:checked)` 切换界面 ——
+     * 设计稿 dev.html 用纯 CSS `:has(#xxx:checked)` 切换界面 ——
      * 点开关只是改了 DOM 里 checkbox 的 checked，从不通知原生。
      * 于是用户看着「开了」，返回主界面 WebView 重载 dev.html，
-     * checkbox 回到未选中、`data-state` 回到 off —— 表现为
-     * 「开了又自动关、状态存不住」。
+     * checkbox 回到未选中 —— 表现为「开了又自动关、状态存不住」。
      *
      * `DevHandlers.setConfig` 虽有写能力，但那是给 HTTP 调试接口用的，
-     * 页面侧拿不到。这里补一条 JS → AndroidBridge → prefs 的写通道，
-     * 让开关真的落盘（`dev_mode.xml`）。
+     * 页面侧拿不到。这里补一条 JS → AndroidBridge → prefs 的写通道。
      *
-     * 关掉时把日志落盘也一起关掉，避免「开发者模式关了但还在写文件」。
+     * ## 写口径只有一份
+     *
+     * 具体每个键怎么落盘（强制全量/增量互斥、关总开关时停日志落盘）
+     * 全在 [DevMode.applySwitch]，和 HTTP 接口共用 ——
+     * 这里只负责「把页面传来的 key 转给权威分派 + 回读最新快照」。
+     *
+     * @param key devMode / persistLogs / forceFullSync / forceIncremental
      */
-    fun setDevMode(enabled: Boolean): String = runCatching {
+    fun setDevSwitch(key: String, enabled: Boolean): String = runCatching {
         val ctx: android.content.Context = viewModel.getApplication()
-        val dev = DevMode(ctx)
-        dev.enabled = enabled
-        if (!enabled && dev.persistLogs) {
-            dev.persistLogs = false
-            DevLog.setPersistFile(null)
+        if (!DevMode.applySwitch(ctx, key, enabled)) {
+            return JSONObject().put("ok", false).put("error", "未知配置项 $key").toString()
         }
+        /* 回读最新值，让页面能确认互斥后的真实状态 */
+        val dev = DevMode(ctx)
         JSONObject().apply {
             put("ok", true)
+            put("updated", key)
             put("devMode", dev.enabled)
+            put("persistLogs", dev.persistLogs)
+            put("forceFullSync", dev.forceFullSync)
+            put("forceIncremental", dev.forceIncremental)
         }.toString()
     }.getOrElse { err(it) }
 

@@ -198,24 +198,20 @@ class DevHandlers(
     }
 
     override fun setConfig(key: String, value: String): JSONObject {
-        val dev = DevMode(context)
         val bool = value.equals("true", true) || value == "1"
-        when (key) {
-            "devMode" -> dev.enabled = bool
-            "persistLogs" -> {
-                dev.persistLogs = bool
-                DevLog.setPersistFile(if (bool) DevMode.logFile(context) else null)
+        /*
+         * 调试开关的写口径只有一份（[DevMode.applySwitch]）——
+         * HTTP 接口和页面 JS bridge 都走它，避免规则分叉。
+         *
+         * `autoCleanArchive` 属于 ArchiveConfig 不属于 DevMode，留在这里。
+         */
+        val known = DevMode.applySwitch(context, key, bool)
+        if (!known) {
+            if (key == "autoCleanArchive") {
+                ArchiveConfig(context).autoCleanOnStart = bool
+            } else {
+                return JSONObject().put("ok", false).put("error", "未知配置项 $key")
             }
-            "forceFullSync" -> {
-                dev.forceFullSync = bool
-                if (bool) dev.forceIncremental = false
-            }
-            "forceIncremental" -> {
-                dev.forceIncremental = bool
-                if (bool) dev.forceFullSync = false
-            }
-            "autoCleanArchive" -> ArchiveConfig(context).autoCleanOnStart = bool
-            else -> return JSONObject().put("ok", false).put("error", "未知配置项 $key")
         }
         return config().put("updated", key).put("value", bool)
     }

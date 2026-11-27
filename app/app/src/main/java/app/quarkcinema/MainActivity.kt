@@ -1139,6 +1139,51 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                         }
                     },
                     /*
+                     * 批量转存分享里的多个条目（搜索结果转存页多选后提交）。
+                     *
+                     * entriesJson 带条目详情（fid/fidToken/name/size/isDir）——
+                     * 这些来自前端浏览过的各级目录，不必在这里反查（
+                     * 子目录条目根本不在根 listing 里）。
+                     */
+                    onSaveShareEntriesRequest = { shareUrl, entriesJson, toPdirFid, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val json = try {
+                                val cookie = store.cookie
+                                if (cookie.isBlank()) throw IllegalStateException("请先登录夸克网盘")
+                                val arr = org.json.JSONArray(entriesJson)
+                                val entries = (0 until arr.length()).mapNotNull { i ->
+                                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                                    val fid = o.optString("fid", "")
+                                    if (fid.isBlank()) return@mapNotNull null
+                                    DriveEntry(
+                                        fid = fid,
+                                        fidToken = o.optString("fidToken", ""),
+                                        name = o.optString("name", ""),
+                                        size = o.optLong("size", 0L),
+                                        isDir = o.optBoolean("isDir", false),
+                                    )
+                                }
+                                if (entries.isEmpty()) throw IllegalStateException("没有要转存的条目")
+                                val listing = viewModel.cachedShare(shareUrl)
+                                    ?: quark.resolveShare(cookie, shareUrl).also {
+                                        viewModel.putShare(shareUrl, it, it.stoken)
+                                    }
+                                val targetFid = toPdirFid.ifBlank { viewModel.saveTargetFid }
+                                val saved = quark.saveToDriveBatch(
+                                    cookie = cookie,
+                                    listing = listing,
+                                    entries = entries,
+                                    toPdirFid = targetFid,
+                                )
+                                viewModel.markSaved(saved)
+                                webData.saveResult(saved, targetFid, viewModel.saveTargetName)
+                            } catch (e: Exception) {
+                                webData.saveError(e.message ?: "转存失败")
+                            }
+                            deliver(json)
+                        }
+                    },
+                    /*
                      * 重命名。
                      *
                      * 只有夸克支持 —— 外部源（WebDAV/SMB）的 fid 是路径，

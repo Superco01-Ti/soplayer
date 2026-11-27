@@ -494,6 +494,15 @@ class WebData(
                 put("entryName", p.entryName)
                 put("sizeBytes", p.sizeBytes)
                 put("originLabel", p.originLabel)
+                /*
+                 * 分享链接是转存的命根子：没有它就没法逐级浏览、
+                 * 也没法转存。搜索结果里个别条目是无效的（上游给的
+                 * 链接打不开），前端据此显示明确提示，不让用户
+                 * 对着一个永远转不了的面板干瞪眼。
+                 */
+                put("shareUrl", p.shareUrl)
+                put("sourceFid", p.sourceFid)
+                put("valid", p.shareUrl.isNotBlank())
             }
             /*
              * 当前选中的目标目录。
@@ -593,6 +602,13 @@ class WebData(
             listing.entries.forEach { e ->
                 arr.put(JSONObject().apply {
                     put("fid", e.fid)
+                    /*
+                     * 转存凭证：多选框选中的条目要带着 fidToken 提交给
+                     * saveShareEntries —— 缺它夸克会报「token校验异常」。
+                     * 旧版只传 fid，单选走 onSaveShareEntry 时由原生
+                     * 从 listing 反查所以没暴露；批量提交必须前端带上。
+                     */
+                    put("fidToken", e.fidToken)
                     put("name", e.name)
                     put("isDir", e.isDir)
                     put("isVideo", e.isVideo)

@@ -139,6 +139,245 @@
     });
   }
 
+  /* ============================================================
+     pick 态：浏览分享资源 + 多选（夸克原生能力）
+
+     逐级打开、逐级返回、目录内容缓存 —— 和夸克网盘里一致。
+     勾选跨目录保留（selected 是全局 map），最后一次性批量转存。
+     ============================================================ */
+  var shareUrl = '';
+  var pickStack = [];              /* [[fid, name], …]，分享内路径 */
+  var dirCache = {};               /* fid -> items，浏览过的目录缓存 */
+  var selected = {};               /* fid -> {fid,fidToken,name,size,isDir} */
+
+  function renderPickNav() {
+    var box = B.q('[data-slot="pick-crumbs"]');
+    var up = B.q('.pick-nav .up');
+    if (up) up.disabled = pickStack.length === 0;
+    if (!box) return;
+    box.innerHTML = '';
+    var nodes = [['0', '\u5171\u4eab\u6839\u76ee\u5f55']].concat(pickStack);
+    nodes.forEach(function (node, i) {
+      if (i > 0) {
+        var sep = document.createElement('span');
+        sep.className = 'sep';
+        sep.textContent = '›';
+        box.appendChild(sep);
+      }
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = node[1] || '\u672a\u547d\u540d';
+      if (i === nodes.length - 1) b.className = 'cur';
+      /* 点任意一级回退到那一层（用缓存，不重拉） */
+      b.addEventListener('click', (function (level) {
+        return function () {
+          pickStack = pickStack.slice(0, level);
+          var fid = level === 0 ? '0' : pickStack[level - 1][0];
+          showDir(fid);
+        };
+      })(i));
+      box.appendChild(b);
+    });
+  }
+
+  function renderPickList(items) {
+    var host = B.q('[data-slot="pick-list"]');
+    if (!host) return;
+    host.innerHTML = '';
+    if (!items || !items.length) {
+      var em = document.createElement('div');
+      em.className = 'pick-empty';
+      em.textContent = '\u8fd9\u4e2a\u76ee\u5f55\u662f\u7a7a\u7684';
+      host.appendChild(em);
+      return;
+    }
+    var groups = [
+      { key: 'isDir', label: '\u6587\u4ef6\u5939', list: items.filter(function (x) { return x.isDir; }) },
+      { key: 'isVideo', label: '\u89c6\u9891', list: items.filter(function (x) { return !x.isDir && x.isVideo; }) },
+      { key: 'other', label: '\u5176\u4ed6\u6587\u4ef6', list: items.filter(function (x) { return !x.isDir && !x.isVideo; }) },
+    ];
+    groups.forEach(function (g) {
+      if (!g.list.length) return;
+      var gh = document.createElement('div');
+      gh.className = 'pick-grp';
+      gh.textContent = g.label + ' \u00b7 ' + g.list.length;
+      host.appendChild(gh);
+      g.list.forEach(function (it) {
+        var row = document.createElement('div');
+        row.className = 'pick-row' + (selected[it.fid] ? ' on' : '');
+        var savable = it.isDir || it.isVideo;
+        row.innerHTML =
+          '<span class="chk"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg></span>' +
+          '<span class="ico"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
+          (it.isDir
+            ? '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'
+            : '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/>') +
+          '</svg></span>' +
+          '<span class="body"><span class="nm"></span><span class="meta"></span></span>' +
+          (it.isDir
+            ? '<svg class="arrow" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>'
+            : '');
+        B.q('.nm', row).textContent = it.name;
+        B.q('.meta', row).textContent = it.isDir
+          ? ((it.itemCount > 0 ? it.itemCount : 0) + ' \u4e2a\u6587\u4ef6')
+          : (B.fmtFileSize(it.sizeBytes) || '\u6587\u4ef6');
+        if (!savable) {
+          /* 非视频文件不可转存，整行灰掉 */
+          row.style.opacity = '.55';
+          B.q('.chk', row).style.visibility = 'hidden';
+        }
+        /* 点勾选框：切换选中（ folders / videos 才可） */
+        B.q('.chk', row).addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          if (!savable) return;
+          if (selected[it.fid]) delete selected[it.fid];
+          else selected[it.fid] = {
+            fid: it.fid, fidToken: it.fidToken || '', name: it.name,
+            size: it.sizeBytes || 0, isDir: !!it.isDir,
+          };
+          row.classList.toggle('on', !!selected[it.fid]);
+          refreshPickBar();
+        });
+        /* 点文件夹主体：进入下一级 */
+        if (it.isDir) {
+          row.addEventListener('click', function (ev) {
+            ev.preventDefault();
+            pickStack.push([it.fid, it.name]);
+            showDir(it.fid);
+          });
+        }
+        host.appendChild(row);
+      });
+    });
+  }
+
+  function refreshPickBar() {
+    var n = Object.keys(selected).length;
+    var next = B.q('[data-action="pick-next"]');
+    if (next) {
+      next.disabled = n === 0;
+      next.textContent = '\u4e0b\u4e00\u6b65 \u00b7 \u5df2\u9009 ' + n + ' \u9879';
+    }
+  }
+
+  /* 展示某个目录：命中缓存就秒显，否则拉（缓存态，返回不重拉） */
+  function showDir(fid) {
+    renderPickNav();
+    if (dirCache[fid]) {
+      renderPickList(dirCache[fid]);
+      return;
+    }
+    var host = B.q('[data-slot="pick-list"]');
+    if (host) {
+      host.innerHTML = '';
+      var loading = document.createElement('div');
+      loading.className = 'pick-empty';
+      loading.textContent = '\u6b63\u5728\u8bfb\u53d6\u76ee\u5f55\u2026';
+      host.appendChild(loading);
+    }
+    try { AndroidBridge.listShare(shareUrl, fid || '0'); } catch (e) {}
+  }
+
+  /* 原生回调：分享目录内容（和 share-files 同一个 bridge） */
+  window.__onShareListing = function (json) {
+    var d;
+    try { d = JSON.parse(json); } catch (e) { return; }
+    if (!d || !d.ok) {
+      var host = B.q('[data-slot="pick-list"]');
+      if (host) {
+        host.innerHTML = '';
+        var em = document.createElement('div');
+        em.className = 'pick-empty';
+        em.textContent = (d && d.error) || '\u8bfb\u53d6\u76ee\u5f55\u5931\u8d25';
+        host.appendChild(em);
+      }
+      return;
+    }
+    dirCache[d.fid || '0'] = d.items || [];
+    renderPickList(dirCache[d.fid || '0']);
+  };
+
+  /* 把选中项提交为批量转存：先切 saving，结果由 __onSaveResult 接管 */
+  function submitSelected(entries, allFolders) {
+    if (!entries.length) return;
+    setState('saving');
+    try {
+      AndroidBridge.saveShareEntries(
+        shareUrl,
+        JSON.stringify(entries),
+        curFid || '0',   /* 当前选中的目标文件夹（browse 态点选后更新） */
+      );
+    } catch (e) {
+      setState('pick');
+    }
+  }
+
+  function bindPickActions() {
+    /* 上一级 */
+    var up = B.q('.pick-nav .up');
+    if (up) up.addEventListener('click', function () {
+      if (!pickStack.length) return;
+      pickStack.pop();
+      var fid = pickStack.length ? pickStack[pickStack.length - 1][0] : '0';
+      showDir(fid);
+    });
+
+    /* 转存整个分享：把缓存里所有可转存条目都选上（跨目录） */
+    var allBtn = B.q('[data-action="pick-all"]');
+    if (allBtn) allBtn.addEventListener('click', function () {
+      var all = [];
+      Object.keys(dirCache).forEach(function (fid) {
+        (dirCache[fid] || []).forEach(function (it) {
+          if (it.isDir || it.isVideo) {
+            all.push({
+              fid: it.fid, fidToken: it.fidToken || '', name: it.name,
+              size: it.sizeBytes || 0, isDir: !!it.isDir,
+            });
+          }
+        });
+      });
+      if (!all.length) {
+        var host = B.q('[data-slot="pick-list"]');
+        if (host) host.setAttribute('data-hint', '\u8fd9\u4e2a\u5206\u4eab\u91cc\u6ca1\u6709\u53ef\u8f6c\u5b58\u7684\u5185\u5bb9');
+        return;
+      }
+      submitSelected(all, true);
+    });
+
+    /* 下一步：把选中项带进 browse 态选目标文件夹 */
+    var next = B.q('[data-action="pick-next"]');
+    if (next) next.addEventListener('click', function () {
+      var ids = Object.keys(selected);
+      if (!ids.length) return;
+      /* 选中项已存在 selected 里；browse 态的「转存」按钮改走批量 */
+      setState('browse');
+      var go = B.q('.confirm .go');
+      if (go) go.textContent = '\u8f6c\u5b58 ' + ids.length + ' \u9879\u5230\u8fd9\u4e2a\u6587\u4ef6\u5939';
+    });
+  }
+
+  /* browse 态「转存」按钮：有分享来源就批量转存选中项，否则走原 doSave */
+  function bindBrowseSave() {
+    var goBtn = B.q('.confirm .go');
+    if (!goBtn) return;
+    goBtn.removeAttribute('href');
+    goBtn.style.cursor = 'pointer';
+    goBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      if (goBtn.getAttribute('data-busy') === '1') return;
+      goBtn.setAttribute('data-busy', '1');
+      setState('saving');
+      var ids = Object.keys(selected);
+      if (shareUrl && ids.length) {
+        var entries = ids.map(function (k) { return selected[k]; });
+        submitSelected(entries, false);
+      } else {
+        try { AndroidBridge.doSave(); }
+        catch (e) { goBtn.removeAttribute('data-busy'); setState('browse'); }
+      }
+    });
+  }
+
   /* ---------- 入口 ---------- */
   var hasPending = false;
   var target = null;
@@ -148,6 +387,7 @@
       target = sc.target || null;
       if (sc.hasPending) {
         hasPending = true;
+        shareUrl = sc.shareUrl || '';
         var tEl = B.q('[data-slot="entry-name"]');
         if (tEl) tEl.textContent = sc.entryName;
         var sEl = B.q('[data-slot="entry-sub"]');
@@ -155,6 +395,8 @@
           var sizeTxt = B.fmtFileSize(sc.sizeBytes);
           sEl.textContent = (sizeTxt ? sizeTxt + ' \u00b7 ' : '') + (sc.originLabel || '');
         }
+        var pickName = B.q('[data-slot="pick-share-name"]');
+        if (pickName) pickName.textContent = sc.entryName;
       }
     }
   } catch (e) {}
@@ -164,6 +406,23 @@
     B.cleanFakes();
     return;
   }
+
+  /*
+   * 搜索结果转存：必须带有效分享链接才能逐级浏览。
+   * 个别上游结果是无效的（shareUrl 空 / 打不开）—— 明确提示，
+   * 不让用户对着一个永远转不了的面板干瞪眼。
+   */
+  if (!shareUrl) {
+    setState('invalid');
+    B.cleanFakes();
+    return;
+  }
+
+  /* 有分享链接 → 进入 pick 态，浏览分享根目录 */
+  setState('pick');
+  refreshPickBar();
+  showDir('0');
+  bindPickActions();
 
   /* 目标路径先用原生给的当前值，再拉目录（目录回调会按实际点击更新） */
   if (target) {
@@ -175,24 +434,8 @@
   }
   paintCrumbs();
 
-  /* 「转存到当前文件夹」→ 真转存 */
-  var goBtn = B.q('.confirm .go');
-  if (goBtn) {
-    goBtn.removeAttribute('href');
-    goBtn.style.cursor = 'pointer';
-    goBtn.addEventListener('click', function (ev) {
-      ev.preventDefault();
-      if (goBtn.getAttribute('data-busy') === '1') return; // 防连点
-      goBtn.setAttribute('data-busy', '1');
-      setState('saving');
-      try {
-        AndroidBridge.doSave();
-      } catch (e) {
-        goBtn.removeAttribute('data-busy');
-        setState('browse');
-      }
-    });
-  }
+  /* 目标文件夹确认：有分享来源走批量转存，否则走原 doSave */
+  bindBrowseSave();
 
   /* 失败态「重试」→ 再转一次 */
   var retryBtn = B.q('.failed-view [data-action="retry"]');

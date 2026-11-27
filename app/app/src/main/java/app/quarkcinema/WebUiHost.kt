@@ -60,6 +60,12 @@ fun WebUiHost(
     /** 转存分享条目：结果交给 deliver（页面 __onSaveResult）。 */
     onSaveShareEntryRequest: (shareUrl: String, fid: String, deliver: (String) -> Unit) -> Unit =
         { _, _, deliver -> deliver("{}") },
+    /**
+     * 批量转存分享里的多个条目（夸克原生 fid_list 数组能力）。
+     * entriesJson 是 [{fid,fidToken,name,size,isDir},…]，结果交给 deliver。
+     */
+    onSaveShareEntriesRequest: (shareUrl: String, entriesJson: String, toPdirFid: String, deliver: (String) -> Unit) -> Unit =
+        { _, _, _, deliver -> deliver("{}") },
     /** 重命名：结果交给 deliver（页面 __onRenameResult）。 */
     onRenameRequest: (fid: String, newName: String, sourceId: String, deliver: (String) -> Unit) -> Unit =
         { _, _, _, deliver -> deliver("{}") },
@@ -290,6 +296,11 @@ fun WebUiHost(
             },
             onSaveShareEntry = { url, fid ->
                 onSaveShareEntryRequest(url, fid) { json -> evalCallback("__onSaveResult", json) }
+            },
+            onSaveShareEntries = { url, entriesJson, toPdirFid ->
+                onSaveShareEntriesRequest(url, entriesJson, toPdirFid) { json ->
+                    evalCallback("__onSaveResult", json)
+                }
             },
             onRename = { fid, name, src ->
                 onRenameRequest(fid, name, src) { json -> evalCallback("__onRenameResult", json) }
@@ -588,6 +599,7 @@ class WebBridge(
     private val onListShare: (String, String) -> Unit = { _, _ -> },
     /** 转存分享条目：异步，结果推给 window.__onSaveResult。 */
     private val onSaveShareEntry: (String, String) -> Unit = { _, _ -> },
+    private val onSaveShareEntries: (String, String, String) -> Unit = { _, _, _ -> },
     /** 重命名：异步，结果推给 window.__onRenameResult。 */
     private val onRename: (String, String, String) -> Unit = { _, _, _ -> },
 
@@ -821,6 +833,17 @@ class WebBridge(
     /** 转存分享里的某个条目。结果推 `window.__onSaveResult`。 */
     @JavascriptInterface
     fun saveShareEntry(shareUrl: String, fid: String) = onSaveShareEntry(shareUrl, fid)
+
+    /**
+     * 批量转存分享里的多个条目。
+     *
+     * @param entriesJson [{fid,fidToken,name,size,isDir},…]
+     * @param toPdirFid 目标网盘文件夹 fid（"0" 是根目录）
+     * 结果推 `window.__onSaveResult`。
+     */
+    @JavascriptInterface
+    fun saveShareEntries(shareUrl: String, entriesJson: String, toPdirFid: String) =
+        onSaveShareEntries(shareUrl, entriesJson, toPdirFid)
 
     /**
      * 重命名文件或文件夹。

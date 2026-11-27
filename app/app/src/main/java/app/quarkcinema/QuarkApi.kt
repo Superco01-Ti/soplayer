@@ -576,21 +576,30 @@ class QuarkApi(
         cookie: String,
         listing: DirListing,
         entry: DriveEntry,
-        /**
-         * 转存到哪个文件夹的 fid。
-         *
-         * `"0"` 是根目录。默认值保持原行为，但 UI 应该让用户选 ——
-         * 默认往根目录丢，转存几次就变成垃圾堆。
-         */
+        toPdirFid: String = "0",
+    ): String = saveToDriveBatch(cookie, listing, listOf(entry), toPdirFid)
+
+    /**
+     * 批量转存（夸克原生能力：`fid_list` 本身是数组）。
+     *
+     * 用户可以在分享目录里多选文件夹/视频，一次提交 —— 磁盘上
+     * 只发一个任务，不搞 N 次循环请求。逐项转存的历史路径
+     * [saveToDrive] 委托到这里，两者行为一致。
+     */
+    suspend fun saveToDriveBatch(
+        cookie: String,
+        listing: DirListing,
+        entries: List<DriveEntry>,
         toPdirFid: String = "0",
     ): String = withContext(Dispatchers.IO) {
+        if (entries.isEmpty()) throw IOException("没有要转存的条目")
         // 1) 转存前快照：目标目录全部 fid
         val before = listAll(cookie, toPdirFid).map { it.fid }.toHashSet()
 
-        // 2) 提交转存任务
+        // 2) 提交转存任务：fid_list 一次放全部
         val body = JSONObject()
-            .put("fid_list", JSONArray().put(entry.fid))
-            .put("fid_token_list", JSONArray().put(entry.fidToken))
+            .put("fid_list", JSONArray().also { arr -> entries.forEach { arr.put(it.fid) } })
+            .put("fid_token_list", JSONArray().also { arr -> entries.forEach { arr.put(it.fidToken) } })
             .put("to_pdir_fid", toPdirFid)
             .put("pwd_id", listing.pwdId)
             .put("stoken", listing.stoken)
@@ -618,12 +627,18 @@ class QuarkApi(
         // 4) 转存后 diff：目标目录里新出现的 fid 就是这次存进去的
         val after = listAll(cookie, toPdirFid)
         val added = after.filter { it.fid !in before }
-        if (added.isNotEmpty()) return@withContext added.first().name
+        if (added.isNotEmpty()) {
+            return@withContext if (added.size == 1) added.first().name else "已转存 ${added.size} 项"
+        }
 
         // 5) 没有新增，但同名条目已在盘里 —— 幂等，算成功
-        if (after.any { it.name == entry.name }) return@withContext entry.name
+        val wantedNames = entries.map { it.name }.toSet()
+        val already = after.filter { it.name in wantedNames }
+        if (already.isNotEmpty()) {
+            return@withContext if (already.size == 1) already.first().name else "已转存 ${already.size} 项"
+        }
 
-        throw IOException("转存完成但没能在目标文件夹里找到「${entry.name}」")
+        throw IOException("转存完成但没能在目标文件夹里找到所选条目")
     }
 
     /**

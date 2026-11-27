@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="teal" data-state="browse">
+<html lang="zh-CN" data-theme="teal" data-state="pick">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="dsh-design" content="app">
-<meta name="dsh-states" content="browse:浏览文件夹, saving:转存中, done:转存完成, failed:转存失败">
+<meta name="dsh-states" content="pick:选择资源, browse:选目标文件夹, saving:转存中, done:转存完成, failed:转存失败, invalid:资源无效">
 <title>转存到网盘 · SoPlayer</title>
 <link rel="stylesheet" href="tokens.css">
 <style>
@@ -162,11 +162,102 @@
 
   /* ---------- 转存中态 ---------- */
   .browse-view {
-    display: flex;
+    display: none;  /* 只在 [data-state=browse] 显示 —— 见下方规则 */
     flex-direction: column;
     flex: 1;
     min-height: 0;
   }
+  [data-state="browse"] .browse-view { display: flex; }
+
+  /* ============================================================
+     pick 态：浏览分享资源 + 多选（夸克原生能力）
+     逐级打开、逐级返回、目录内容缓存 —— 和网盘里的交互一致。
+     ============================================================ */
+  .pick-view {
+    display: none;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+  }
+  [data-state="pick"] .pick-view { display: flex; }
+
+  /* 路径栏：分享内逐级路径，点任意一级返回；右侧是返回上一级 */
+  .pick-nav {
+    display: flex; align-items: center; gap: var(--sp-2);
+    padding: var(--sp-2) var(--gutter);
+    border-bottom: 1px solid var(--divider);
+    flex-shrink: 0;
+  }
+  .pick-nav .up {
+    flex: 0 0 40px; height: 40px;
+    display: flex; align-items: center; justify-content: center;
+    border: none; background: var(--surface); color: var(--text);
+    border-radius: var(--radius-sm); cursor: pointer;
+  }
+  .pick-nav .up[disabled] { opacity: .35; cursor: default; }
+  .pick-crumbs {
+    flex: 1; min-width: 0;
+    display: flex; gap: 4px; align-items: center;
+    overflow-x: auto; white-space: nowrap;
+  }
+  .pick-crumbs button {
+    flex-shrink: 0; border: none; background: none; padding: 6px 4px;
+    font-size: var(--fs-caption); color: var(--text-dim); cursor: pointer;
+    max-width: 120px; overflow: hidden; text-overflow: ellipsis;
+  }
+  .pick-crumbs button.cur { color: var(--accent); font-weight: var(--fw-semibold); }
+  .pick-crumbs .sep { color: var(--text-dim); flex-shrink: 0; }
+
+  /* 目录/文件行：左侧勾选框 + 主体（点主体进目录/查看） */
+  .pick-list { flex: 1; overflow-y: auto; padding: 0 var(--gutter); min-height: 0; }
+  .pick-grp {
+    font-size: var(--fs-caption); color: var(--text-dim);
+    padding: var(--sp-3) 2px var(--sp-1);
+  }
+  .pick-row {
+    display: flex; align-items: center; gap: 10px;
+    min-height: 56px; padding: var(--sp-2) 10px;
+    border-radius: var(--radius-md); background: var(--surface);
+    margin-bottom: var(--sp-2); cursor: pointer;
+  }
+  .pick-row.on { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+  .pick-row .chk {
+    flex: 0 0 22px; height: 22px; border-radius: 50%;
+    border: 1.5px solid var(--divider); background: var(--bg);
+    display: flex; align-items: center; justify-content: center;
+    color: transparent;
+  }
+  .pick-row.on .chk { background: var(--accent-solid); border-color: var(--accent-solid); color: #fff; }
+  .pick-row .ico {
+    flex: 0 0 34px; height: 34px; border-radius: var(--radius-sm);
+    background: var(--accent-soft); color: var(--accent);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .pick-row .body { flex: 1; min-width: 0; }
+  .pick-row .nm {
+    font-size: var(--fs-label); font-weight: var(--fw-medium);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .pick-row .meta { font-size: var(--fs-caption); color: var(--text-dim); margin-top: 2px; }
+  .pick-row .arrow { color: var(--text-dim); flex-shrink: 0; }
+  .pick-empty { text-align: center; color: var(--text-dim); padding: 48px 16px; font-size: var(--fs-label); }
+
+  /* 底部：选了 N 项 → 下一步；整份转发单独一个次按钮 */
+  .pick-bar {
+    flex-shrink: 0; display: flex; gap: var(--sp-2);
+    padding: var(--sp-3) var(--gutter) calc(var(--sp-3) + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--divider); background: var(--bg);
+  }
+  .pick-bar .primary, .pick-bar .ghost {
+    flex: 1; min-height: 44px; border-radius: var(--radius-pill);
+    display: flex; align-items: center; justify-content: center;
+    font-size: var(--fs-label); font-weight: var(--fw-semibold);
+    text-decoration: none; cursor: pointer; border: none;
+  }
+  .pick-bar .primary { background: var(--accent-solid); color: #fff; }
+  .pick-bar .primary[disabled] { opacity: .4; }
+  .pick-bar .ghost { background: var(--surface); color: var(--text); border: 1px solid var(--divider); }
+
   .saving-view { display: none; }
   [data-state="saving"] .browse-view { display: none; }
   [data-state="saving"] .saving-view { display: flex; }
@@ -262,6 +353,34 @@
     /* 错误原因可能较长，限制行宽避免一行太长 */
     max-width: 30em;
   }
+
+  /* ---------- invalid：资源本身无效（上游给的分享打不开） ---------- */
+  .invalid-view { display: none; }
+  [data-state="invalid"] .pick-view,
+  [data-state="invalid"] .browse-view { display: none; }
+  [data-state="invalid"] .invalid-view {
+    display: flex; flex: 1; flex-direction: column;
+    align-items: center; justify-content: center;
+    text-align: center; padding: 32px var(--gutter);
+  }
+  .invalid-view .ico {
+    width: 56px; height: 56px; border-radius: 50%;
+    background: var(--surface-high); color: var(--text-dim);
+    display: flex; align-items: center; justify-content: center;
+    margin-bottom: var(--sp-3);
+  }
+  .invalid-view .t { font-size: var(--fs-title-s); font-weight: var(--fw-bold); }
+  .invalid-view .s {
+    font-size: var(--fs-label); color: var(--text-dim);
+    line-height: var(--lh-relaxed); max-width: 26em; margin-top: var(--sp-2);
+  }
+  .invalid-view .back {
+    margin-top: var(--sp-4); min-height: 44px;
+    padding: 0 24px; border-radius: var(--radius-pill);
+    background: var(--accent-solid); color: #fff;
+    font-size: var(--fs-label); font-weight: var(--fw-semibold);
+    text-decoration: none; display: flex; align-items: center;
+  }
 </style>
 </head>
 <body>
@@ -282,7 +401,38 @@
   <div class="sheet">
     <div class="grabber"></div>
 
-    <!-- ============ 浏览态 ============ -->
+    <!-- ============ pick 态：浏览分享资源、逐级打开、多选 ============ -->
+    <div class="pick-view">
+      <div class="sheet-head">
+        <h2>选择要转存的内容</h2>
+        <div class="entry-name">
+          <div class="ic">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6.5 18a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17 9.5a3.5 3.5 0 0 1 .5 6.96"/>
+            </svg>
+          </div>
+          <div class="txt"><div class="t" data-slot="pick-share-name"></div></div>
+        </div>
+      </div>
+
+      <!-- 分享内路径：逐级返回（用缓存，不重拉） -->
+      <div class="pick-nav">
+        <button class="up" data-action="pick-up" aria-label="上一级">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <div class="pick-crumbs" data-slot="pick-crumbs"></div>
+      </div>
+
+      <!-- 目录内容：文件夹（可进可勾）+ 视频（可勾），脚本按真实数据渲染 -->
+      <div class="pick-list" data-slot="pick-list"></div>
+
+      <div class="pick-bar">
+        <button class="ghost" data-action="pick-all">转存整个分享</button>
+        <button class="primary" data-action="pick-next" disabled>下一步 · 已选 0 项</button>
+      </div>
+    </div>
+
+    <!-- ============ browse 态：选目标文件夹 ============ -->
     <div class="browse-view">
       <div class="sheet-head">
         <h2>转存到网盘</h2>
@@ -381,6 +531,18 @@
         <a class="primary" data-action="retry">重试</a>
         <a class="ghost" href="search.html?state=results">返回</a>
       </div>
+    </div>
+
+    <!-- ============ invalid：资源无效 ============ -->
+    <div class="invalid-view">
+      <div class="ico">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.01"/>
+        </svg>
+      </div>
+      <div class="t">这个资源暂时无法转存</div>
+      <div class="s">分享链接已失效，或这条结果不是有效的夸克分享。换个资源试试吧。</div>
+      <a class="back" href="search.html?state=results">返回搜索结果</a>
     </div>
 
   </div>

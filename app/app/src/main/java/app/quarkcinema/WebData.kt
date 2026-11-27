@@ -664,6 +664,37 @@ class WebData(
     }.getOrElse { err(it) }
 
     /**
+     * 开发者模式总开关（写）。
+     *
+     * ## 为什么必须有这条写通道（真机 bug）
+     *
+     * 设计稿 dev.html 用纯 CSS `:has(#dev-en:checked)` 切换界面 ——
+     * 点开关只是改了 DOM 里 checkbox 的 checked，从不通知原生。
+     * 于是用户看着「开了」，返回主界面 WebView 重载 dev.html，
+     * checkbox 回到未选中、`data-state` 回到 off —— 表现为
+     * 「开了又自动关、状态存不住」。
+     *
+     * `DevHandlers.setConfig` 虽有写能力，但那是给 HTTP 调试接口用的，
+     * 页面侧拿不到。这里补一条 JS → AndroidBridge → prefs 的写通道，
+     * 让开关真的落盘（`dev_mode.xml`）。
+     *
+     * 关掉时把日志落盘也一起关掉，避免「开发者模式关了但还在写文件」。
+     */
+    fun setDevMode(enabled: Boolean): String = runCatching {
+        val ctx: android.content.Context = viewModel.getApplication()
+        val dev = DevMode(ctx)
+        dev.enabled = enabled
+        if (!enabled && dev.persistLogs) {
+            dev.persistLogs = false
+            DevLog.setPersistFile(null)
+        }
+        JSONObject().apply {
+            put("ok", true)
+            put("devMode", dev.enabled)
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
      * 设置页的全部状态。
      *
      * ## 每一项都对应真实存储，没有默认假值

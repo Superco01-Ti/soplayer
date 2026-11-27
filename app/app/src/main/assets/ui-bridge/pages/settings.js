@@ -367,6 +367,38 @@
   var badge = B.q('.head-badge');
   if (badge) badge.textContent = sn.devMode ? '\u8fd0\u884c\u4e2d' : '\u672a\u5f00\u542f';
 
+  /*
+   * 开发者模式开关（真机 bug 修复）
+   *
+   * 设计稿 dev.html 是纯 CSS 驱动：`[data-state="off"] :has(#dev-en:checked)`
+   * 决定工作区显隐。所以点开关只是改 DOM 里 checkbox 的 checked，
+   * 从不通知原生 —— 看着开了，返回主界面 WebView 重载 dev.html，
+   * checkbox 回到未选中、data-state 回 off，用户以为「自动关闭」。
+   *
+   * 这里把 checkbox 和 prefs 双向接上：
+   * · 进页面时按真实 devMode 初始化 checked（不是留设计稿的未选中）
+   * · change 时写 prefs，成功后同步 badge / data-state
+   */
+  var devEn = document.getElementById('dev-en');
+  if (devEn) {
+    devEn.checked = !!sn.devMode;
+    if (!devEn.dataset.bound) {
+      devEn.dataset.bound = '1';
+      devEn.addEventListener('change', function () {
+        var want = !!devEn.checked;
+        try {
+          var r = JSON.parse(AndroidBridge.setDevMode(want));
+          if (!r || !r.ok) throw new Error((r && r.error) || '\u4fdd\u5b58\u5931\u8d25');
+          if (badge) badge.textContent = want ? '\u8fd0\u884c\u4e2d' : '\u672a\u5f00\u542f';
+          document.documentElement.setAttribute('data-state', want ? 'status' : 'off');
+        } catch (e) {
+          /* 写失败就回滚 UI，别让界面显示一个没落盘的假状态 */
+          devEn.checked = !want;
+        }
+      });
+    }
+  }
+
   var spDev = B.query();
   var reqState = spDev.get('state');
   var tabState = (reqState === 'logs' || reqState === 'files' || reqState === 'debug' || reqState === 'status')

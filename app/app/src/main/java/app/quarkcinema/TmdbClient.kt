@@ -253,6 +253,12 @@ class TmdbClient(
          * 所以不额外发请求就能标对。
          */
         val genreIds: List<Int> = emptyList(),
+        /**
+         * 海报路径。搜索响应自带 `poster_path`，存下来给手动认领面板
+         * 直接显示缩略图 —— 用户靠海报一眼认出「我要的是 2026 电影版
+         * 还是 1997 剧集版」，不用等进详情。
+         */
+        val posterPath: String? = null,
     ) {
         val isTv: Boolean get() = mediaType == 3
 
@@ -459,6 +465,7 @@ class TmdbClient(
                      * 「披荆斩棘」会显示成「剧集」。实测搜索响应
                      * 带 genre_ids=[10764]，不额外发请求就能标对。
                      */
+                    posterPath = o.optString("poster_path").takeIf { it.isNotBlank() },
                     genreIds = buildList {
                         o.optJSONArray("genre_ids")?.let { g ->
                             for (j in 0 until g.length()) {
@@ -778,6 +785,13 @@ class TmdbClient(
          * 存整个 credits 响应会把几百 KB 塞进绑定缓存。
          */
         val cast: List<CastInfo> = emptyList(),
+        /**
+         * 导演（credits.crew 里 job=Director 的第一个）。
+         *
+         * 手动认领面板用它区分同名作品 —— 用户一看导演就知道
+         * 哪个是 2026 电影版、哪个是 1997 剧集版。
+         */
+        val director: String? = null,
     ) {
         // 海报墙格子小，w500 够；头图铺满屏宽，必须 w1280
         val posterUrl: String? get() = posterPath?.let { "$IMG_POSTER$it" }
@@ -902,6 +916,7 @@ class TmdbClient(
             // 头图候选 + 演职员：主响应里 append 带回来的，零额外请求
             galleryPaths = parseGallery(o.optJSONObject("images")),
             cast = parseCast(o.optJSONObject("credits")),
+            director = parseDirector(o.optJSONObject("credits")),
         )
     }
 
@@ -948,6 +963,23 @@ class TmdbClient(
                 profilePath = o.optString("profile_path").takeIf { it.isNotBlank() },
             )
         }
+    }
+
+    /**
+     * 导演：credits.crew 里 job=Director 的第一个。
+     *
+     * 剧集可能没有 crew（TMDB 电视剧详情常常不给），返回 null，
+     * 面板上就不显示「导演」这一行 —— 不编造。
+     */
+    private fun parseDirector(credits: JSONObject?): String? {
+        val arr = credits?.optJSONArray("crew") ?: return null
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (!o.optString("job").equals("Director", true)) continue
+            val name = o.optString("name")
+            if (name.isNotBlank()) return name
+        }
+        return null
     }
 
     // ============================================================ 公司

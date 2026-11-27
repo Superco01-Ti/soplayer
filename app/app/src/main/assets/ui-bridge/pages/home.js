@@ -804,10 +804,35 @@
     items.forEach(function (c) {
       var row = document.createElement('div');
       row.className = 'correct-result';
-      row.innerHTML = '<div><div class="cr-t"></div><div class="cr-s"></div></div>';
+      /*
+       * 候选行加缩略图 + 导演：
+       * 同名作品（如《奥德赛》1997 剧集 vs 2026 电影）光看名字分不出来，
+       * 海报 + 导演一眼就能认出要认领哪个。
+       */
+      row.innerHTML =
+        '<div class="cr-poster"></div>' +
+        '<div class="cr-body"><div class="cr-t"></div><div class="cr-s"></div>' +
+        '<div class="cr-dir"></div></div>';
+      /* 海报：搜索结果自带 poster_path，用现成 imageUrl 拿缩略图 */
+      var poster = row.querySelector('.cr-poster');
+      if (poster && c.posterPath) {
+        try {
+          var img = AndroidBridge.imageUrl(c.posterPath, 'small');
+          if (img) {
+            poster.style.backgroundImage = 'url("' + img + '")';
+            poster.style.backgroundSize = 'cover';
+            poster.style.backgroundPosition = 'center';
+          }
+        } catch (e) {}
+      }
       row.querySelector('.cr-t').textContent = c.title || '';
       row.querySelector('.cr-s').textContent =
         (c.typeLabel || '') + ' · ' + (c.year || '?') + ' · ' + (c.id || '');
+      var dirEl = row.querySelector('.cr-dir');
+      if (dirEl) {
+        dirEl.textContent = c.director ? ('导演 · ' + c.director) : '';
+        dirEl.style.display = c.director ? '' : 'none';
+      }
       row.addEventListener('click', function () {
         try {
           if (curOther) {

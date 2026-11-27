@@ -1,6 +1,11 @@
 package app.quarkcinema
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -61,16 +66,43 @@ class CorrectService(
             val tv = client.searchBothLanguages(keyword, true, null)
             val movie = client.searchBothLanguages(keyword, false, null)
             val results = (tv + movie).distinctBy { it.id }
+
+            /*
+             * 海报零成本：搜索响应自带 poster_path，Candidate 已存。
+             *
+             * 导演要额外查详情，而搜索结果可能有十几条 —— 全查太慢。
+             * 只查前 8 条，并发 4 路，失败就留空（不阻断认领）。
+             * 这 8 条通常是 TMDB 按热度排的最相关结果，
+             * 同名作品（如《奥德赛》电影 vs 剧集）基本都在里面。
+             */
+            val top = results.take(DIRECTOR_LOOKUP_LIMIT)
+            val gate = Semaphore(DIRECTOR_LOOKUP_CONCURRENCY)
+            val directors = coroutineScope {
+                top.map { c ->
+                    async {
+                        gate.withPermit {
+                            runCatching {
+                                client.detail(c.id, c.mediaType)?.director
+                            }.getOrNull()
+                        }
+                    }
+                }.awaitAll()
+            }
+
             JSONObject().apply {
                 put("ok", true)
                 put("items", JSONArray().also { arr ->
-                    results.forEach { c ->
+                    results.forEachIndexed { idx, c ->
                         arr.put(JSONObject().apply {
                             put("id", c.id)
                             put("title", c.localizedName.ifEmpty { c.originalName })
                             put("typeLabel", c.typeLabel)
                             put("year", c.year ?: 0)
                             put("mediaType", c.mediaType)
+                            /* 海报相对路径，前端拼 imageUrl 拿缩略图 */
+                            put("posterPath", c.posterPath.orEmpty())
+                            /* 导演只有前若干条查过，其余为空字符串 */
+                            put("director", directors.getOrNull(idx).orEmpty())
                         })
                     }
                 })
@@ -261,6 +293,12 @@ class CorrectService(
     private fun fail(message: String): String = Companion.fail(message)
 
     companion object {
+        /** 手动认领面板里，最多为前几条候选查导演（其余只显示海报）。 */
+        private const val DIRECTOR_LOOKUP_LIMIT = 8
+
+        /** 查导演的并发度：TMDB 免费额度对突发请求不友好。 */
+        private const val DIRECTOR_LOOKUP_CONCURRENCY = 4
+
         internal suspend fun claimFromOther(
             item: OtherMediaStore.Item,
             tmdbId: Int,

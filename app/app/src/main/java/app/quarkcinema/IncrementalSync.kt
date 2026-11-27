@@ -178,6 +178,21 @@ class IncrementalSync(
                 fp.itemCount != node.items -> true
                 // 上轮因变动重列过 → 无条件再看一次（躲 5.5s 节流）
                 path in recheck -> true
+                /*
+                 * 目录声明有子项，但索引里一个子项都没有 → 必须列它。
+                 *
+                 * ## 真机缺口（真新增的目录要等下一轮才有内容）
+                 *
+                 * 全量同步 `putReal` 只把新目录**本身**写进索引，
+                 * 不递归拉它的子项。而增量判脏靠指纹：新目录的指纹
+                 * 和网盘一致 → 判「没变」→ 不重列 → 子项永远空着。
+                 *
+                 * 结果：用户刚转存进来的新文件夹，媒体库里显示成空壳，
+                 * 要等它发生别的变动才补得上 —— 和「刷新」的预期相反。
+                 *
+                 * 补这条判据后，空壳目录每轮都会被列，直到子项补齐。
+                 */
+                node.items > 0 && index.children(node.fid).isEmpty() -> true
                 else -> false
             }
             if (changed) dirty.add(path)

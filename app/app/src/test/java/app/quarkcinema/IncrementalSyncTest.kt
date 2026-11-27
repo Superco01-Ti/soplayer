@@ -261,4 +261,55 @@ class IncrementalSyncTest {
 
         assertTrue("重列过的目录要记进 recheck", sync.lastRecheck.isNotEmpty())
     }
+
+    @Test
+    fun `声明有子项但索引为空的新目录会被重列`() = runBlocking {
+        /*
+         * ## 真机缺口（真新增的目录要等下一轮才有内容）
+         *
+         * 全量同步 putReal 只把新目录本身写进索引、不递归拉子项。
+         * 而增量判脏靠指纹：新目录指纹和网盘一致 → 判「没变」→ 不重列
+         * → 子项永远空着，媒体库里显示成空壳。
+         *
+         * 用户刚转存进来的新文件夹，这就是「刷新不彻底」。
+         * 判据补上后，空壳目录每轮都会被列，直到子项补齐。
+         */
+        val drive = FakeDrive()
+        val idx = DriveIndex(temp.newFolder())
+
+        // 索引里：d1 声明 2 个子项，但一个都没写进去（典型 putReal 结果）
+        idx.putReal(
+            "0",
+            listOf(
+                DriveEntry(
+                    fid = "d1", fidToken = "", name = "刚转存的新文件夹",
+                    size = 0L, isDir = true, updatedAt = 1000L, itemCount = 2,
+                )
+            ),
+            1000L,
+        )
+        assertTrue("前置条件：索引里 d1 确实没有子项", idx.children("d1").isEmpty())
+
+        // 假网盘里 d1 有 2 个真实文件；指纹和索引一致（不能靠指纹判脏）
+        drive.pathToFid[idx.pathOf("d1")] = "d1"
+        drive.fp["d1"] = 1000L to 2
+        /* 根目录每轮固定重列 —— 它的entries里必须有 d1，否则会被 replaceChildren 删掉 */
+        drive.dirs["0"] = mutableListOf(
+            DriveEntry(
+                fid = "d1", fidToken = "", name = "刚转存的新文件夹",
+                size = 0L, isDir = true, updatedAt = 1000L, itemCount = 2,
+            )
+        )
+        drive.dirs["d1"] = mutableListOf(
+            DriveEntry(fid = "f1", fidToken = "", name = "01.mkv", size = 100L, isDir = false),
+            DriveEntry(fid = "f2", fidToken = "", name = "02.mkv", size = 100L, isDir = false),
+        )
+
+        val sync = IncrementalSync(drive::pathList, drive::list, idx, log = {})
+        sync.run()
+
+        val nonRoot = drive.listLog.filter { it != IncrementalSync.ROOT_FID }
+        assertTrue("空壳的 d1 必须被重列，实际列了 $nonRoot", nonRoot.contains("d1"))
+        assertEquals("重列后子项应补齐", 2, idx.children("d1").size)
+    }
 }

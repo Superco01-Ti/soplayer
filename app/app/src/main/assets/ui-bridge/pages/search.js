@@ -57,6 +57,41 @@
   var clearBtn = B.q('.clear-btn', field);
   var realInput = B.q('.search-real-input', field);
   var histKey = 'so_search_hist';
+  /*
+   * 搜索页状态缓存：切到别的页 / App 退后台再唤醒，WebView 会重建
+   * （WebUiHost 每次 loadDataWithBaseURL），JS 内存里的关键词、结果、
+   * 当前 Tab 全丢 —— 用户得重新搜。这里把必要状态存 sessionStorage，
+   * 页面重建时恢复，不用重搜。
+   *
+   * 只缓存搜索主页下的状态：关键词 + 结果列表 + 当前 Tab。
+   * 搜索历史另有 histKey，二者互不干扰。
+   */
+  var stateKey = 'so_search_state';
+  var currentTab = 'results';
+
+  function saveSearchState(keyword, hits, tab) {
+    try {
+      sessionStorage.setItem(stateKey, JSON.stringify({
+        keyword: keyword || '',
+        hits: hits || [],
+        tab: tab || 'results',
+      }));
+    } catch (e) {}
+  }
+
+  function loadSearchState() {
+    try {
+      var raw = sessionStorage.getItem(stateKey);
+      if (!raw) return null;
+      var s = JSON.parse(raw);
+      if (!s || !s.keyword || !Array.isArray(s.hits) || !s.hits.length) return null;
+      return s;
+    } catch (e) { return null; }
+  }
+
+  function clearSearchState() {
+    try { sessionStorage.removeItem(stateKey); } catch (e) {}
+  }
 
   function loadHistory() {
     try {
@@ -194,6 +229,8 @@
 
   function enterDefault() {
     stopSearchTimer();
+    clearSearchState();
+    currentTab = 'results';
     if (realInput) realInput.value = '';
     if (clearBtn) clearBtn.style.display = 'none';
     if (resHost) resHost.innerHTML = '';
@@ -265,7 +302,11 @@
     btn.addEventListener('click', function (ev) {
       ev.preventDefault();
       var tab = btn.getAttribute('data-tab') || 'results';
+      currentTab = tab;
       root.setAttribute('data-state', tab);
+      /* Tab 也算搜索页状态，一起缓存 */
+      var cached = loadSearchState();
+      if (cached) saveSearchState(cached.keyword, cached.hits, tab);
     });
   });
 
@@ -289,6 +330,14 @@
     }
 
     var hits = d.hits || [];
+
+    /*
+     * 缓存本次结果：切页 / 后台唤醒后 WebView 重建，页面靠它恢复，
+     * 不用让用户重新搜一遍。流式每批都存，最后一次是终态。
+     */
+    if (hits.length) {
+      saveSearchState(d.keyword || (realInput ? realInput.value : ''), hits, currentTab);
+    }
 
     /*
      * 搜到的资源来自在线源，不需要登录就能看。
@@ -401,6 +450,29 @@
 
   if (qParam) {
     runSearch(qParam);
+  } else if (loadSearchState()) {
+    /*
+     * 恢复上次搜索：切页 / 后台唤醒后 WebView 重建，
+     * 用缓存的关键词+结果直接还原 results 态，不重搜、不用等 20 秒。
+     * 复用 __onSearch 走完整渲染（转存按钮绑定、Tab 计数等都在里面）。
+     */
+    var cached = loadSearchState();
+    currentTab = cached.tab || 'results';
+    if (realInput) {
+      realInput.value = cached.keyword;
+      if (clearBtn) clearBtn.style.display = 'inline-flex';
+    }
+    root.setAttribute('data-state', currentTab);
+    window.__onSearch(JSON.stringify({
+      ok: true,
+      keyword: cached.keyword,
+      hits: cached.hits,
+    }));
+    /*
+     * 后台用同一关键词刷新：native SearchCache 命中就秒回（不打上游），
+     * 若上次搜索在切走时还没完成，这次会补回最终结果。
+     */
+    try { AndroidBridge.search(cached.keyword); } catch (e) {}
   } else {
     root.setAttribute('data-state', 'default');
     if (resHost) resHost.innerHTML = '';

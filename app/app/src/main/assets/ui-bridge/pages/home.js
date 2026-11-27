@@ -373,6 +373,20 @@
           try { AndroidBridge.navigate('connect.html?state=connect'); } catch (e1) {}
           return;
         }
+        /*
+         * TMDB 凭证校验（提示弹窗）
+         *
+         * 没配、或填的东西不是有效的 v3 key / v4 token，
+         * 就弹「尚未配置或配置错 TMDB」，不切 running、不启动刮削 ——
+         * 否则用户只会看到「正在识别」卡住，不知道原因。
+         * 判据在原生 ScrapeConfig.looksValid，这里只负责弹窗。
+         */
+        var ready = true;
+        try { ready = AndroidBridge.tmdbReady() !== false; } catch (eT) {}
+        if (!ready) {
+          document.documentElement.setAttribute('data-state', 'tmdb-missing');
+          return;
+        }
         /* 读选中的模式 radio（设计稿已按 ScrapeMode 的两种做好） */
         var mode = 'native';
         var aiInp = B.q('#mode-ai');
@@ -381,6 +395,14 @@
         try { AndroidBridge.startScrape(mode); } catch (e) {}
       });
     }
+
+    /* TMDB 未配置提示：点遮罩 / 稍后再说 → 回常态（不进返回栈） */
+    B.qa('[data-action="tmdb-alert-close"]').forEach(function (el) {
+      el.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        document.documentElement.setAttribute('data-state', 'idle');
+      });
+    });
 
     /*
      * 进度条右侧的按钮。

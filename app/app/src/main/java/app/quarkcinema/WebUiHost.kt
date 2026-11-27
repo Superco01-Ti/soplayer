@@ -99,6 +99,8 @@ fun WebUiHost(
      * 进度由 [onScrapeState] 推给页面。
      */
     onStartScrape: (mode: String) -> Unit = {},
+    /** TMDB 凭证是否可用（未配置或格式无效都算不可用）。页面点刮削前先问它。 */
+    onTmdbReady: () -> Boolean = { true },
     onCancelScrape: () -> Unit = {},
     /** 订阅刮削状态：状态变化时回调，参数是 JSON。 */
     subscribeScrapeState: (deliver: (String) -> Unit) -> Unit = { _ -> },
@@ -253,6 +255,7 @@ fun WebUiHost(
             /* ---- 全量适配新增：登录 / 刮削 / 转存 ---- */
             onLoginRequest = { mainHandler.post { onLogin() } },
             onStartScrapeRequest = { mode -> mainHandler.post { onStartScrape(mode) } },
+            onTmdbReady = onTmdbReady,
             onCancelScrapeRequest = { mainHandler.post { onCancelScrape() } },
             onBeginSaveRequest = { title, shareUrl, size ->
                 mainHandler.post { onBeginSave(title, shareUrl, size) }
@@ -540,6 +543,7 @@ class WebBridge(
     private val onSettings: () -> String = { "{}" },
     private val onClearCache: () -> Long = { 0L },
     private val onDev: () -> String = { "{}" },
+    private val onTmdbReady: () -> Boolean = { true },
     private val onSetDevSwitch: (String, Boolean) -> String = { _, _ -> "{}" },
     private val onCrumbs: () -> String = { "{}" },
     private val onSaveContext: () -> String = { "{}" },
@@ -704,6 +708,15 @@ class WebBridge(
     /** 拉起夸克登录（独立 Activity）。 */
     @JavascriptInterface
     fun login() = onLoginRequest()
+
+    /**
+     * TMDB 凭证是否可用。
+     *
+     * 页面点「开始刮削」前先问这个：未配置或格式无效返回 false，
+     * 页面就弹「尚未配置或配置错 TMDB」提示，不启动刮削。
+     */
+    @JavascriptInterface
+    fun tmdbReady(): Boolean = onTmdbReady()
 
     /** 开始刮削。mode = `auto` / `full` / `incremental`。 */
     @JavascriptInterface

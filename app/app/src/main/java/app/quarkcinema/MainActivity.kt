@@ -963,6 +963,18 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     /* ---- 全量适配：登录 / 刮削 / 转存 ---- */
                     loginVersion = sessionVersion,
                     onLogin = { launchLogin() },
+                    /*
+                     * TMDB 凭证判据（点刮削前页面会先问这个）。
+                     *
+                     * 用 ScrapeConfig.looksValid 的粗校验：
+                     * 没配置、或填的东西明显不是 v3 key / v4 token，
+                     * 都算不可用 —— 页面就弹「尚未配置或配置错 TMDB」。
+                     * 真正的 401（key 格式对但没权限）留给刮削时暴露。
+                     */
+                    onTmdbReady = {
+                        val cfg = ScrapeConfig(context)
+                        cfg.looksValid(cfg.tmdbApiKey)
+                    },
                     onStartScrape = { modeId ->
                         val cookie = store.cookie
                         if (cookie.isBlank()) {

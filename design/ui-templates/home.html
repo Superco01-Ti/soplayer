@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="dsh-design" content="app">
-<meta name="dsh-states" content="idle:常态, setup:选模式, running:刮削中, done:完成, menu:长按菜单, correct:手动纠错">
+<meta name="dsh-states" content="idle:常态, setup:选模式, running:刮削中, done:完成, menu:长按菜单, correct:手动纠错, tmdb-missing:TMDB未配置">
 <title>媒体库 · SoPlayer</title>
 <link rel="stylesheet" href="tokens.css">
 <style>
@@ -378,6 +378,86 @@
     left: 0; right: 0; bottom: 0;
     z-index: 9;
     display: block;
+  }
+
+  /* ---- TMDB 未配置提示弹窗（居中对话框） ----
+   *
+   * 点刮削时若没配 TMDB key 或配错了，弹这个提示。
+   * 和底部 scrape-sheet 不同：这是「拦截 + 引导去配置」，
+   * 居中对话框的语气比底部抽屉更「停下来看一眼」。
+   *
+   * 定位属性同样只写在 tmdb-missing 态的规则里 ——
+   * 其他态下这些元素就是普通 div，不被检查器当固定栏误报。
+   */
+  .tmdb-alert-mask {
+    background: rgba(10,16,14,.44);
+    backdrop-filter: blur(2px);
+    display: none;
+  }
+  .tmdb-alert {
+    display: none;
+    background: var(--surface);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-md);
+    padding: var(--sp-6) var(--sp-5) var(--sp-5);
+  }
+  [data-state="tmdb-missing"] .tmdb-alert-mask {
+    position: absolute;
+    inset: 0;
+    z-index: 12;
+    display: block;
+  }
+  [data-state="tmdb-missing"] .tmdb-alert {
+    position: absolute;
+    z-index: 13;
+    left: 50%; top: 50%;
+    transform: translate(-50%, -50%);
+    width: min(320px, calc(100% - 48px));
+    text-align: center;
+    display: block;
+  }
+  .tmdb-alert .alert-ico {
+    width: 44px; height: 44px;
+    margin: 0 auto var(--sp-3);
+    border-radius: 50%;
+    background: var(--surface-high);
+    color: var(--warning);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .tmdb-alert h2 {
+    font-size: var(--fs-title-s);
+    font-weight: var(--fw-bold);
+    line-height: 1.3;
+  }
+  .tmdb-alert p {
+    font-size: var(--fs-body);
+    color: var(--text-dim);
+    line-height: var(--lh-relaxed);
+    margin-top: var(--sp-2);
+  }
+  .tmdb-alert .alert-actions {
+    margin-top: var(--sp-5);
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+  .tmdb-alert .alert-actions a {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius-md);
+    font-size: var(--fs-label);
+    font-weight: var(--fw-semibold);
+    text-decoration: none;
+  }
+  .tmdb-alert .go-config {
+    background: var(--accent-solid);
+    color: #fff;
+  }
+  .tmdb-alert .go-cancel {
+    background: var(--surface-high);
+    color: var(--text);
   }
 
 
@@ -921,6 +1001,23 @@
     <div class="sheet-actions">
       <a class="btn-fill" href="home.html?state=running">开始刮削</a>
       <a class="btn-sub" href="home.html?state=idle">取消</a>
+    </div>
+  </div>
+
+  <!-- ==================== TMDB 未配置提示（点刮削时拦截） ==================== -->
+  <div class="tmdb-alert-mask" data-action="tmdb-alert-close"></div>
+  <div class="tmdb-alert" role="alertdialog" aria-labelledby="tmdb-alert-title" aria-describedby="tmdb-alert-desc">
+    <div class="alert-ico">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="9"/>
+        <path d="M12 8v5M12 16.5h.01"/>
+      </svg>
+    </div>
+    <h2 id="tmdb-alert-title">TMDB 尚未配置</h2>
+    <p id="tmdb-alert-desc">刮削需要 TMDB 接口来匹配影片与海报。请先配置有效的 TMDB key，再进行刮削。</p>
+    <div class="alert-actions">
+      <a class="go-config" href="settings.html">去配置 TMDB</a>
+      <a class="go-cancel" data-action="tmdb-alert-close" href="home.html?state=idle">稍后再说</a>
     </div>
   </div>
 

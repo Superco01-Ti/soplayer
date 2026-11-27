@@ -364,6 +364,26 @@
     root.setAttribute('data-state', 'default');
     if (resHost) resHost.innerHTML = '';
     if (clearBtn) clearBtn.style.display = 'none';
+    /*
+     * 从主页点搜索框跳进来，要直接唤起输入法。
+     *
+     * WebView 里最可靠的方式是让 Chromium 自己请求 IME：
+     * el.focus() + el.click()（见 LoginWebActivity 的踩坑记录）。
+     * 但页面刚重建时同步 focus 会被系统忽略，延迟一帧再请求。
+     */
+    if (realInput) {
+      setTimeout(function () {
+        try {
+          realInput.focus();
+          realInput.click();
+          /*
+           * JS focus() 只建立输入连接，Android 不会自动弹键盘 ——
+           * 必须请原生对 WebView 显式 showSoftInput。
+           */
+          if (AndroidBridge.requestIme) AndroidBridge.requestIme();
+        } catch (e) {}
+      }, 120);
+    }
   }
 
   B.cleanFakes();

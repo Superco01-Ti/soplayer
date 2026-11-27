@@ -219,6 +219,20 @@ fun WebUiHost(
         WebBridge(
             /* WebBridge 自己不认识 WebView —— 推结果的事交给外面做 */
             push = { fn, json -> evalCallback(fn, json) },
+            /*
+             * 弹输入法：JS focus() 能建立输入连接，但 Android 不会
+             * 自动 show 键盘（真机 mServedView 有值、mInputShown=false）。
+             * 这里对 WebView 显式调 showSoftInput。
+             */
+            onImeRequest = {
+                mainHandler.post {
+                    val wv = webRef.value ?: return@post
+                    wv.requestFocus()
+                    val imm = appCtx.getSystemService(Context.INPUT_METHOD_SERVICE)
+                        as? android.view.inputmethod.InputMethodManager
+                    imm?.showSoftInput(wv, 0)
+                }
+            },
             onDepthChanged = { d -> mainHandler.post { historyState.intValue = d } },
             onNavigate = { href -> navigateOrBack(href, tryHistoryBack = false) },
             onGoBack = { fallback -> navigateOrBack(fallback, tryHistoryBack = true) },
@@ -531,6 +545,8 @@ class WebBridge(
      * WebBridge 自己只是纯 Kotlin 类，不认识 WebView。
      */
     private val push: (String, String) -> Unit = { _, _ -> },
+    /** 页面请求弹输入法：由 effectiveBridge 注入（那边能访问 WebView）。 */
+    private val onImeRequest: () -> Unit = {},
     private val onDepthChanged: (Int) -> Unit = {},
     private val onNavigate: (String) -> Unit = {},
     private val onGoBack: (String) -> Unit = {},
@@ -658,6 +674,10 @@ class WebBridge(
     /** 批量查播放进度：fidsJson 是 fileFid 的 JSON 数组。同步返回。 */
     @JavascriptInterface
     fun episodeProgresses(fidsJson: String): String = onProgresses(fidsJson)
+
+    /** 页面已聚焦输入框，请原生弹出输入法。 */
+    @JavascriptInterface
+    fun requestIme() = onImeRequest()
 
     @JavascriptInterface
     fun settings(): String = onSettings()

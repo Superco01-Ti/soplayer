@@ -234,11 +234,25 @@
     display: flex; align-items: center; justify-content: center;
   }
   .pick-row .body { flex: 1; min-width: 0; }
+  /*
+   * 文件名常常很长（S01E01 - 第 01 集 - 4K 60Fps HDR AAC 2.0.mp4）。
+   * 早先这里是 inline span + nowrap，text-overflow 对 inline 无效，
+   * 结果文字直接溢出屏幕右侧。改成 block + 最多两行截断：
+   * 既能看清是哪一集，又不会无限撑高列表行。
+   */
   .pick-row .nm {
+    display: block;
     font-size: var(--fs-label); font-weight: var(--fw-medium);
+    line-height: var(--lh-normal);
+    overflow: hidden;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+    overflow-wrap: anywhere;
+  }
+  .pick-row .meta {
+    display: block;
+    font-size: var(--fs-caption); color: var(--text-dim); margin-top: 2px;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  .pick-row .meta { font-size: var(--fs-caption); color: var(--text-dim); margin-top: 2px; }
   .pick-row .arrow { color: var(--text-dim); flex-shrink: 0; }
   .pick-empty { text-align: center; color: var(--text-dim); padding: 48px 16px; font-size: var(--fs-label); }
 

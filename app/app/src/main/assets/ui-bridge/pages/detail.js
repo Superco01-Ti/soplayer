@@ -201,6 +201,87 @@
     });
   }
 
+  /*
+   * ==================== 选源面板 ====================
+   *
+   * 一部作品有多个版本（不同清晰度/网盘/来源）时，点播放先弹这个面板，
+   * 让用户自己挑版本 —— 而不是默认播第一个、再让用户去播放器里找换源。
+   *
+   * 选源后的行为按作品类型：
+   * · 电影 → 直接播该源
+   * · 剧集 / 综艺 → 下方集列表切到该源的集，用户点集再播
+   */
+  function closeSourcePicker() {
+    var mask = B.q('.pick-mask');
+    var sheet = B.q('.pick-sheet');
+    if (mask) mask.classList.remove('on');
+    if (sheet) sheet.classList.remove('on');
+  }
+
+  /* 当前选中的版本下标（选源后记住，剧集点集时优先用它） */
+  var selectedVariantIdx = 0;
+
+  /* 从文件名里提画质标签 */
+  function qualityOf(name) {
+    var m = (name || '').match(/(2160p|1080p|720p|4K|iMAX|HDR10P|HDR|DV)/i);
+    return m ? m[0].toUpperCase() : '';
+  }
+
+  /*
+   * 弹选源面板。
+   *
+   * 数据现实：workDetail 的 providers 把同网盘的多个版本**合并**了 ——
+   * 偷窥者 providers=1，但那一集的 variants=2。所以「多个版本」要看
+   * 当前季第一集的 variants，而不是 providers.length。
+   *
+   * 面板列出该集的每个变体（版本），用户选一个：
+   * · 电影 → 直接播该变体
+   * · 剧集/综艺 → 记住下标，关面板，下方集列表照常；
+   *   之后点任何一集都优先播这个下标对应的版本
+   */
+  function openSourcePicker(w, variants) {
+    var mask = B.q('.pick-mask');
+    var sheet = B.q('.pick-sheet');
+    var list = B.q('.pick-list');
+    if (!mask || !sheet || !list || !variants || variants.length < 2) return;
+
+    list.innerHTML = '';
+    variants.forEach(function (v, idx) {
+      var name = v.fileName || '';
+      var row = document.createElement('div');
+      row.className = 'src-item pick-item' + (idx === selectedVariantIdx ? ' on' : '');
+      row.innerHTML =
+        '<span class="dot"></span>' +
+        '<div class="body"><div class="nm"></div><div class="sub"></div></div>' +
+        '<span class="cnt"></span>';
+      row.querySelector('.nm').textContent = qualityOf(name) || ('版本 ' + (idx + 1));
+      row.querySelector('.sub').textContent = name;
+      row.querySelector('.cnt').textContent = idx === selectedVariantIdx ? '当前' : '';
+
+      row.addEventListener('click', function () {
+        selectedVariantIdx = idx;
+        closeSourcePicker();
+        if (w.isMovie) {
+          try { AndroidBridge.play(v.fileFid, w.title, !!v.isArchive); } catch (err) {}
+        } else {
+          /* 剧集/综艺：切下方集列表到该源，并滚过去 */
+          var section = B.q('.section-eps') || B.q('.eps-grid');
+          if (section && section.scrollIntoView) {
+            section.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        }
+      });
+      list.appendChild(row);
+    });
+
+    mask.classList.add('on');
+    sheet.classList.add('on');
+  }
+
+  /* 遮罩点击关闭（幂等绑定一次） */
+  var pickMask = B.q('.pick-mask');
+  if (pickMask) pickMask.addEventListener('click', closeSourcePicker);
+
   function renderEpisodesForSeason(w, se) {
     var eps = (se && se.episodes ? se.episodes : []).slice().sort(function (a, b) {
       return a.episode - b.episode;
@@ -244,7 +325,8 @@
           if (qEl) qEl.textContent = qi;
           a.addEventListener('click', function (ev) {
             ev.preventDefault();
-            var v = ep.variants && ep.variants[0];
+            /* 选源后记住的下标优先：点每集都播用户挑的那个版本 */
+            var v = ep.variants && (ep.variants[selectedVariantIdx] || ep.variants[0]);
             if (v && v.fileFid) {
               try { AndroidBridge.play(v.fileFid, w.title + ' E' + ep.episode, !!v.isArchive); } catch (err) {}
             }
@@ -264,7 +346,7 @@
         c.textContent = String(ep.episode);
         c.addEventListener('click', function (ev) {
           ev.preventDefault();
-          var v = ep.variants && ep.variants[0];
+          var v = ep.variants && (ep.variants[selectedVariantIdx] || ep.variants[0]);
           if (v && v.fileFid) {
             try { AndroidBridge.play(v.fileFid, w.title + ' E' + ep.episode, !!v.isArchive); } catch (err) {}
           }
@@ -284,6 +366,16 @@
       playBtn.href = 'javascript:void(0)';
       playBtn.onclick = function (ev) {
         ev.preventDefault();
+        /*
+         * 多版本 → 先弹选源面板，让用户挑（而不是默默播第一个）。
+         * 判据用第一集的 variants.length：providers 把同网盘版本合并了，
+         * 偷窥者 providers=1 但那一集有 2 个版本。
+         */
+        if (firstEp && firstEp.variants && firstEp.variants.length > 1) {
+          openSourcePicker(w, firstEp.variants);
+          return;
+        }
+        /* 单版本：照旧直接播 */
         var fid = (firstV && firstV.fileFid) || (w.sources && w.sources[0] && w.sources[0].dirFid);
         var title = firstEp ? (w.title + ' E' + firstEp.episode) : w.title;
         if (fid) {
@@ -417,6 +509,7 @@
     if (d && d.ok && d.work) {
       curWork = d.work;
       curProviders = d.providers || [];
+      selectedVariantIdx = 0; /* 换作品要重置版本选择 */
       var st = curWork.isMovie ? 'movie' : (curWork.isVariety ? 'variety' : 'tv');
       document.documentElement.setAttribute('data-state', st);
       document.documentElement.setAttribute('data-kind', st);

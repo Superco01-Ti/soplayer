@@ -662,6 +662,45 @@
     line-height: var(--lh-relaxed);
     color: var(--text-dim);
   }
+
+  /* ---- 选源面板（点播放时若有多版本从底部弹出） ----
+   *
+   * 复用 .src-item 的视觉语言，保持和页面内「来源」区一致。
+   * 默认 display:none；JS 检测到多版本才打开 .on。
+   * 定位属性只写在 .on 里 —— 其他时候是普通 div，
+   * 不被检查器当固定栏误报（和 home.html 弹层同一规矩）。
+   */
+  .pick-mask {
+    background: rgba(10,16,14,.42);
+    backdrop-filter: blur(2px);
+    display: none;
+  }
+  .pick-sheet {
+    display: none;
+    background: var(--bg);
+    border-radius: 22px 22px 0 0;
+    padding: var(--sp-4) 0 calc(24px + env(safe-area-inset-bottom, 0px));
+    box-shadow: 0 -12px 40px rgba(0,0,0,.18);
+  }
+  .pick-mask.on { position: absolute; inset: 0; z-index: 14; display: block; }
+  .pick-sheet.on {
+    position: absolute; left: 0; right: 0; bottom: 0;
+    z-index: 15; display: block;
+  }
+  .pick-head { padding: 0 var(--gutter) var(--sp-3); }
+  .pick-head h2 { font-size: var(--fs-title-s); font-weight: var(--fw-bold); }
+  .pick-head p { font-size: var(--fs-caption); color: var(--text-dim); margin-top: 3px; }
+  .pick-list {
+    display: flex; flex-direction: column; gap: var(--sp-2);
+    padding: 0 var(--gutter);
+    /*
+     * 用固定 px 而不是 vh：真机 WebView 里 46vh 被解析成 0，
+     * 整个列表塌成 0 高、选项全看不见（只有标题露出来）。
+     * 320px 够放 5~6 个版本，再多就内部滚动。
+     */
+    max-height: 320px; overflow-y: auto;
+  }
+  .pick-item .cnt { color: var(--accent); font-weight: var(--fw-semibold); }
   .prov {
     font-size: 10px; font-weight: var(--fw-semibold);
     padding: 1px 5px; border-radius: 4px;
@@ -1031,6 +1070,16 @@
     </div>
     <p class="src-note">默认用集数最全的源播放，同一网盘内的不同版本进播放器后再选。</p>
 
+  </div>
+
+  <!-- ===== 选源面板：多版本时点播放弹出 ===== -->
+  <div class="pick-mask" data-action="pick-close"></div>
+  <div class="pick-sheet" role="dialog" aria-label="选择播放源">
+    <div class="pick-head">
+      <h2>选择播放源</h2>
+      <p>这部作品有多个版本，选一个继续</p>
+    </div>
+    <div class="pick-list"></div>
   </div>
 
 </div>

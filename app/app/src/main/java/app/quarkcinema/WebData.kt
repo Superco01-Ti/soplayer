@@ -355,6 +355,42 @@ class WebData(
     }.getOrElse { err(it) }
 
     /**
+     * 详情页选集的播放进度（按 fid 批量查）。
+     *
+     * 页面把当前作品所有集/版本的 fileFid 传进来，这里从
+     * [PlaybackProgress] 读 position/duration/finished，返回百分比。
+     * 剧集/综艺用它显示每集进度，电影不需要（页面不会调）。
+     */
+    fun progresses(fidsJson: String): String = runCatching {
+        val app: android.content.Context = viewModel.getApplication()
+        val arr = org.json.JSONArray(fidsJson)
+        JSONObject().apply {
+            put("ok", true)
+            put("items", org.json.JSONArray().also { out ->
+                for (i in 0 until arr.length()) {
+                    val fid = arr.optString(i, "")
+                    if (fid.isEmpty()) continue
+                    val pos = PlaybackProgress.positionOf(app, fid)
+                    val dur = PlaybackProgress.durationOf(app, fid)
+                    val finished = PlaybackProgress.isFinished(app, fid)
+                    val percent = when {
+                        finished -> 100
+                        dur > 0 -> ((pos * 100) / dur).toInt().coerceIn(0, 99)
+                        else -> 0
+                    }
+                    out.put(JSONObject().apply {
+                        put("fid", fid)
+                        put("percent", percent)
+                        put("positionMs", pos)
+                        put("durationMs", dur)
+                        put("finished", finished)
+                    })
+                }
+            })
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
      * 拉某一季的单集命名 + 剧照（**异步**）。
      *
      * ## 为什么必须单独拉

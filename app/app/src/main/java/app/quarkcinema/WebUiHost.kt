@@ -50,6 +50,8 @@ fun WebUiHost(
         { _, deliver -> deliver("{}") },
     onLoadSeason: (tmdbId: Int, season: Int, deliver: (String) -> Unit) -> Unit =
         { _, _, deliver -> deliver("{}") },
+    /** 批量查播放进度（详情页选集用）。参数是 fid 的 JSON 数组。 */
+    onProgresses: (String) -> String = { "{}" },
     /** 执行转存：异步跑完把结果 JSON 交给 deliver（页面 __onSaveResult）。 */
     onDoSaveRequest: (deliver: (String) -> Unit) -> Unit = { deliver -> deliver("{}") },
     /** 浏览分享目录：结果交给 deliver（页面 __onShareListing）。 */
@@ -243,6 +245,7 @@ fun WebUiHost(
             onLoadSeasonRequest = { tmdbId, season ->
                 onLoadSeason(tmdbId, season) { json -> evalCallback("__onSeasonEpisodes", json) }
             },
+            onProgresses = { fidsJson -> onProgresses(fidsJson) },
             onPlay = { fid, name, isArchive, sourceId ->
                 mainHandler.post { if (fid.isNotBlank()) onPlay(fid, name, isArchive, sourceId) }
             },
@@ -549,6 +552,7 @@ class WebBridge(
     private val onSaveContext: () -> String = { "{}" },
     private val onSaveFoldersRequest: (String) -> Unit = {},
     private val onLoadSeasonRequest: (Int, Int) -> Unit = { _, _ -> },
+    private val onProgresses: (String) -> String = { "{}" },
     private val onPlay: (String, String, Boolean, String) -> Unit = { _, _, _, _ -> },
     private val onListDir: (String, String) -> Unit = { _, _ -> },
     private val onSearch: (String) -> Unit = {},
@@ -650,6 +654,10 @@ class WebBridge(
 
     @JavascriptInterface
     fun hero(): String = onHero()
+
+    /** 批量查播放进度：fidsJson 是 fileFid 的 JSON 数组。同步返回。 */
+    @JavascriptInterface
+    fun episodeProgresses(fidsJson: String): String = onProgresses(fidsJson)
 
     @JavascriptInterface
     fun settings(): String = onSettings()

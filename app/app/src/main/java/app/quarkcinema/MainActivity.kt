@@ -893,6 +893,8 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             deliver(json)
                         }
                     },
+                    /* 详情页选集进度：批量读 PlaybackProgress，同步返回 */
+                    onProgresses = { fidsJson -> webData.progresses(fidsJson) },
                     onPlay = { fid, name, isArchive, sourceId ->
                         scope.launch {
                             val resolvedSource = sourceId.ifBlank {

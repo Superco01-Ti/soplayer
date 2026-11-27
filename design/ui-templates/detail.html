@@ -450,6 +450,18 @@
     width: 10px; height: 10px;
     color: var(--accent);
   }
+  /* 网格态不画进度条，只在右下角标百分比（省地方、一眼能扫） */
+  .eps-grid .cell .pct {
+    position: absolute;
+    right: 4px; bottom: 2px;
+    font-size: 10px;
+    font-weight: var(--fw-medium);
+    line-height: 1;
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+  }
+  .eps-grid .cell.cur .pct { color: #fff; }
+  .eps-grid .cell.watched .pct { color: var(--success); }
 
   /* ============================================================
      季切换
@@ -525,6 +537,29 @@
     background: var(--accent-soft);
     box-shadow: inset 3px 0 0 var(--accent);
   }
+
+  /*
+   * 每集播放进度（剧集/综艺）。
+   * 列表态用一条贴底的细横条 —— 不占额外高度，
+   * 一眼看出哪几集看过、看到哪，又不挤剧照和文字。
+   */
+  .ep-row .ep-progress {
+    position: absolute;
+    left: 12px; right: 12px; bottom: 6px;
+    height: 2px;
+    border-radius: 2px;
+    background: var(--divider);
+    overflow: hidden;
+  }
+  .ep-row .ep-progress i {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    border-radius: 2px;
+  }
+  .ep-row { position: relative; }
+  /* 已看完：整条填满，用 success 色区别于「看到一半」 */
+  .ep-row.watched .ep-progress i { background: var(--success); }
 
   /*
    * 每集剧照（EpisodeInfo.stillPath，16:9）。

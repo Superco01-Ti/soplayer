@@ -317,7 +317,9 @@
           a.innerHTML =
             '<div class="still"><span class="badge-num"></span></div>' +
             '<div class="body"><div class="t"></div>' +
-            '<div class="s"><span class="q"></span></div></div>';
+            '<div class="s"><span class="q"></span></div></div>' +
+            /* 剧集/综艺才显示每集进度条，电影不显示 */
+            (w.isMovie ? '' : '<div class="ep-progress"><i></i></div>');
           B.q('.badge-num', a).textContent = String(ep.episode);
           B.q('.t', a).textContent =
             ep.title && ep.title.length ? ep.title : ('\u7b2c ' + ep.episode + ' \u96c6');
@@ -343,7 +345,8 @@
         c.className = 'cell';
         c.href = 'javascript:void(0)';
         c.style.setProperty('--i', String(Math.min(idx, 40)));
-        c.textContent = String(ep.episode);
+        /* 网格态只标百分比，不画进度条（电影不标） */
+        c.innerHTML = String(ep.episode) + (w.isMovie ? '' : '<span class="pct"></span>');
         c.addEventListener('click', function (ev) {
           ev.preventDefault();
           var v = ep.variants && (ep.variants[selectedVariantIdx] || ep.variants[0]);
@@ -386,6 +389,36 @@
           try { AndroidBridge.play(fid, title, !!(firstV && firstV.isArchive)); } catch (err) {}
         }
       };
+    }
+
+    /* 剧集/综艺：批量拉每集播放进度，填进列表条 / 网格角标 */
+    if (!w.isMovie && AndroidBridge.episodeProgresses) {
+      var fidToEls = {};
+      var fids = [];
+      eps.forEach(function (ep, idx) {
+        var v = ep.variants && (ep.variants[selectedVariantIdx] || ep.variants[0]);
+        if (!v || !v.fileFid) return;
+        fidToEls[v.fileFid] = {
+          bar: list ? list.querySelectorAll('.ep-progress i')[idx] : null,
+          row: list ? list.querySelectorAll('.ep-row')[idx] : null,
+          pct: grid ? grid.querySelectorAll('.pct')[idx] : null,
+          cell: grid ? grid.querySelectorAll('.cell')[idx] : null,
+        };
+        fids.push(v.fileFid);
+      });
+      if (fids.length) {
+        try {
+          var pr = JSON.parse(AndroidBridge.episodeProgresses(JSON.stringify(fids)));
+          (pr.items || []).forEach(function (it) {
+            var els = fidToEls[it.fid];
+            if (!els) return;
+            if (els.bar) els.bar.style.width = it.percent + '%';
+            if (els.pct) els.pct.textContent = it.percent > 0 ? (it.percent + '%') : '';
+            if (els.row && it.finished) els.row.classList.add('watched');
+            if (els.cell && it.finished) els.cell.classList.add('watched');
+          });
+        } catch (e) {}
+      }
     }
 
     if (se && se.season != null) {

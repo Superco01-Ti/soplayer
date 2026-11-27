@@ -135,14 +135,52 @@
     });
   }
 
-    function showStatus(text) {
+  var searchTimer = null;
+  var searchStartedAt = 0;
+
+  function stopSearchTimer() {
+    if (searchTimer) {
+      clearInterval(searchTimer);
+      searchTimer = null;
+    }
+  }
+
+  function showStatus(text) {
     if (!resHost) return;
+    stopSearchTimer();
     resHost.innerHTML = '';
     var div = document.createElement('div');
     div.className = 'so-empty';
     div.style.display = 'block';
     div.textContent = text;
     resHost.appendChild(div);
+  }
+
+  /*
+   * 搜索中状态：省略号用三个点做伸缩动画（CSS），
+   * 下面挂一行实时计时，每 100ms 更新 —— 上游首帧要 8~20 秒，
+   * 用户能看到「真的在搜、已经等了多久」，而不是干瞪静态文案。
+   */
+  function showSearching(term) {
+    if (!resHost) return;
+    stopSearchTimer();
+    resHost.innerHTML = '';
+    var startedAt = Date.now();
+    var div = document.createElement('div');
+    div.className = 'so-empty so-searching';
+    div.innerHTML =
+      '\u6b63\u5728\u641c\u7d22\u300c' + term + '\u300d' +
+      '<span class="so-loading-dots"><i></i><i></i><i></i></span>' +
+      '<span class="so-elapsed"></span>';
+    resHost.appendChild(div);
+    var elapsedEl = div.querySelector('.so-elapsed');
+    function tick() {
+      if (elapsedEl) {
+        elapsedEl.textContent = '\u5df2\u7528 ' + ((Date.now() - startedAt) / 1000).toFixed(1) + ' \u79d2';
+      }
+    }
+    tick();
+    searchTimer = setInterval(tick, 100);
   }
 
   function setTabCounts(total, works, files, online) {
@@ -155,6 +193,7 @@
   }
 
   function enterDefault() {
+    stopSearchTimer();
     if (realInput) realInput.value = '';
     if (clearBtn) clearBtn.style.display = 'none';
     if (resHost) resHost.innerHTML = '';
@@ -173,7 +212,7 @@
     root.setAttribute('data-state', 'results');
     saveHistory(term);
     setTabCounts('...', 0, 0, '...');
-    showStatus('\u6b63\u5728\u641c\u7d22\u300c' + term + '\u300d...');
+    showSearching(term);
     try {
       AndroidBridge.search(term);
     } catch (e) {
@@ -262,6 +301,8 @@
       var acc = JSON.parse(AndroidBridge.account());
       loggedIn = !!(acc && acc.ok && acc.loggedIn);
     } catch (e) {}
+    /* 首帧到了：停掉计时器，结果列表接管状态区 */
+    stopSearchTimer();
     setTabCounts(hits.length, 0, 0, hits.length);
     resHost.innerHTML = '';
 

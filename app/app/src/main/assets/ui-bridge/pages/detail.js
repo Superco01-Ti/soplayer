@@ -497,22 +497,58 @@
       screen.classList.add('collapsing');
     }
 
+    var pendingCollapse = 0;
+    var rafPending = false;
+
+    function flushCollapse() {
+      rafPending = false;
+      if (dragging) setCollapse(pendingCollapse);
+    }
+
     function onMove(e) {
       if (!dragging || e.touches.length !== 1) return;
       var dy = startY - e.touches[0].clientY;
       /* 横向意图优先：不抢海报轮播 */
       var dx = Math.abs(e.touches[0].clientX - startX);
       if (dx > Math.abs(dy)) return;
-      var next = Math.max(0, Math.min(maxCollapse, startCollapse + dy));
-      setCollapse(next);
+      pendingCollapse = Math.max(0, Math.min(maxCollapse, startCollapse + dy));
+      /*
+       * rAF 节流：一个刷新帧里 touchmove 可能来好几次，
+       * 每次都写 CSS 变量会造成同一帧内反复 layout（卡顿感）。
+       * 合并成每帧一次，跟手感更稳。
+       */
+      if (!rafPending) {
+        rafPending = true;
+        requestAnimationFrame(flushCollapse);
+      }
       if (Math.abs(dy) > 4 && e.cancelable) e.preventDefault();
     }
 
     function onEnd() {
       if (!dragging) return;
       dragging = false;
-      screen.classList.remove('collapsing');
-      /* 松手定格：过渡恢复后平滑落到当前高度 */
+      /*
+       * 松手时先把 collapse 显式定格到当前值，并强制读一次布局 ——
+       * 保证浏览器记录的「过渡起点」= 手指离开时的真实高度。
+       *
+       * 早先这里直接 remove('collapsing')：恢复 transition 的同一帧
+       * collapse 还是上一帧的旧值，浏览器拿旧值→新值又补了一次间，
+       * 用户看到的就是「手松了画面才闪一下归位」。
+       *
+       * 用 rAF 延后一帧再恢复过渡：那一帧里高度已按当前值落定，
+       * 之后即使还有微小补间也是从正确位置出发，不再闪跳。
+       */
+      /* 先把还没落到 DOM 的最后一帧写进去，别丢手速 */
+      if (rafPending) {
+        rafPending = false;
+        setCollapse(pendingCollapse);
+      }
+      var current = parseFloat(screen.style.getPropertyValue('--hero-collapse')) || 0;
+      setCollapse(current);
+      void hero.offsetHeight; /* 强制同步布局，锁定起点 */
+      requestAnimationFrame(function () {
+        screen.classList.remove('collapsing');
+      });
     }
     hero.addEventListener('touchstart', onStart, { passive: true });
     hero.addEventListener('touchmove', onMove, { passive: false });

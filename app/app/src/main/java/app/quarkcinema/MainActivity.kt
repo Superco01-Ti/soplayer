@@ -974,13 +974,32 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                              * 流式搜索：上游 SSE 每推一批就立刻转成 JSON 推给页面，
                              * 只要收到 1 条就显示，不等整条流结束。
                              */
+                            /*
+                             * 搜索状态由原生统一持有（viewModel.searchState），
+                             * 页面切走/重建后回来靠 attachSearch 取回当前状态 ——
+                             * 搜索只发一次，来回切页不重搜（Master：从一而终）。
+                             */
+                            viewModel.updateKeyword(keyword)
+                            viewModel.updateSearchState(SearchState.Loading)
                             try {
                                 val hits = searchForWeb(keyword) { partial ->
+                                    viewModel.updateSearchState(
+                                        SearchState.Success(partial, 0L, streaming = true)
+                                    )
                                     deliver(webData.searchJson(keyword, partial))
                                 }
+                                if (hits.isNotEmpty()) {
+                                    viewModel.rememberSearch(keyword, hits)
+                                }
+                                viewModel.updateSearchState(
+                                    SearchState.Success(hits, 0L, streaming = false)
+                                )
                                 /* 流结束补一次终态（含缓存/去重后的最终结果） */
                                 deliver(webData.searchJson(keyword, hits))
                             } catch (e: Exception) {
+                                viewModel.updateSearchState(
+                                    SearchState.Failure(e.message ?: "搜索失败")
+                                )
                                 deliver(webData.searchError(e.message ?: "搜索失败"))
                             }
                         }

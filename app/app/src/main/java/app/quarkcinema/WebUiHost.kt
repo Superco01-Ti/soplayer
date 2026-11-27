@@ -260,6 +260,7 @@ fun WebUiHost(
                 onLoadSeason(tmdbId, season) { json -> evalCallback("__onSeasonEpisodes", json) }
             },
             onProgresses = { fidsJson -> onProgresses(fidsJson) },
+            onAttachSearch = { data?.attachSearch() ?: "{}" },
             onPlay = { fid, name, isArchive, sourceId ->
                 mainHandler.post { if (fid.isNotBlank()) onPlay(fid, name, isArchive, sourceId) }
             },
@@ -569,6 +570,7 @@ class WebBridge(
     private val onSaveFoldersRequest: (String) -> Unit = {},
     private val onLoadSeasonRequest: (Int, Int) -> Unit = { _, _ -> },
     private val onProgresses: (String) -> String = { "{}" },
+    private val onAttachSearch: () -> String = { "{}" },
     private val onPlay: (String, String, Boolean, String) -> Unit = { _, _, _, _ -> },
     private val onListDir: (String, String) -> Unit = { _, _ -> },
     private val onSearch: (String) -> Unit = {},
@@ -709,6 +711,18 @@ class WebBridge(
 
     @JavascriptInterface
     fun search(keyword: String) = onSearch(keyword)
+
+    /**
+     * 页面重建后取回当前搜索状态（不重发请求）。
+     *
+     * 结果通过 push("__onSearch", json) 推给新页面 ——
+     * 搜索只跑一次，切页来回不会反复搜（Master：从一而终）。
+     */
+    @JavascriptInterface
+    fun attachSearch(keyword: String) {
+        val json = onAttachSearch()
+        push("__onSearch", json)
+    }
 
 /**
      * 播放某个文件。

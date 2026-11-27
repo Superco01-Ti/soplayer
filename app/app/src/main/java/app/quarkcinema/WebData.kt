@@ -850,6 +850,43 @@ class WebData(
             })
         }.toString()
 
+    /**
+     * 页面重建后主动取「当前搜索状态」。
+     *
+     * 搜索只由原生发一次（Master：来回切页不能反复搜）——
+     * 切走时搜索照跑，结果/进行中状态都存在这里；新页面就绪时
+     * 调一次 attachSearch，把当前状态推给它，界面无缝接上。
+     */
+    fun attachSearch(): String {
+        val st = viewModel.searchState
+        val kw = viewModel.keyword
+        return when (st) {
+            is SearchState.Idle -> JSONObject().apply { put("ok", false) }.toString()
+            is SearchState.Loading -> JSONObject().apply {
+                put("ok", true)
+                put("keyword", kw)
+                put("searching", true)
+                put("hits", org.json.JSONArray())
+            }.toString()
+            is SearchState.Success -> JSONObject().apply {
+                put("ok", true)
+                put("keyword", kw)
+                put("searching", st.streaming)
+                put("hits", org.json.JSONArray().also { arr ->
+                    st.hits.forEach { h ->
+                        arr.put(JSONObject().apply {
+                            put("title", h.title)
+                            put("shareUrl", h.shareUrl)
+                            put("shareId", h.shareId)
+                            put("curated", h.curated)
+                        })
+                    }
+                })
+            }.toString()
+            is SearchState.Failure -> searchError(st.message)
+        }
+    }
+
     /** 搜索失败的响应。 */
     fun searchError(message: String): String = JSONObject().apply {
         put("ok", false)

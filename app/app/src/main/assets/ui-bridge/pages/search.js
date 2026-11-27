@@ -69,12 +69,14 @@
   var stateKey = 'so_search_state';
   var currentTab = 'results';
 
-  function saveSearchState(keyword, hits, tab) {
+  function saveSearchState(keyword, hits, tab, searching) {
     try {
       sessionStorage.setItem(stateKey, JSON.stringify({
         keyword: keyword || '',
         hits: hits || [],
         tab: tab || 'results',
+        /* 搜索中也要缓存 —— 切页回来必须仍是「搜索中」，不能变回主页 */
+        searching: !!searching,
       }));
     } catch (e) {}
   }
@@ -84,7 +86,14 @@
       var raw = sessionStorage.getItem(stateKey);
       if (!raw) return null;
       var s = JSON.parse(raw);
-      if (!s || !s.keyword || !Array.isArray(s.hits) || !s.hits.length) return null;
+      /*
+       * 有效缓存两种：
+       * · 搜索中（searching=true）：哪怕还没结果也要认，回来继续等
+       * · 已完成（有 hits）：直接恢复列表
+       */
+      if (!s || !s.keyword) return null;
+      if (!s.searching && (!Array.isArray(s.hits) || !s.hits.length)) return null;
+      if (!Array.isArray(s.hits)) s.hits = [];
       return s;
     } catch (e) { return null; }
   }
@@ -183,6 +192,8 @@
   function showStatus(text) {
     if (!resHost) return;
     stopSearchTimer();
+    /* 状态文案都是搜索终态（失败 / 无结果），结束「搜索中」缓存 */
+    clearSearchState();
     resHost.innerHTML = '';
     var div = document.createElement('div');
     div.className = 'so-empty';
@@ -248,6 +259,8 @@
     if (clearBtn) clearBtn.style.display = 'inline-flex';
     root.setAttribute('data-state', 'results');
     saveHistory(term);
+    /* 搜索一开始就存「搜索中」—— 切页/后台回来必须保持这个状态 */
+    saveSearchState(term, [], currentTab, true);
     setTabCounts('...', 0, 0, '...');
     showSearching(term);
     try {
@@ -306,7 +319,7 @@
       root.setAttribute('data-state', tab);
       /* Tab 也算搜索页状态，一起缓存 */
       var cached = loadSearchState();
-      if (cached) saveSearchState(cached.keyword, cached.hits, tab);
+      if (cached) saveSearchState(cached.keyword, cached.hits, tab, cached.searching);
     });
   });
 
@@ -332,11 +345,20 @@
     var hits = d.hits || [];
 
     /*
+     * attachSearch 推来的「仍在搜索中」状态：显示搜索中，不渲染列表。
+     * 搜索由原生一次跑到底，不重发 —— 后续结果还会推过来。
+     */
+    if (d.searching === true) {
+      showSearching(d.keyword || (realInput ? realInput.value : ''));
+      return;
+    }
+
+    /*
      * 缓存本次结果：切页 / 后台唤醒后 WebView 重建，页面靠它恢复，
      * 不用让用户重新搜一遍。流式每批都存，最后一次是终态。
      */
     if (hits.length) {
-      saveSearchState(d.keyword || (realInput ? realInput.value : ''), hits, currentTab);
+      saveSearchState(d.keyword || (realInput ? realInput.value : ''), hits, currentTab, false);
     }
 
     /*
@@ -356,6 +378,8 @@
     resHost.innerHTML = '';
 
     if (!hits.length) {
+      /* 搜索完成但没结果 —— 结束「搜索中」状态，避免回来一直转 */
+      clearSearchState();
       showStatus('\u6ca1\u627e\u5230\u76f8\u5173\u8d44\u6e90\n\u6362\u4e2a\u5173\u952e\u8bcd\u8bd5\u8bd5');
       return;
     }
@@ -463,16 +487,24 @@
       if (clearBtn) clearBtn.style.display = 'inline-flex';
     }
     root.setAttribute('data-state', currentTab);
-    window.__onSearch(JSON.stringify({
-      ok: true,
-      keyword: cached.keyword,
-      hits: cached.hits,
-    }));
-    /*
-     * 后台用同一关键词刷新：native SearchCache 命中就秒回（不打上游），
-     * 若上次搜索在切走时还没完成，这次会补回最终结果。
-     */
-    try { AndroidBridge.search(cached.keyword); } catch (e) {}
+
+    if (cached.searching) {
+      /*
+       * 切走时还在搜 → 回来必须仍是「搜索中」。
+       * 绝不重发请求（Master：来回切就永远搜不出来）——
+       * 搜索由原生一次跑到底，结果由新页面就绪时主动来取。
+       */
+      showSearching(cached.keyword);
+      /* 向原生登记当前页面，原生会把正在跑的结果推过来 */
+      try { AndroidBridge.attachSearch(cached.keyword); } catch (e) {}
+    } else {
+      /* 已搜完 → 直接还原结果列表 */
+      window.__onSearch(JSON.stringify({
+        ok: true,
+        keyword: cached.keyword,
+        hits: cached.hits,
+      }));
+    }
   } else {
     root.setAttribute('data-state', 'default');
     if (resHost) resHost.innerHTML = '';

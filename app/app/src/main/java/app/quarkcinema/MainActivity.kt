@@ -661,17 +661,34 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
      *
      * @return 搜索结果列表（与旧页面同一份数据）
      */
-    suspend fun searchForWeb(keyword: String): List<SearchHit> {
+    /**
+     * @param onProgress 上游每推来一批新结果就回调一次（流式）。
+     *   当前累计的全量列表 —— 页面直接重绘，不用自己合并。
+     */
+    suspend fun searchForWeb(
+        keyword: String,
+        onProgress: ((List<SearchHit>) -> Unit)? = null,
+    ): List<SearchHit> {
         val term = keyword.trim()
         if (term.isEmpty()) return emptyList()
         // 先给缓存（如果命中）—— 用户立刻看到东西，而不是干等 20 秒
         val cached = SearchCache.load(context, term)
         if (cached != null && cached.hits.isNotEmpty()) {
-            // 后台继续刷新，本次先用缓存返回
-            scope.launch { runCatching { kuakeku.search(term) { } } }
+            // 后台继续刷新，刷新到的新结果也流式推给页面
+            scope.launch {
+                runCatching {
+                    kuakeku.search(term) { hits -> onProgress?.invoke(hits) }
+                }
+            }
             return cached.hits
         }
-        return kuakeku.search(term) { }
+        /*
+         * 真机 bug：早先这里传空 lambda `{}`，上游 SSE 每批推来的结果
+         * 全被丢掉，只有整条流结束才一次性交全量 —— 用户看到的是
+         * 「干等 26 秒、然后一下全出来」，完全没有流式。
+         * 现在把回调透传出去：只要收到第一批（哪怕 1 条）就立刻显示。
+         */
+        return kuakeku.search(term) { hits -> onProgress?.invoke(hits) }
     }
 
     suspend fun playVideo(
@@ -953,13 +970,19 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     },
                     onSearch = { keyword, deliver ->
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                            val json = try {
-                                val hits = searchForWeb(keyword)
-                                webData.searchJson(keyword, hits)
+                            /*
+                             * 流式搜索：上游 SSE 每推一批就立刻转成 JSON 推给页面，
+                             * 只要收到 1 条就显示，不等整条流结束。
+                             */
+                            try {
+                                val hits = searchForWeb(keyword) { partial ->
+                                    deliver(webData.searchJson(keyword, partial))
+                                }
+                                /* 流结束补一次终态（含缓存/去重后的最终结果） */
+                                deliver(webData.searchJson(keyword, hits))
                             } catch (e: Exception) {
-                                webData.searchError(e.message ?: "搜索失败")
+                                deliver(webData.searchError(e.message ?: "搜索失败"))
                             }
-                            deliver(json)
                         }
                     },
                     /* ---- 全量适配：登录 / 刮削 / 转存 ---- */

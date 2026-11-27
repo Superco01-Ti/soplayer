@@ -47,8 +47,8 @@ class KuakekuClient(
      * 每收到上游一批新结果就回调一次，**传的是当前累计的全量列表**
      * 而不是增量 —— 调用方直接 `setState` 就行，不用自己合并。
      *
-     * 已做节流（见 [PROGRESS_THROTTLE_MS]），不会因为上游推得密
-     * 就把重组打成幻灯片。
+     * 不按时间节流：只要去重后确实有新增就立刻回调 ——
+     * Master 明确要「来一条显一条」的流式体验。
      *
      * @param onProgress 有新增时回调，参数是当前累计结果
      * @return 全部结果（已排序），流结束后返回
@@ -84,13 +84,16 @@ class KuakekuClient(
         var tFirstByte = 0L
 
         /*
-         * 上一次回调的时间戳。
+         * 已回调过的条数。
          *
-         * 上游一批可能推几十条、也可能一秒推好几批。不节流的话
-         * 每次新增都 setState → 重组，几十次下来界面反而更卡。
-         * 400ms 是「肉眼感觉连贯、又不浪费」的折中。
+         * Master 明确要求：只要收到哪怕 1 条新资源就**立刻**显示，
+         * 不攒批、不按时间节流 —— 流式就该是收到即吐。
+         * 早先这里有 400ms 节流 + 时间窗，会把刚到的结果压住，
+         * 表现成「干等半天、然后一下全出来」，已移除。
+         *
+         * 页面侧重绘是整体重建（innerHTML=''），上游推得密时
+         * 浏览器会合并同一帧内的多次写入，不会真的一帧画几十次。
          */
-        var lastEmitAt = 0L
         var lastEmitCount = 0
 
         client.newCall(request).execute().use { response ->
@@ -142,19 +145,12 @@ class KuakekuClient(
                     }
 
                     /*
-                     * 节流后回调。
-                     *
-                     * 两个条件都要满足才吐：距上次够久、且确实有新增。
-                     * 只看时间不看数量的话，上游发一堆重复 URL 时会
-                     * 白回调好几次（列表内容没变，却触发重组）。
+                     * 收到即吐：只要有新增（去重后确实多了条），立刻回调。
+                     * 不再按时间节流 —— Master 要的就是「来一条显一条」。
                      */
                     if (onProgress != null && hits.size > lastEmitCount) {
-                        val now = System.currentTimeMillis()
-                        if (now - lastEmitAt >= PROGRESS_THROTTLE_MS) {
-                            lastEmitAt = now
-                            lastEmitCount = hits.size
-                            onProgress(sortHits(hits.values))
-                        }
+                        lastEmitCount = hits.size
+                        onProgress(sortHits(hits.values))
                     }
                 }
             }
@@ -207,14 +203,6 @@ class KuakekuClient(
     companion object {
         const val UPSTREAM = "https://www.kuakeku.com"
         const val USER_AGENT = "soplayer/0.1 (android)"
-
-        /**
-         * 流式回调的最小间隔。
-         *
-         * 上游一批可能推几十条、也可能一秒推好几批。不节流的话
-         * 每次新增都 setState → 重组，几十次下来界面反而更卡。
-         */
-        private const val PROGRESS_THROTTLE_MS = 400L
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(30, TimeUnit.SECONDS)

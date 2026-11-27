@@ -77,6 +77,7 @@
   var checkKey = 'so_check_valid';
   var checkToggle = B.q('#check-valid-toggle');
   var checking = false;
+  var checkGen = 0;       /* 检测代次：关开关/重搜递增，旧批次回调作废 */
   var currentHits = [];   /* 当前展示的结果，检测时按 shareId 定位 */
 
   function loadCheckEnabled() {
@@ -90,8 +91,19 @@
     checkToggle.checked = loadCheckEnabled();
     checkToggle.addEventListener('change', function () {
       setCheckEnabled(checkToggle.checked);
-      /* 开关刚打开时，对当前已有结果补检一次 */
-      if (checkToggle.checked) startLinkCheck();
+      if (checkToggle.checked) {
+        /* 开关刚打开：对当前已有结果补检一次 */
+        startLinkCheck();
+      } else {
+        /*
+         * 关开关 = 用户主动中断：
+         * 立即收起「正在检测」UI，并让原生停掉正在跑的检测循环，
+         * 旧批次的回调全部作废（否则关了还在隐藏结果）。
+         */
+        checkGen++;
+        setCheckingUI(false);
+        try { AndroidBridge.cancelCheck(); } catch (e) {}
+      }
     });
   }
 
@@ -322,6 +334,11 @@
 
   function runSearch(kw) {
     var term = String(kw || '').trim();
+    /* 新搜索：取消上一轮还在跑的检测，重置检测集合 */
+    checkGen++;
+    checkedIds = {};
+    setCheckingUI(false);
+    try { AndroidBridge.cancelCheck(); } catch (e) {}
     if (!term) {
       enterDefault();
       return;

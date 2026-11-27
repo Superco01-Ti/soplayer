@@ -52,6 +52,8 @@ fun WebUiHost(
      */
     onCheckLinks: (urlsJson: String, deliver: (String) -> Unit) -> Unit =
         { _, deliver -> deliver("{}") },
+    /** 取消正在跑的资源检测（用户关掉开关）。 */
+    onCancelCheck: () -> Unit = {},
     onSaveFolders: (fid: String, deliver: (String) -> Unit) -> Unit =
         { _, deliver -> deliver("{}") },
     onLoadSeason: (tmdbId: Int, season: Int, deliver: (String) -> Unit) -> Unit =
@@ -304,6 +306,7 @@ fun WebUiHost(
             onCheckLinks = { urlsJson ->
                 onCheckLinks(urlsJson) { json -> evalCallback("__onLinkChecked", json) }
             },
+            onCancelCheck = { onCancelCheck() },
             /* ---- 全量适配新增：登录 / 刮削 / 转存 ---- */
             onLoginRequest = { mainHandler.post { onLogin() } },
             onStartScrapeRequest = { mode -> mainHandler.post { onStartScrape(mode) } },
@@ -614,6 +617,7 @@ class WebBridge(
     private val onListDir: (String, String) -> Unit = { _, _ -> },
     private val onSearch: (String) -> Unit = {},
     private val onCheckLinks: (String) -> Unit = {},
+    private val onCancelCheck: () -> Unit = {},
     /* ---- 全量适配新增 ---- */
     private val onLoginRequest: () -> Unit = {},
     private val onStartScrapeRequest: (String) -> Unit = {},
@@ -759,6 +763,10 @@ class WebBridge(
      */
     @JavascriptInterface
     fun checkLinks(urlsJson: String) = onCheckLinks(urlsJson)
+
+    /** 取消正在跑的资源检测（用户关开关）。 */
+    @JavascriptInterface
+    fun cancelCheck() = onCancelCheck()
 
     /**
      * 页面重建后取回当前搜索状态（不重发请求）。

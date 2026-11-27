@@ -24,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -278,6 +279,11 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
     }
 
     val scope = rememberCoroutineScope()
+    /*
+     * 资源检测代次：关开关/新搜索时递增，正在跑的循环据此停下。
+     * 放 AppRoot 内（WebUiHost 调用同在这里），协程捕获的是 .intValue 快照。
+     */
+    val checkGeneration = remember { mutableIntStateOf(0) }
 
     /*
      * 刮削状态订阅的 Job。
@@ -1016,6 +1022,8 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                      * 并发 6 而不是几百，是不轰炸上游；不是阉割检测范围。
                      */
                     onCheckLinks = { urlsJson, deliver ->
+                        checkGeneration.intValue++
+                        val myGen = checkGeneration.intValue
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                             val arr = runCatching { org.json.JSONArray(urlsJson) }.getOrNull()
                                 ?: return@launch
@@ -1027,23 +1035,32 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             }
                             coroutineScope {
                                 for (batch in items.chunked(6)) {
+                                    /* 用户关了开关（gen 变了）→ 立刻停，不再打请求/推结果 */
+                                    if (checkGeneration.intValue != myGen) break
                                     batch.map { pair ->
                                         val url = pair.first
                                         val shareId = pair.second
                                         async(kotlinx.coroutines.Dispatchers.IO) {
                                             val valid = kuakeku.checkLink(url, "夸克网盘")
-                                            deliver(org.json.JSONObject()
-                                                .put("shareId", shareId)
-                                                .put("valid", valid)
-                                                .toString())
+                                            /* 检测结果回来时若已取消，也不推给页面 */
+                                            if (checkGeneration.intValue == myGen) {
+                                                deliver(org.json.JSONObject()
+                                                    .put("shareId", shareId)
+                                                    .put("valid", valid)
+                                                    .toString())
+                                            }
                                         }
                                     }.awaitAll()
                                 }
                             }
-                            /* 全部检完：推一个 done，页面收起「正在检测」 */
-                            deliver(org.json.JSONObject().put("done", true).toString())
+                            /* 全部检完（且未被取消）：推 done，页面收起「正在检测」 */
+                            if (checkGeneration.intValue == myGen) {
+                                deliver(org.json.JSONObject().put("done", true).toString())
+                            }
                         }
                     },
+                    /* 用户关掉检测开关：递增代次，正在跑的循环下一批就停 */
+                    onCancelCheck = { checkGeneration.intValue++ },
                     /* ---- 全量适配：登录 / 刮削 / 转存 ---- */
                     loginVersion = sessionVersion,
                     onLogin = { launchLogin() },

@@ -729,9 +729,11 @@
         epPick.lineKey = line.key;
         B.qa('[data-slot="ep-lines"] button').forEach(function (x) { x.classList.remove('on'); });
         b.classList.add('on');
-        /* 换线路：集数可能变，重新拉 manifest（保留当前作品） */
-        pendingOnlineWork = Object.assign({ id: epPick.workId }, epPick.meta || {});
-        try { AndroidBridge.onlineManifest(epPick.workId); } catch (e) {}
+        /*
+         * 换线只切 key，不重拉 manifest：manifest 是全线路汇总，
+         * 集号稳定；重拉会走 __onOnlineManifest 把 lineKey 重置回
+         * 第一条线路（Master 报的点了又跳回第一个）。
+         */
       });
       lb.appendChild(b);
     });

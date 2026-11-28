@@ -42,8 +42,36 @@
   function render() {
     if (!work) return;
     root.setAttribute('data-state', work.kind === 'movie' ? 'movie' : 'tv');
-    if (work.posterUrl) B.q('[data-slot="od-poster"]').style.backgroundImage = 'url("' + work.posterUrl + '")';
-    /* hero 背景是主题色渐变（见 CSS），不再铺模糊剧照 —— 海报是唯一焦点 */
+    /* 沉浸海报轮播：TMDB 匹配到的多张头图，横向 scroll-snap */
+    var track = B.q('[data-slot="od-gallery"]');
+    var dots = B.q('[data-slot="od-dots"]');
+    track.innerHTML = '';
+    var slides = (work.gallery || []).filter(Boolean);
+    if (!slides.length && work.posterUrl) slides = [work.posterUrl];
+    if (!slides.length) {
+      var ph = document.createElement('div'); ph.className = 'od-slide ph'; track.appendChild(ph);
+    } else {
+      slides.forEach(function (url) {
+        var s = document.createElement('div');
+        s.className = 'od-slide';
+        s.style.backgroundImage = 'url("' + url + '")';
+        track.appendChild(s);
+      });
+    }
+    if (dots) {
+      dots.innerHTML = '';
+      if (slides.length > 1) {
+        slides.forEach(function (_, i) {
+          var d = document.createElement('i'); if (i === 0) d.className = 'on'; dots.appendChild(d);
+        });
+        /* 滚动时更新指示点 */
+        var dotEls = [].slice.call(dots.children);
+        B.q('[data-slot="od-gallery"]').addEventListener('scroll', function () {
+          var idx = Math.round(track.scrollLeft / track.clientWidth);
+          dotEls.forEach(function (d, i) { d.className = i === idx ? 'on' : ''; });
+        });
+      }
+    }
     B.q('[data-slot="od-title"]').textContent = work.title;
     var meta = B.q('[data-slot="od-meta"]');
     meta.innerHTML = '';
@@ -71,9 +99,15 @@
     creditsEl.innerHTML = '';
     (work.credits || []).slice(0, 12).forEach(function (c) {
       var d = document.createElement('div'); d.className = 'od-credit';
+      var av = document.createElement('div'); av.className = 'av';
+      if (c.avatarUrl) {
+        var img = document.createElement('img'); img.src = c.avatarUrl; img.alt = ''; av.appendChild(img);
+      } else {
+        av.textContent = (c.name || '?').slice(0, 1);
+      }
       var role = document.createElement('div'); role.className = 'role'; role.textContent = c.role;
       var name = document.createElement('div'); name.className = 'name'; name.textContent = c.name;
-      d.appendChild(role); d.appendChild(name); creditsEl.appendChild(d);
+      d.appendChild(av); d.appendChild(role); d.appendChild(name); creditsEl.appendChild(d);
     });
 
     /* 继续观看条：定位第一个未看完的集 */

@@ -974,6 +974,49 @@ class WebData(
         }.toString()
     }.getOrElse { err(it) }
 
+    /** 在线详情的 TMDB 匹配缓存（按 workId，进程内即可）。 */
+    private val onlineTmdbCache = java.util.concurrent.ConcurrentHashMap<String, TmdbClient.Detail?>()
+
+    /**
+     * 用 jianpian 的片名/年份去匹配 TMDB，取回海报墙/多张头图/演职员头像。
+     *
+     * ## 为什么匹配要严
+     *
+     * 错配比不配更糟 —— 海报张冠李戴，用户一眼就看出不对。
+     * 判据：中文/原文标题归一后相等（或包含），且年份差 ≤1。
+     * 没配 TMDB 凭证 / 没匹配上 → 返回 null，页面用 jianpian 自己的图兜底。
+     */
+    private suspend fun resolveTmdbDetail(
+        workId: String, title: String, year: Int, kind: String,
+    ): TmdbClient.Detail? {
+        if (onlineTmdbCache.containsKey(workId)) return onlineTmdbCache[workId]
+        val tmdb = viewModel.scrape.tmdb ?: return null
+        val isTv = kind != "movie"
+        val candidates = runCatching {
+            tmdb.searchBothLanguages(query = title, tv = isTv, year = year.takeIf { it > 0 })
+        }.getOrDefault(emptyList())
+        if (candidates.isEmpty()) {
+            onlineTmdbCache[workId] = null
+            return null
+        }
+        fun normalize(s: String) = s.trim().lowercase()
+            .replace(Regex("[\\s:：·・\\-—_（）()《》]"), "")
+        val wanted = normalize(title)
+        val best = candidates.firstOrNull { c ->
+            val nameOk = normalize(c.localizedName) == wanted ||
+                normalize(c.originalName) == wanted ||
+                normalize(c.originalName).contains(wanted) ||
+                wanted.contains(normalize(c.originalName))
+            val yearOk = c.year == null || year <= 0 || kotlin.math.abs(c.year - year) <= 1
+            nameOk && yearOk
+        }
+        val detail = if (best != null) {
+            runCatching { tmdb.detail(best.id, best.mediaType) }.getOrNull()
+        } else null
+        onlineTmdbCache[workId] = detail
+        return detail
+    }
+
     /**
      * 在线作品详情：作品元数据（本地记录）+ 每集进度（精确到分钟）。
      * 集名从 jianpian manifest 取 —— 只有用户点进详情时才调，低频。
@@ -991,6 +1034,13 @@ class WebData(
         val detail = runCatching { jianPian.workDetail(workId) }.onFailure {
             android.util.Log.w("WebData", "在线详情补全失败 workId=$workId: ${it.message}")
         }.getOrNull()
+        /* TMDB 匹配：海报墙/多张头图/演职员头像，与媒体库详情页一致 */
+        val tmdb = resolveTmdbDetail(
+            workId = workId,
+            title = detail?.title?.ifBlank { null } ?: w.optString("title"),
+            year = detail?.year?.takeIf { it > 0 } ?: w.optInt("year"),
+            kind = detail?.kind?.ifBlank { null } ?: w.optString("kind"),
+        )
         /* 集名从上游取；取不到就退化成「第 N 集」，不影响进度展示 */
         val names = runCatching {
             val m = jianPian.manifest(workId)
@@ -1009,13 +1059,27 @@ class WebData(
             put("year", detail?.year?.takeIf { it > 0 } ?: w.optInt("year"))
             put("area", detail?.area?.ifBlank { null } ?: w.optString("area"))
             put("language", detail?.language?.ifBlank { null } ?: w.optString("language"))
-            put("posterUrl", detail?.posterUrl?.ifBlank { null } ?: w.optString("posterUrl"))
-            /* 横版剧照优先，退化到海报 */
-            put("backdropUrl", detail?.backdropUrl?.ifBlank { null }
+            /* 匹配到 TMDB 就用它的海报墙（与媒体库详情页一致），否则 jianpian 兜底 */
+            put("tmdbId", tmdb?.id ?: 0)
+            put("posterUrl", tmdb?.posterUrl?.ifBlank { null }
+                ?: detail?.posterUrl?.ifBlank { null } ?: w.optString("posterUrl"))
+            /* 头图轮换：TMDB 的 images（多张），退化到 jianpian 的横版剧照 */
+            put("gallery", JSONArray().also { a ->
+                val urls = tmdb?.galleryUrls?.filter { it.isNotBlank() }.orEmpty().ifEmpty {
+                    listOfNotNull(detail?.backdropUrl?.ifBlank { null }
+                        ?: w.optString("backdropUrl").ifBlank { null })
+                }
+                urls.forEach { a.put(it) }
+            })
+            put("backdropUrl", tmdb?.backdropUrl?.ifBlank { null }
+                ?: detail?.backdropUrl?.ifBlank { null }
                 ?: w.optString("backdropUrl").ifBlank { w.optString("posterUrl") })
-            put("score", detail?.score?.takeIf { it > 0 } ?: w.optInt("score"))
+            put("score", tmdb?.voteAverage?.takeIf { it > 0 }?.toString()
+                ?: detail?.score?.takeIf { it > 0 }?.toString()
+                ?: w.optString("score"))
             put("heatScore", detail?.heatScore?.takeIf { it > 0 } ?: w.optInt("heatScore"))
-            put("synopsis", detail?.synopsis?.ifBlank { null } ?: w.optString("synopsis"))
+            put("synopsis", tmdb?.overview?.ifBlank { null }
+                ?: detail?.synopsis?.ifBlank { null } ?: w.optString("synopsis"))
             put("classes", JSONArray().also { a ->
                 (detail?.classes?.ifEmpty { null }
                     ?: w.optJSONArray("classes")?.let { arr ->
@@ -1023,6 +1087,14 @@ class WebData(
                     }.orEmpty()).forEach { a.put(it) }
             })
             put("credits", JSONArray().also { a ->
+                /*
+                 * 名单以 jianpian 为准（它给的演职员更全），TMDB 只用来补头像：
+                 * 按名字匹配 TMDB cast，命中就带上 avatarUrl。导演用 TMDB.director
+                 * 的名字匹配补头像。没匹配上 TMDB 时头像留空，前端回落首字。
+                 */
+                /* TMDB cast 是演员表（含头像路径），按名字建索引 */
+                val avatarByName = tmdb?.cast?.associate { c -> c.name.trim() to (c.avatarUrl ?: "") }
+                    .orEmpty().filter { it.value.isNotBlank() }
                 (detail?.credits?.ifEmpty { null }
                     ?: w.optJSONArray("credits")?.let { arr ->
                         (0 until arr.length()).mapNotNull { i ->
@@ -1031,7 +1103,12 @@ class WebData(
                         }
                     }.orEmpty()).forEach { c ->
                     a.put(JSONObject().apply {
-                        put("name", c.name); put("role", c.role); put("sortOrder", c.sortOrder)
+                        put("name", c.name)
+                        put("role", c.role)
+                        put("sortOrder", c.sortOrder)
+                        /* jianpian 名字 → TMDB cast 头像；导演 TMDB 没存头像，留空回落首字 */
+                        put("avatarUrl", avatarByName[c.name.trim()].orEmpty())
+                        put("character", "")
                     })
                 }
             })

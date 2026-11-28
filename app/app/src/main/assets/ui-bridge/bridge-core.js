@@ -113,12 +113,21 @@
     var theme = document.documentElement.getAttribute('data-theme') || 'teal';
     if (hasBridge()) {
       try {
-        var t = AndroidBridge.getTheme();
-        if (t) theme = t;
+        /* 渲染用解析后的主题：跟随系统 → indigo / dark（tokens.css 无 system 规则） */
+        var resolved = AndroidBridge.getResolvedTheme && AndroidBridge.getResolvedTheme();
+        if (resolved) theme = resolved;
       } catch (e) {}
     }
     document.documentElement.setAttribute('data-theme', theme);
-    var radioId = THEME_INPUT_MAP[theme];
+    /* 单选勾选仍用用户原始选择（「跟随系统」要勾在它自己身上） */
+    var selected = theme;
+    if (hasBridge()) {
+      try {
+        var chosen = AndroidBridge.getTheme();
+        if (chosen) selected = chosen;
+      } catch (e) {}
+    }
+    var radioId = THEME_INPUT_MAP[selected];
     var radio = radioId ? document.getElementById(radioId) : null;
     if (radio) radio.checked = true;
   }

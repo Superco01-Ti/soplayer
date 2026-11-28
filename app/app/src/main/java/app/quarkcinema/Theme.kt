@@ -263,14 +263,10 @@ object AppTheme {
             .getString(KEY_MODE, ThemeMode.DARK.name)
         mode = runCatching { ThemeMode.valueOf(name.orEmpty()) }
             .getOrDefault(ThemeMode.DARK)
-        // 恢复上次的浅色模板（「跟随系统」走浅色时要用）
-        rememberLight(mode)
     }
 
     fun set(context: Context, next: ThemeMode) {
         mode = next
-        // 记住这套浅色，供「跟随系统」走浅色时复用
-        rememberLight(next)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_MODE, next.name)
@@ -289,26 +285,10 @@ object AppTheme {
         ThemeMode.LIGHT_TEAL -> TealLightColors
         ThemeMode.LIGHT_VIOLET -> VioletLightColors
         /*
-         * 跟随系统：只区分深浅，不区分浅色模板。
-         *
-         * 「跟随系统 + 选哪个浅色模板」是两个正交的偏好，
-         * 但当前只有一个 mode 字段。简化处理：跟随系统时用
-         * 上次选中的浅色模板。
+         * 跟随系统（Master 定）：系统深色 → 深色；系统浅色 → 靛蓝。
+         * 固定靛蓝，不沿用上次选的浅色模板 —— 「默认靛蓝」是明确要求。
          */
-        ThemeMode.SYSTEM -> if (systemDark) DarkColors else lastLightColors
+        ThemeMode.SYSTEM -> if (systemDark) DarkColors else LightColors
     }
 
-    /**
-     * 上次选中的浅色模板。「跟随系统」走到浅色时用它。
-     *
-     * 默认用户现在这套（靛蓝）。
-     */
-    private var lastLightColors: AppColors = LightColors
-
-    /** 记下用户这次挑的浅色模板，供「跟随系统」复用。 */
-    private fun rememberLight(mode: ThemeMode) {
-        if (mode != ThemeMode.DARK && mode != ThemeMode.SYSTEM) {
-            lastLightColors = mode.colors
-        }
-    }
 }

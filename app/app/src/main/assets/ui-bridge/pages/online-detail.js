@@ -43,9 +43,7 @@
     if (!work) return;
     root.setAttribute('data-state', work.kind === 'movie' ? 'movie' : 'tv');
     if (work.posterUrl) B.q('[data-slot="od-poster"]').style.backgroundImage = 'url("' + work.posterUrl + '")';
-    /* 背景优先用横版剧照（backdrop），没有再退化到海报 */
-    var bg = work.backdropUrl || work.posterUrl;
-    if (bg) B.q('[data-slot="od-bg"]').style.backgroundImage = 'url("' + bg + '")';
+    /* hero 背景是主题色渐变（见 CSS），不再铺模糊剧照 —— 海报是唯一焦点 */
     B.q('[data-slot="od-title"]').textContent = work.title;
     var meta = B.q('[data-slot="od-meta"]');
     meta.innerHTML = '';

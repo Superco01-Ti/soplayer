@@ -110,7 +110,7 @@
     }
     m.content = 'width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no';
 
-    var theme = document.documentElement.getAttribute('data-theme') || 'teal';
+    var theme = document.documentElement.getAttribute('data-theme') || 'indigo';
     if (hasBridge()) {
       try {
         /* 渲染用解析后的主题：跟随系统 → indigo / dark（tokens.css 无 system 规则） */

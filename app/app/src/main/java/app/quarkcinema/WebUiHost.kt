@@ -284,7 +284,7 @@ fun WebUiHost(
             onGetTheme = { AppTheme.mode.webThemeName() },
             /*
              * 实际渲染主题：tokens.css 没有 data-theme="system"，
-             * 传入会落回默认墨青。跟随系统时解析成 indigo / dark。
+             * 传入会落回默认（靛蓝）而非真正跟随。解析成 indigo / dark。
              */
             onGetResolvedTheme = { requested ->
                 val mode = requested?.let { ThemeMode.byWebName(it) } ?: AppTheme.mode
@@ -664,9 +664,9 @@ class WebBridge(
     private val onDepthChanged: (Int) -> Unit = {},
     private val onNavigate: (String) -> Unit = {},
     private val onGoBack: (String) -> Unit = {},
-    private val onGetTheme: () -> String = { "teal" },
+    private val onGetTheme: () -> String = { "indigo" },
     /** 实际渲染主题解析：参数是要解析的模式，空=当前模式。跟随系统→indigo/dark。 */
-    private val onGetResolvedTheme: (String?) -> String = { "teal" },
+    private val onGetResolvedTheme: (String?) -> String = { "indigo" },
     private val onSetTheme: (String) -> Unit = {},
     private val onCatalog: () -> String = { "{}" },
     private val onWork: (Int) -> String = { "{}" },

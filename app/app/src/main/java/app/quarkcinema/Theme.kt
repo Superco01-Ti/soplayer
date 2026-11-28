@@ -254,15 +254,16 @@ object AppTheme {
     private const val PREFS = "app_theme"
     private const val KEY_MODE = "mode"
 
-    var mode by mutableStateOf(ThemeMode.DARK)
+    /* 默认靛蓝（Master 定）：浅色默认配色，与「跟随系统」的浅色一致。 */
+    var mode by mutableStateOf(ThemeMode.LIGHT)
         private set
 
     /** 启动时读一次。 */
     fun load(context: Context) {
         val name = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_MODE, ThemeMode.DARK.name)
+            .getString(KEY_MODE, ThemeMode.LIGHT.name)
         mode = runCatching { ThemeMode.valueOf(name.orEmpty()) }
-            .getOrDefault(ThemeMode.DARK)
+            .getOrDefault(ThemeMode.LIGHT)
     }
 
     fun set(context: Context, next: ThemeMode) {

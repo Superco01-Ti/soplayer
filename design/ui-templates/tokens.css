@@ -10,14 +10,32 @@
    只把「次要文字色」调深了 —— 原值在浅底上达不到 4.5:1。
    ============================================================ */
 
-/* ---------- 默认：墨青（Master 先验收的那套） ---------- */
-:root,
+/* ---------- 默认：靛蓝（Master 定，与「跟随系统」的浅色一致） ---------- */
+:root {
+  --bg:            #F4F5F9;
+  --surface:       #FFFFFF;
+  --surface-high:  #EAECF3;
+  --text:          #1A1D26;
+  --text-dim:      #59616F;   /* 原 #6B7280 只有 4.02:1，调深 */
+  --accent:        #4C5EE8;
+  --accent-solid:  #4C5EE8;
+  --accent-soft:   rgba(76, 94, 232, 0.035);
+  --divider:       #DCE0E8;
+  --success:       #15803D;
+  --warning:       #B45309;
+  --danger:        #DC2626;
+  --badge-score-bg: rgba(255, 255, 255, .94);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .06);
+  --shadow-md: 0 4px 16px rgba(0, 0, 0, .09);
+}
+
+/* ---------- 墨青（可选浅色模板，不再是默认） ---------- */
 [data-theme="teal"] {
   --bg:            #F6F8F8;
   --surface:       #FFFFFF;
   --surface-high:  #EAF0F0;
   --text:          #14201F;
-  --text-dim:      #5A6D6B;   /* 原 #6B7F7D 只有 3.97:1，调深到 5.05:1 */
+  --text-dim:      #5A6D6B;
   --accent:        #0E7A6E;
   --accent-solid:  #0E7A6E;
   --accent-soft:   rgba(14, 122, 110, 0.055);
@@ -25,9 +43,6 @@
   --success:       #047857;
   --warning:       #B45309;
   --danger:        #B91C1C;
-  --badge-score-bg: rgba(255, 255, 255, .94);
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .06);
-  --shadow-md: 0 4px 16px rgba(0, 0, 0, .09);
 }
 
 /* ---------- 靛蓝：冷静专业 ---------- */

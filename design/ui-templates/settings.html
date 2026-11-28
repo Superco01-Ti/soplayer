@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="teal" data-state="overview">
+<html lang="zh-CN" data-theme="indigo" data-state="overview">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -24,7 +24,7 @@
   }
 
   /* 默认 Teal 时点按任意主题卡即可当页实时预览；通过 tweaks.json 切全局主题时以全局为准 */
-  html[data-theme="teal"] .screen:has(#th-dark:checked) {
+  html[data-theme="indigo"] .screen:has(#th-dark:checked) {
     --bg: #0B0E14; --surface: #161B26; --surface-high: #1F2636;
     --text: #E8EDF7; --text-dim: #939DB2; --accent: #7888FF; --accent-solid: #4C5EE8;
     --accent-soft: rgba(120, 136, 255, 0.14); --divider: #232A38;
@@ -32,26 +32,26 @@
     --shadow-sm: 0 1px 3px rgba(0, 0, 0, .38);
     --shadow-md: 0 4px 16px rgba(0, 0, 0, .52);
   }
-  html[data-theme="teal"] .screen:has(#th-indigo:checked) {
+  html[data-theme="indigo"] .screen:has(#th-indigo:checked) {
     --bg: #F4F5F9; --surface: #FFFFFF; --surface-high: #EAECF3;
     --text: #1A1D26; --text-dim: #59616F; --accent: #4C5EE8; --accent-solid: #4C5EE8;
     --accent-soft: rgba(76, 94, 232, 0.035); --divider: #DCE0E8;
     --success: #15803D; --warning: #B45309; --danger: #DC2626;
   }
-  html[data-theme="teal"] .screen:has(#th-warm:checked) {
+  html[data-theme="indigo"] .screen:has(#th-warm:checked) {
     --bg: #FBF7F2; --surface: #FFFFFF; --surface-high: #F5EDE4;
     --text: #2B2118; --text-dim: #766757; --accent: #B84E1E; --accent-solid: #B84E1E;
     --accent-soft: rgba(184, 78, 30, 0.08); --divider: #EDE2D5;
     --success: #15803D; --warning: #B45309; --danger: #B91C1C;
   }
-  html[data-theme="teal"] .screen:has(#th-violet:checked) {
+  html[data-theme="indigo"] .screen:has(#th-violet:checked) {
     --bg: #FBF8FF; --surface: #FFFFFF; --surface-high: #F0EAF8;
     --text: #1D1A22; --text-dim: #66616B; --accent: #6750A4; --accent-solid: #6750A4;
     --accent-soft: rgba(103, 80, 164, 0.08); --divider: #E7E0EC;
     --success: #146C2E; --warning: #8A5100; --danger: #BA1A1A;
   }
   @media (prefers-color-scheme: dark) {
-    html[data-theme="teal"] .screen:has(#th-system:checked) {
+    html[data-theme="indigo"] .screen:has(#th-system:checked) {
       --bg: #0B0E14; --surface: #161B26; --surface-high: #1F2636;
       --text: #E8EDF7; --text-dim: #939DB2; --accent: #7888FF; --accent-solid: #4C5EE8;
       --accent-soft: rgba(120, 136, 255, 0.14); --divider: #232A38;
@@ -633,7 +633,7 @@
           <span class="th-desc">夜间观影更护眼</span>
         </label>
 
-        <input type="radio" name="theme" id="th-indigo" class="hid-ctrl th-inp">
+        <input type="radio" name="theme" id="th-indigo" class="hid-ctrl th-inp" checked>
         <label class="th-card" for="th-indigo" data-th="indigo">
           <div class="th-top">
             <span class="swatches">
@@ -643,7 +643,7 @@
             </span>
             <span class="th-name">靛蓝</span>
           </div>
-          <span class="th-desc">冷静专业 · 低饱和</span>
+          <span class="th-desc">冷静专业 · 默认配色</span>
         </label>
 
         <input type="radio" name="theme" id="th-warm" class="hid-ctrl th-inp">
@@ -659,7 +659,7 @@
           <span class="th-desc">温润纸感 · 影视杂志</span>
         </label>
 
-        <input type="radio" name="theme" id="th-teal" class="hid-ctrl th-inp" checked>
+        <input type="radio" name="theme" id="th-teal" class="hid-ctrl th-inp">
         <label class="th-card" for="th-teal" data-th="teal">
           <div class="th-top">
             <span class="swatches">
@@ -669,7 +669,7 @@
             </span>
             <span class="th-name">墨青</span>
           </div>
-          <span class="th-desc">清透沉稳 · 当前默认</span>
+          <span class="th-desc">清透沉稳</span>
         </label>
 
         <input type="radio" name="theme" id="th-violet" class="hid-ctrl th-inp">

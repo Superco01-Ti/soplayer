@@ -404,6 +404,13 @@ fun WebUiHost(
                 settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
+                    /*
+                     * 图片缓存：TMDB 海报带 Cache-Control max-age=一年，
+                     * LOAD_DEFAULT 让 WebView 走标准 HTTP 缓存（磁盘命中，
+                     * 缓存落在 App 私有 cacheDir，卸载自动清，不碰用户数据）。
+                     * 不用已废弃的 AppCache API。
+                     */
+                    cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
                     useWideViewPort = false
                     loadWithOverviewMode = false
                     builtInZoomControls = false

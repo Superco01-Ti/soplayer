@@ -329,8 +329,8 @@
       var applied = v;
       if (hasBridge()) {
         try {
-          /* 传 v 而不是读当前 mode：setTheme 异步入队，此刻 mode 还是旧值 */
-          var r = AndroidBridge.getResolvedTheme && AndroidBridge.getResolvedTheme(v);
+          /* setTheme 已同步设 mode，这里读到的是新值 */
+          var r = AndroidBridge.getResolvedTheme && AndroidBridge.getResolvedTheme();
           if (r) applied = r;
         } catch (err) {}
       }

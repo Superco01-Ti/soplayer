@@ -286,19 +286,23 @@ fun WebUiHost(
              * 实际渲染主题：tokens.css 没有 data-theme="system"，
              * 传入会落回默认（靛蓝）而非真正跟随。解析成 indigo / dark。
              */
-            onGetResolvedTheme = { requested ->
-                val mode = requested?.let { ThemeMode.byWebName(it) } ?: AppTheme.mode
-                if (mode == ThemeMode.SYSTEM) {
+            onGetResolvedTheme = {
+                if (AppTheme.mode == ThemeMode.SYSTEM) {
                     val night = appCtx.resources.configuration.uiMode and
                         android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
                         android.content.res.Configuration.UI_MODE_NIGHT_YES
                     if (night) "dark" else "indigo"
                 } else {
-                    mode.webThemeName()
+                    AppTheme.mode.webThemeName()
                 }
             },
+            /*
+             * 同步设 mode —— AppTheme.set 里 mode 是 mutableStateOf（同步写），
+             * 只有 SharedPreferences 落盘是 apply()（异步但不影响读）。
+             * 不能 mainHandler.post：点击后立刻 getResolvedTheme() 会读到旧值。
+             */
             onSetTheme = { value ->
-                mainHandler.post { ThemeMode.byWebName(value)?.let { AppTheme.set(appCtx, it) } }
+                ThemeMode.byWebName(value)?.let { AppTheme.set(appCtx, it) }
             },
             onCatalog = { data?.catalog() ?: "{}" },
             onWork = { id -> data?.work(id) ?: "{}" },
@@ -665,8 +669,8 @@ class WebBridge(
     private val onNavigate: (String) -> Unit = {},
     private val onGoBack: (String) -> Unit = {},
     private val onGetTheme: () -> String = { "indigo" },
-    /** 实际渲染主题解析：参数是要解析的模式，空=当前模式。跟随系统→indigo/dark。 */
-    private val onGetResolvedTheme: (String?) -> String = { "indigo" },
+    /** 实际渲染主题解析：跟随系统→indigo/dark。 */
+    private val onGetResolvedTheme: () -> String = { "indigo" },
     private val onSetTheme: (String) -> Unit = {},
     private val onCatalog: () -> String = { "{}" },
     private val onWork: (Int) -> String = { "{}" },
@@ -897,13 +901,9 @@ class WebBridge(
     @JavascriptInterface
     fun getTheme(): String = onGetTheme()
 
-    /**
-     * 实际渲染主题：跟随系统时给出 indigo / dark，供页面设 data-theme。
-     * @param forceMode 可选：指定要解析的模式（如切到「跟随系统」的瞬间，
-     *   setTheme 还在主线程队列里，直接读 mode 会拿到旧值）。
-     */
+    /** 实际渲染主题：跟随系统时给出 indigo / dark，供页面设 data-theme。 */
     @JavascriptInterface
-    fun getResolvedTheme(forceMode: String? = null): String = onGetResolvedTheme(forceMode)
+    fun getResolvedTheme(): String = onGetResolvedTheme()
 
     @JavascriptInterface
     fun setTheme(value: String) = onSetTheme(value)

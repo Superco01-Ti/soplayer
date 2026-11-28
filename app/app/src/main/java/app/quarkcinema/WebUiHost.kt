@@ -286,14 +286,15 @@ fun WebUiHost(
              * 实际渲染主题：tokens.css 没有 data-theme="system"，
              * 传入会落回默认墨青。跟随系统时解析成 indigo / dark。
              */
-            onGetResolvedTheme = {
-                if (AppTheme.mode == ThemeMode.SYSTEM) {
+            onGetResolvedTheme = { requested ->
+                val mode = requested?.let { ThemeMode.byWebName(it) } ?: AppTheme.mode
+                if (mode == ThemeMode.SYSTEM) {
                     val night = appCtx.resources.configuration.uiMode and
                         android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
                         android.content.res.Configuration.UI_MODE_NIGHT_YES
                     if (night) "dark" else "indigo"
                 } else {
-                    AppTheme.mode.webThemeName()
+                    mode.webThemeName()
                 }
             },
             onSetTheme = { value ->
@@ -664,8 +665,8 @@ class WebBridge(
     private val onNavigate: (String) -> Unit = {},
     private val onGoBack: (String) -> Unit = {},
     private val onGetTheme: () -> String = { "teal" },
-    /** 实际渲染用的主题（「跟随系统」解析成 indigo / dark），与用户选择分开。 */
-    private val onGetResolvedTheme: () -> String = { "teal" },
+    /** 实际渲染主题解析：参数是要解析的模式，空=当前模式。跟随系统→indigo/dark。 */
+    private val onGetResolvedTheme: (String?) -> String = { "teal" },
     private val onSetTheme: (String) -> Unit = {},
     private val onCatalog: () -> String = { "{}" },
     private val onWork: (Int) -> String = { "{}" },
@@ -896,9 +897,13 @@ class WebBridge(
     @JavascriptInterface
     fun getTheme(): String = onGetTheme()
 
-    /** 实际渲染主题：跟随系统时给出 indigo / dark，供页面设 data-theme。 */
+    /**
+     * 实际渲染主题：跟随系统时给出 indigo / dark，供页面设 data-theme。
+     * @param forceMode 可选：指定要解析的模式（如切到「跟随系统」的瞬间，
+     *   setTheme 还在主线程队列里，直接读 mode 会拿到旧值）。
+     */
     @JavascriptInterface
-    fun getResolvedTheme(): String = onGetResolvedTheme()
+    fun getResolvedTheme(forceMode: String? = null): String = onGetResolvedTheme(forceMode)
 
     @JavascriptInterface
     fun setTheme(value: String) = onSetTheme(value)

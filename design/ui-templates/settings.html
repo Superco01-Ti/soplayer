@@ -174,37 +174,27 @@
     color: var(--text-dim);
     line-height: 1.35;
   }
-  /* 选中高亮：默认 teal 时跟随当页 radio；切了全局 data-theme 时高亮全局对应项 */
-  html[data-theme="teal"] .th-inp:checked + .th-card,
-  html[data-theme="dark"] .th-card[data-th="dark"],
-  html[data-theme="indigo"] .th-card[data-th="indigo"],
-  html[data-theme="warm"] .th-card[data-th="warm"],
-  html[data-theme="violet"] .th-card[data-th="violet"],
-  html[data-theme="system"] .th-card[data-th="system"] {
+  /*
+   * 选中高亮只看 radio 的 checked（用户选择）——
+   * data-theme 现在表示「实际配色」（跟随系统时是 indigo/dark），
+   * 拿它判断选中会把「跟随系统」错误高亮成靛蓝/深色。
+   */
+  .th-inp:checked + .th-card {
     border-color: var(--accent);
     background: var(--accent-soft);
   }
-  html[data-theme="teal"] .th-inp:checked + .th-card .th-name,
-  html[data-theme="dark"] .th-card[data-th="dark"] .th-name,
-  html[data-theme="indigo"] .th-card[data-th="indigo"] .th-name,
-  html[data-theme="warm"] .th-card[data-th="warm"] .th-name,
-  html[data-theme="violet"] .th-card[data-th="violet"] .th-name,
-  html[data-theme="system"] .th-card[data-th="system"] .th-name {
+  .th-inp:checked + .th-card .th-name {
     color: var(--accent);
   }
 
   .theme-lbl { display: none; }
-  html[data-theme="teal"] .set-group:has(#th-dark:checked) .th-l-dark,
-  html[data-theme="teal"] .set-group:has(#th-indigo:checked) .th-l-indigo,
-  html[data-theme="teal"] .set-group:has(#th-warm:checked) .th-l-warm,
-  html[data-theme="teal"] .set-group:has(#th-teal:checked) .th-l-teal,
-  html[data-theme="teal"] .set-group:has(#th-violet:checked) .th-l-violet,
-  html[data-theme="teal"] .set-group:has(#th-system:checked) .th-l-system,
-  html[data-theme="dark"] .th-l-dark,
-  html[data-theme="indigo"] .th-l-indigo,
-  html[data-theme="warm"] .th-l-warm,
-  html[data-theme="violet"] .th-l-violet,
-  html[data-theme="system"] .th-l-system { display: inline; }
+  /* 分组标题也只看 checked，与 data-theme（实际配色）解耦 */
+  .set-group:has(#th-dark:checked) .th-l-dark,
+  .set-group:has(#th-indigo:checked) .th-l-indigo,
+  .set-group:has(#th-warm:checked) .th-l-warm,
+  .set-group:has(#th-teal:checked) .th-l-teal,
+  .set-group:has(#th-violet:checked) .th-l-violet,
+  .set-group:has(#th-system:checked) .th-l-system { display: inline; }
 
   /* ---------- 开关 ---------- */
   .row-sw { cursor: pointer; }

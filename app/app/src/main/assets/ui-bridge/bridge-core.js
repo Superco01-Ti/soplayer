@@ -322,7 +322,19 @@
       if (hasBridge()) {
         try { AndroidBridge.setTheme(v); } catch (err) {}
       }
-      document.documentElement.setAttribute('data-theme', v);
+      /*
+       * 跟随系统不能直接把 data-theme 设成 system —— tokens.css 没有
+       * 这个规则，会落回默认墨青。用 bridge 同步解析成 indigo / dark。
+       */
+      var applied = v;
+      if (hasBridge()) {
+        try {
+          /* 传 v 而不是读当前 mode：setTheme 异步入队，此刻 mode 还是旧值 */
+          var r = AndroidBridge.getResolvedTheme && AndroidBridge.getResolvedTheme(v);
+          if (r) applied = r;
+        } catch (err) {}
+      }
+      document.documentElement.setAttribute('data-theme', applied);
     }, true);
   }
 

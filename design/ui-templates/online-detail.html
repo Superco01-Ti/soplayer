@@ -216,6 +216,8 @@
     <div class="hero-info">
       <h1 class="od-title" data-slot="od-title">谷雨</h1>
       <div class="od-meta" data-slot="od-meta"></div>
+      <!-- 类型标签跟标题/meta 成一组，消掉 meta 与标签之间的空白断层 -->
+      <div class="od-tags" data-slot="od-tags"></div>
     </div>
   </div>
 
@@ -223,7 +225,6 @@
   <div class="scroll od-scroll">
 
   <div class="od-info">
-    <div class="od-tags" data-slot="od-tags"></div>
     <input type="checkbox" id="od-syn-toggle" class="od-syn-toggle">
     <p class="od-overview" data-slot="od-overview"></p>
     <label class="od-more-btn" id="od-more-btn" for="od-syn-toggle" data-slot="od-more-btn">

@@ -682,6 +682,8 @@
       posterUrl: w.posterUrl, backdropUrl: w.backdropUrl, score: w.score,
       language: w.language, synopsis: w.synopsis, heatScore: w.heatScore,
       classes: w.classes || [], credits: w.credits || [],
+      /* 真实总集数从 manifest 取 */
+      epTotal: (d.episodes || []).length,
     };
     epPick.lines = d.lines || [];
     epPick.episodes = d.episodes || [];

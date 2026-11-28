@@ -1104,6 +1104,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                                         )
                                     }
                                 }.orEmpty(),
+                                epTotal = m?.optInt("epTotal", 0) ?: 0,
                             ))
                         }
                     },

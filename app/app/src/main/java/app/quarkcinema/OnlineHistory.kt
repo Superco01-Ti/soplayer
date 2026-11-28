@@ -44,12 +44,16 @@ object OnlineHistory {
         heatScore: Int = 0,
         classes: List<String> = emptyList(),
         credits: List<OnlineCredit> = emptyList(),
+        epTotal: Int = 0,
     ) {
         if (workId.isBlank()) return
         val all = load(context)
+        val oldTotal = all.firstOrNull { it.optString("workId") == workId }?.optInt("epTotal") ?: 0
         val updated = LinkedHashMap<String, JSONObject>().apply {
             all.forEach { put(it.optString("workId"), it) }
             put(workId, JSONObject().apply {
+                /* 总集数只在本次有值时更新，避免旧调用方传 0 抹掉已有数据 */
+                put("epTotal", if (epTotal > 0) epTotal else oldTotal)
                 put("workId", workId)
                 put("title", title.ifBlank { workId })
                 put("kind", kind.ifBlank { "series" })

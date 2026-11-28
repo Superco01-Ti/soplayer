@@ -911,7 +911,7 @@ class WebData(
         posterUrl: String = "", score: Int = 0,
         language: String = "", synopsis: String = "", backdropUrl: String = "",
         heatScore: Int = 0, classes: List<String> = emptyList(),
-        credits: List<OnlineCredit> = emptyList(),
+        credits: List<OnlineCredit> = emptyList(), epTotal: Int = 0,
     ): String = runCatching {
         val pb = jianPian.mediaAccess(workId, episodeIndex, lineKey)
         if (pb.url.isBlank()) throw IllegalStateException("没拿到播放地址")
@@ -931,7 +931,7 @@ class WebData(
         /* 记一条个人历史（按 workId 去重，保留最新元数据） */
         OnlineHistory.record(
             viewModel.getApplication(), workId, title, kind, year, area, posterUrl, score,
-            language, synopsis, backdropUrl, heatScore, classes, credits,
+            language, synopsis, backdropUrl, heatScore, classes, credits, epTotal,
         )
         viewModel.goPlay(session, title, PlayOrigin.FromOnline(workId))
         JSONObject().put("ok", true).toString()
@@ -964,7 +964,8 @@ class WebData(
                         put("area", w.optString("area"))
                         put("posterUrl", w.optString("posterUrl"))
                         put("score", w.optInt("score"))
-                        put("epTotal", eps.size)
+                        /* 真实总集数取播放时存下的 manifest 集数；没存过才退化成已看集数 */
+                        put("epTotal", w.optInt("epTotal").takeIf { it > 0 } ?: eps.size)
                         put("epWatched", watched.size)
                         put("minutes", totalMin)
                         put("hasProgress", watched.isNotEmpty())

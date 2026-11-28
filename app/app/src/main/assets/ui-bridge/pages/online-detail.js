@@ -202,6 +202,8 @@
       heatScore: work ? work.heatScore : 0,
       classes: work ? (work.classes || []) : [],
       credits: work ? (work.credits || []) : [],
+      /* 真实总集数从 manifest 取（详情页 episodes 只含有进度的集，不能用） */
+      epTotal: (d.episodes || []).length,
     });
     AndroidBridge.playOnline(workId, pendingIndex, line, meta);
   };

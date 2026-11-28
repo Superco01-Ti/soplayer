@@ -393,6 +393,15 @@
     color: var(--text-dim);
     line-height: var(--lh-normal);
   }
+  .inline-link { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+  /* 教程入口：整行可点，44px 点击区 */
+  .guide-link {
+    display: inline-flex; align-items: center; gap: 6px;
+    min-height: 44px; margin-top: var(--sp-1);
+    color: var(--accent); font-size: var(--fs-caption);
+    font-weight: var(--fw-medium); text-decoration: none;
+  }
+  .guide-link svg { flex-shrink: 0; }
   .tmdb-attr {
     margin-top: var(--sp-2);
     padding: 8px 10px;
@@ -746,7 +755,13 @@
             <label class="cfg-btn" for="tmdb-save">保存</label>
           </div>
           <div class="fb-banner fb-tmdb">凭证格式校验通过，已更新本地 TMDB 配置。</div>
-          <div class="hint-box">免费申请：themoviedb.org → 设置 → API</div>
+          <div class="hint-box">
+            免费申请：<a class="inline-link" href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener">themoviedb.org/settings/api</a> → 设置 → API
+          </div>
+          <a class="guide-link" href="tmdb-guide.html">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 1.7-2.5 2-2.5 4"/><path d="M12 17h.01"/></svg>
+            什么是 TMDB？如何配置？
+          </a>
           <div class="tmdb-attr">本产品使用 TMDB API，但未获得 TMDB 官方认可或认证。</div>
         </div>
       </div>

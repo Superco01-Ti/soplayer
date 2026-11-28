@@ -59,6 +59,23 @@
     display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
   }
 
+  /* 类型标签 */
+  .od-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: var(--sp-2); }
+  .od-tags span {
+    padding: 3px 9px; border-radius: var(--radius-pill);
+    background: var(--surface); border: 1px solid var(--divider);
+    color: var(--text-dim); font-size: 11px;
+  }
+  /* 演职员（站点 credits，按 sort_order 排） */
+  .od-credits {
+    display: flex; gap: var(--sp-4); margin-top: var(--sp-3);
+    overflow-x: auto; scrollbar-width: none; padding-bottom: 2px;
+  }
+  .od-credits::-webkit-scrollbar { display: none; }
+  .od-credit { flex: 0 0 auto; text-align: center; }
+  .od-credit .role { font-size: 10px; color: var(--text-dim); }
+  .od-credit .name { font-size: var(--fs-caption); font-weight: var(--fw-medium); margin-top: 1px; }
+
   /* 继续观看条 */
   .od-resume {
     display: flex; align-items: center; gap: var(--sp-3);
@@ -142,7 +159,9 @@
   <div class="od-info">
     <h1 class="od-title" data-slot="od-title">谷雨</h1>
     <div class="od-meta" data-slot="od-meta"></div>
+    <div class="od-tags" data-slot="od-tags"></div>
     <p class="od-overview" data-slot="od-overview"></p>
+    <div class="od-credits" data-slot="od-credits"></div>
   </div>
 
   <div class="od-resume" data-slot="od-resume" data-mock-show="work.hasProgress">

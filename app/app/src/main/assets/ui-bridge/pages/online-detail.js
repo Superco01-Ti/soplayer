@@ -33,24 +33,49 @@
     return Math.floor(m / 60) + ' 小时 ' + (m % 60) + ' 分';
   }
 
+  /* 站点 kind 有 8 种，前端统一映射成中文 */
+  var KIND_CN = {
+    movie: '电影', series: '剧集', anime: '动漫', variety: '综艺',
+    documentary: '纪录片', short: '短剧', sports: '体育', adult: '其他'
+  };
+
   function render() {
     if (!work) return;
     root.setAttribute('data-state', work.kind === 'movie' ? 'movie' : 'tv');
-    if (work.posterUrl) {
-      B.q('[data-slot="od-poster"]').style.backgroundImage = 'url("' + work.posterUrl + '")';
-      B.q('[data-slot="od-bg"]').style.backgroundImage = 'url("' + work.posterUrl + '")';
-    }
+    if (work.posterUrl) B.q('[data-slot="od-poster"]').style.backgroundImage = 'url("' + work.posterUrl + '")';
+    /* 背景优先用横版剧照（backdrop），没有再退化到海报 */
+    var bg = work.backdropUrl || work.posterUrl;
+    if (bg) B.q('[data-slot="od-bg"]').style.backgroundImage = 'url("' + bg + '")';
     B.q('[data-slot="od-title"]').textContent = work.title;
     var meta = B.q('[data-slot="od-meta"]');
     meta.innerHTML = '';
-    var bits = [String(work.year || ''), work.area || '', work.kind === 'movie' ? '电影' : '剧集'];
+    var bits = [String(work.year || ''), work.area || '', work.language || '', KIND_CN[work.kind] || '剧集'];
     if (work.score) bits.unshift('★ ' + work.score);
+    if (work.heatScore) bits.push('热度 ' + work.heatScore);
     bits.filter(Boolean).forEach(function (t, i) {
       if (i) { var s = document.createElement('span'); s.className = 'dot-sep'; meta.appendChild(s); }
       var span = document.createElement('span');
       if (String(t).indexOf('★') === 0) span.className = 'od-score';
       span.textContent = t;
       meta.appendChild(span);
+    });
+
+    /* 类型标签 */
+    var tagsEl = B.q('[data-slot="od-tags"]');
+    tagsEl.innerHTML = '';
+    (work.classes || []).forEach(function (t) {
+      var s = document.createElement('span'); s.textContent = t; tagsEl.appendChild(s);
+    });
+    /* 简介 */
+    B.q('[data-slot="od-overview"]').textContent = work.synopsis || '';
+    /* 演职员 */
+    var creditsEl = B.q('[data-slot="od-credits"]');
+    creditsEl.innerHTML = '';
+    (work.credits || []).slice(0, 12).forEach(function (c) {
+      var d = document.createElement('div'); d.className = 'od-credit';
+      var role = document.createElement('div'); role.className = 'role'; role.textContent = c.role;
+      var name = document.createElement('div'); name.className = 'name'; name.textContent = c.name;
+      d.appendChild(role); d.appendChild(name); creditsEl.appendChild(d);
     });
 
     /* 继续观看条：定位第一个未看完的集 */
@@ -141,7 +166,13 @@
       year: work ? work.year : 0,
       area: work ? work.area : '',
       posterUrl: work ? work.posterUrl : '',
+      backdropUrl: work ? work.backdropUrl : '',
       score: work ? work.score : 0,
+      language: work ? work.language : '',
+      synopsis: work ? work.synopsis : '',
+      heatScore: work ? work.heatScore : 0,
+      classes: work ? (work.classes || []) : [],
+      credits: work ? (work.credits || []) : [],
     });
     AndroidBridge.playOnline(workId, pendingIndex, line, meta);
   };

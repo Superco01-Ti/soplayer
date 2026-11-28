@@ -646,7 +646,10 @@
         '</div><div class="body"><div class="name"></div><div class="sub"></div></div>';
       var nameEl = B.q('.name', item);
       nameEl.textContent = w.title;
-      var bits = [String(w.year || ''), w.area || '', w.kind === 'movie' ? '\u7535\u5f71' : '\u5267\u96c6', w.remarks || ''].filter(Boolean);
+      var KIND_CN = {movie:'\u7535\u5f71',series:'\u5267\u96c6',anime:'\u52a8\u6f2b',variety:'\u7efc\u827a',documentary:'\u7eaa\u5f55\u7247',short:'\u77ed\u5267',sports:'\u4f53\u80b2',adult:'\u5176\u4ed6'};
+      var bits = [String(w.year || ''), w.area || '', w.language || '', KIND_CN[w.kind] || '\u5267\u96c6', w.remarks || ''];
+      if (w.score) bits.unshift('\u2605 ' + w.score);
+      bits = bits.filter(Boolean);
       B.q('.sub', item).textContent = bits.join(' \u00b7 ');
       item.addEventListener('click', function (ev) {
         ev.preventDefault();
@@ -673,6 +676,13 @@
     pendingOnlineWork = null;
     epPick.workId = d.workId;
     epPick.title = w.title;
+    /* 播放落盘要带完整元数据（标题/海报/简介/演职员…），不是光一个标题串 */
+    epPick.meta = {
+      title: w.title, kind: w.kind, year: w.year, area: w.area,
+      posterUrl: w.posterUrl, backdropUrl: w.backdropUrl, score: w.score,
+      language: w.language, synopsis: w.synopsis, heatScore: w.heatScore,
+      classes: w.classes || [], credits: w.credits || [],
+    };
     epPick.lines = d.lines || [];
     epPick.episodes = d.episodes || [];
     epPick.lineKey = epPick.lines.length ? epPick.lines[0].key : '';
@@ -688,7 +698,8 @@
     if (!epPick.lineKey) { showStatus('\u6ca1\u6709\u53ef\u7528\u7684\u64ad\u653e\u7ebf\u8def'); return; }
     closeEpPicker();
     try {
-      AndroidBridge.playOnline(epPick.workId, index, epPick.lineKey, epPick.title);
+      AndroidBridge.playOnline(epPick.workId, index, epPick.lineKey,
+        JSON.stringify(epPick.meta || { title: epPick.title }));
     } catch (e) { showStatus('\u64ad\u653e\u8c03\u7528\u5931\u8d25'); }
   }
 
@@ -717,7 +728,7 @@
         B.qa('[data-slot="ep-lines"] button').forEach(function (x) { x.classList.remove('on'); });
         b.classList.add('on');
         /* 换线路：集数可能变，重新拉 manifest（保留当前作品） */
-        pendingOnlineWork = { id: epPick.workId, title: epPick.title, kind: 'series' };
+        pendingOnlineWork = Object.assign({ id: epPick.workId }, epPick.meta || {});
         try { AndroidBridge.onlineManifest(epPick.workId); } catch (e) {}
       });
       lb.appendChild(b);

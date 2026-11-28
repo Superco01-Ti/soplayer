@@ -183,8 +183,15 @@ class JianPianClient(private val context: Context) {
 
     /** 搜索作品：返回 items（title/poster_url/year/kind/id…）。 */
     suspend fun search(keyword: String, page: Int = 1, pageSize: Int = 30): List<OnlineWork> =
-        api("/api/v1/search", mapOf("q" to keyword, "page" to page, "pageSize" to pageSize))
+        api("/api/v1/search", mapOf("q" to keyword, "page" to page, "page_size" to pageSize))
             .optJSONArray("items").orEmpty().map { parseWork(it as JSONObject) }
+
+    /**
+     * 作品详情：比搜索结果多出 credits（演职员）/classes（标签）/
+     * backdrop_url（横版剧照）/heat_score/score/summary。
+     * 站点数据里这些字段只在详情接口给，搜索结果里是 null。
+     */
+    suspend fun workDetail(workId: String): OnlineWork = parseWork(api("/api/v1/works/$workId"))
 
     /** 播放清单：剧集的集列表 + 线路列表。 */
     suspend fun manifest(workId: String): JSONObject = api("/api/v1/works/$workId/playback-manifest")
@@ -215,13 +222,49 @@ class JianPianClient(private val context: Context) {
         id = o.optString("id"),
         title = o.optString("title"),
         originalTitle = o.optString("original_title"),
-        kind = o.optString("kind"),
+        kind = normalizeKind(o.optString("kind")),
         year = o.optInt("year"),
         area = o.optString("area"),
+        language = o.optString("language"),
         score = o.optInt("score"),
         posterUrl = o.optString("poster_url"),
+        backdropUrl = o.optString("backdrop_url"),
         remarks = o.optString("remarks"),
+        synopsis = o.optString("synopsis").ifBlank { o.optString("summary") },
+        heatScore = o.optInt("heat_score"),
+        classes = o.optJSONArray("classes")?.let { arr ->
+            (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }
+        }.orEmpty(),
+        credits = o.optJSONArray("credits")?.let { arr ->
+            (0 until arr.length()).mapNotNull { i ->
+                /* 上游 credits 数组里混过非对象元素，强转会炸整个详情；跳过即可 */
+                val j = arr.optJSONObject(i) ?: return@mapNotNull null
+                OnlineCredit(
+                    name = j.optString("name"),
+                    role = normalizeRole(j.optString("role")),
+                    sortOrder = j.optInt("sort_order"),
+                )
+            }.filter { it.name.isNotBlank() }.sortedBy { it.sortOrder }
+        }.orEmpty(),
     )
+
+    /** 站点 kind 有 8 种；归一到展示层可用的分类。 */
+    private fun normalizeKind(k: String): String = when (k.lowercase()) {
+        "movie" -> "movie"
+        "anime" -> "anime"
+        "variety" -> "variety"
+        "doc", "documentary" -> "documentary"
+        "short", "short_drama" -> "short"
+        "sports" -> "sports"
+        "adult" -> "adult"
+        else -> "series"  // series 及未知一律按剧集处理，不再误归成电影
+    }
+
+    private fun normalizeRole(r: String): String = when (r.lowercase()) {
+        "director" -> "导演"
+        "writer" -> "编剧"
+        else -> "演员"
+    }
 
     companion object {
         private const val BASE = "https://h5.jianpian.tv"
@@ -237,13 +280,22 @@ data class OnlineWork(
     val id: String,
     val title: String,
     val originalTitle: String,
-    val kind: String,          // movie / series
+    val kind: String,          // movie / series / anime / variety / documentary / short / sports / adult
     val year: Int,
     val area: String,
+    val language: String,
     val score: Int,
     val posterUrl: String,
+    val backdropUrl: String,   // 横版剧照（详情页背景，优先于海报）
     val remarks: String,
+    val synopsis: String,
+    val heatScore: Int,
+    val classes: List<String>,
+    val credits: List<OnlineCredit>,
 )
+
+/** 演职员：role 已归一成中文（演员/导演/编剧）。 */
+data class OnlineCredit(val name: String, val role: String, val sortOrder: Int)
 
 data class OnlineEpisode(val key: String, val index: Int, val name: String)
 

@@ -38,6 +38,12 @@ object OnlineHistory {
         area: String,
         posterUrl: String,
         score: Int,
+        language: String = "",
+        synopsis: String = "",
+        backdropUrl: String = "",
+        heatScore: Int = 0,
+        classes: List<String> = emptyList(),
+        credits: List<OnlineCredit> = emptyList(),
     ) {
         if (workId.isBlank()) return
         val all = load(context)
@@ -51,6 +57,20 @@ object OnlineHistory {
                 put("area", area)
                 put("posterUrl", posterUrl)
                 put("score", score)
+                put("language", language)
+                put("synopsis", synopsis)
+                put("backdropUrl", backdropUrl)
+                put("heatScore", heatScore)
+                put("classes", JSONArray().also { a -> classes.forEach { a.put(it) } })
+                put("credits", JSONArray().also { a ->
+                    credits.forEach { c ->
+                        a.put(JSONObject().apply {
+                            put("name", c.name)
+                            put("role", c.role)
+                            put("sortOrder", c.sortOrder)
+                        })
+                    }
+                })
                 put("lastPlayed", System.currentTimeMillis())
             })
         }

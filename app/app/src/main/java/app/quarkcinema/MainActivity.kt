@@ -1087,6 +1087,23 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                                 area = m?.optString("area", "").orEmpty(),
                                 posterUrl = m?.optString("posterUrl", "").orEmpty(),
                                 score = m?.optInt("score", 0) ?: 0,
+                                language = m?.optString("language", "").orEmpty(),
+                                synopsis = m?.optString("synopsis", "").orEmpty(),
+                                backdropUrl = m?.optString("backdropUrl", "").orEmpty(),
+                                heatScore = m?.optInt("heatScore", 0) ?: 0,
+                                classes = m?.optJSONArray("classes")?.let { a ->
+                                    (0 until a.length()).map { a.optString(it) }
+                                }.orEmpty(),
+                                credits = m?.optJSONArray("credits")?.let { a ->
+                                    (0 until a.length()).mapNotNull { i ->
+                                        val c = a.optJSONObject(i) ?: return@mapNotNull null
+                                        OnlineCredit(
+                                            name = c.optString("name"),
+                                            role = c.optString("role"),
+                                            sortOrder = c.optInt("sortOrder"),
+                                        )
+                                    }
+                                }.orEmpty(),
                             ))
                         }
                     },

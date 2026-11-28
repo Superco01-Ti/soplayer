@@ -867,8 +867,14 @@ class WebData(
                         put("kind", w.kind)
                         put("year", w.year)
                         put("area", w.area)
+                        put("language", w.language)
+                        put("score", w.score)
                         put("posterUrl", w.posterUrl)
+                        put("backdropUrl", w.backdropUrl)
                         put("remarks", w.remarks)
+                        put("synopsis", w.synopsis)
+                        put("heatScore", w.heatScore)
+                        put("classes", JSONArray().also { a -> w.classes.forEach { a.put(it) } })
                     })
                 }
             })
@@ -903,6 +909,9 @@ class WebData(
         workId: String, episodeIndex: Int, lineKey: String, title: String,
         kind: String = "series", year: Int = 0, area: String = "",
         posterUrl: String = "", score: Int = 0,
+        language: String = "", synopsis: String = "", backdropUrl: String = "",
+        heatScore: Int = 0, classes: List<String> = emptyList(),
+        credits: List<OnlineCredit> = emptyList(),
     ): String = runCatching {
         val pb = jianPian.mediaAccess(workId, episodeIndex, lineKey)
         if (pb.url.isBlank()) throw IllegalStateException("没拿到播放地址")
@@ -921,7 +930,8 @@ class WebData(
         )
         /* 记一条个人历史（按 workId 去重，保留最新元数据） */
         OnlineHistory.record(
-            viewModel.getApplication(), workId, title, kind, year, area, posterUrl, score
+            viewModel.getApplication(), workId, title, kind, year, area, posterUrl, score,
+            language, synopsis, backdropUrl, heatScore, classes, credits,
         )
         viewModel.goPlay(session, title, PlayOrigin.FromOnline(workId))
         JSONObject().put("ok", true).toString()
@@ -973,6 +983,14 @@ class WebData(
         val w = OnlineHistory.find(app, workId)
             ?: return@runCatching JSONObject().put("ok", false).put("error", "没有这条观看记录").toString()
         val progress = PlaybackProgress.onlineWorkProgress(app, workId).associateBy { it.index }
+        /*
+         * 详情字段（演职员/标签/横版剧照/热度/简介）只在作品详情接口给，
+         * 搜索结果里是 null。这里是匿名端点，不碰登录、不上传个人信息。
+         * 取不到就退化用本地记录里播放时存的字段。
+         */
+        val detail = runCatching { jianPian.workDetail(workId) }.onFailure {
+            android.util.Log.w("WebData", "在线详情补全失败 workId=$workId: ${it.message}")
+        }.getOrNull()
         /* 集名从上游取；取不到就退化成「第 N 集」，不影响进度展示 */
         val names = runCatching {
             val m = jianPian.manifest(workId)
@@ -986,12 +1004,37 @@ class WebData(
         JSONObject().apply {
             put("ok", true)
             put("workId", workId)
-            put("title", w.optString("title"))
-            put("kind", w.optString("kind"))
-            put("year", w.optInt("year"))
-            put("area", w.optString("area"))
-            put("posterUrl", w.optString("posterUrl"))
-            put("score", w.optInt("score"))
+            put("title", detail?.title?.ifBlank { null } ?: w.optString("title"))
+            put("kind", detail?.kind?.ifBlank { null } ?: w.optString("kind"))
+            put("year", detail?.year?.takeIf { it > 0 } ?: w.optInt("year"))
+            put("area", detail?.area?.ifBlank { null } ?: w.optString("area"))
+            put("language", detail?.language?.ifBlank { null } ?: w.optString("language"))
+            put("posterUrl", detail?.posterUrl?.ifBlank { null } ?: w.optString("posterUrl"))
+            /* 横版剧照优先，退化到海报 */
+            put("backdropUrl", detail?.backdropUrl?.ifBlank { null }
+                ?: w.optString("backdropUrl").ifBlank { w.optString("posterUrl") })
+            put("score", detail?.score?.takeIf { it > 0 } ?: w.optInt("score"))
+            put("heatScore", detail?.heatScore?.takeIf { it > 0 } ?: w.optInt("heatScore"))
+            put("synopsis", detail?.synopsis?.ifBlank { null } ?: w.optString("synopsis"))
+            put("classes", JSONArray().also { a ->
+                (detail?.classes?.ifEmpty { null }
+                    ?: w.optJSONArray("classes")?.let { arr ->
+                        (0 until arr.length()).map { arr.optString(it) }
+                    }.orEmpty()).forEach { a.put(it) }
+            })
+            put("credits", JSONArray().also { a ->
+                (detail?.credits?.ifEmpty { null }
+                    ?: w.optJSONArray("credits")?.let { arr ->
+                        (0 until arr.length()).mapNotNull { i ->
+                            val c = arr.optJSONObject(i) ?: return@mapNotNull null
+                            OnlineCredit(c.optString("name"), c.optString("role"), c.optInt("sortOrder"))
+                        }
+                    }.orEmpty()).forEach { c ->
+                    a.put(JSONObject().apply {
+                        put("name", c.name); put("role", c.role); put("sortOrder", c.sortOrder)
+                    })
+                }
+            })
             put("episodes", JSONArray().also { arr ->
                 progress.values.sortedBy { it.index }.forEach { ep ->
                     arr.put(JSONObject().apply {

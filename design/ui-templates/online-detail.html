@@ -80,11 +80,27 @@
   /* 返回键统一用 tokens 的 .hero-back（44×44/blur8/stroke2.2） */
 
   .od-info { padding: 0 var(--gutter) var(--sp-4); }
+  /* 简介：3 行截断，超长时展开（纯 CSS checkbox，和媒体库同款） */
+  .od-syn-toggle { position: absolute; opacity: 0; pointer-events: none; }
   .od-overview {
     margin-top: var(--sp-3); font-size: var(--fs-label);
     line-height: 1.65; color: var(--text);
     display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
   }
+  .od-syn-toggle:checked ~ .od-overview {
+    display: block; -webkit-line-clamp: unset; overflow: visible;
+  }
+  .od-more-btn {
+    display: none; align-items: center; gap: 4px;
+    min-width: 44px; min-height: 44px; margin-top: 2px;
+    font-size: var(--fs-label); font-weight: var(--fw-semibold);
+    color: var(--accent); cursor: pointer;
+  }
+  .od-more-btn.show { display: inline-flex; }
+  .od-more-btn .lbl-less { display: none; }
+  .od-syn-toggle:checked ~ .od-more-btn .lbl-more { display: none; }
+  .od-syn-toggle:checked ~ .od-more-btn .lbl-less { display: inline; }
+  .od-syn-toggle:checked ~ .od-more-btn svg { transform: rotate(180deg); }
 
   /* 类型标签 */
   .od-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: var(--sp-2); }
@@ -204,7 +220,14 @@
 
   <div class="od-info">
     <div class="od-tags" data-slot="od-tags"></div>
+    <input type="checkbox" id="od-syn-toggle" class="od-syn-toggle">
     <p class="od-overview" data-slot="od-overview"></p>
+    <label class="od-more-btn" id="od-more-btn" for="od-syn-toggle" data-slot="od-more-btn">
+      <span class="lbl-more">展开</span><span class="lbl-less">收起</span>
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+        <path d="m6 9 6 6 6-6"/>
+      </svg>
+    </label>
     <div class="od-credits" data-slot="od-credits"></div>
   </div>
 

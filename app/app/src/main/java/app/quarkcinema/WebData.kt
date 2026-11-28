@@ -1078,8 +1078,10 @@ class WebData(
                 ?: detail?.score?.takeIf { it > 0 }?.toString()
                 ?: w.optString("score"))
             put("heatScore", detail?.heatScore?.takeIf { it > 0 } ?: w.optInt("heatScore"))
-            put("synopsis", tmdb?.overview?.ifBlank { null }
-                ?: detail?.synopsis?.ifBlank { null } ?: w.optString("synopsis"))
+            /* 简介用 jianpian 自己的（Master 定）；TMDB overview 仅兜底 */
+            put("synopsis", detail?.synopsis?.ifBlank { null }
+                ?: w.optString("synopsis").ifBlank { null }
+                ?: tmdb?.overview.orEmpty())
             put("classes", JSONArray().also { a ->
                 (detail?.classes?.ifEmpty { null }
                     ?: w.optJSONArray("classes")?.let { arr ->

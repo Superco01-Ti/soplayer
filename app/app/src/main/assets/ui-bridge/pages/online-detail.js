@@ -78,7 +78,19 @@
       var s = document.createElement('span'); s.textContent = t; tagsEl.appendChild(s);
     });
     /* 简介 */
-    B.q('[data-slot="od-overview"]').textContent = work.synopsis || '';
+    var overviewEl = B.q('[data-slot="od-overview"]');
+    var moreBtn = B.q('[data-slot="od-more-btn"]');
+    var toggle = B.q('#od-syn-toggle');
+    overviewEl.textContent = work.synopsis || '';
+    if (toggle) toggle.checked = false;  /* 每次渲染重置为收起 */
+    /*
+     * 只有真被 3 行截断时才显示「展开」（Master：如有省略的部分要能展开）。
+     * 填完文本后量 scrollHeight > clientHeight 就是有省略。
+     */
+    if (moreBtn) {
+      moreBtn.classList.toggle('show',
+        !!work.synopsis && overviewEl.scrollHeight > overviewEl.clientHeight + 1);
+    }
     /* 演职员 */
     var creditsEl = B.q('[data-slot="od-credits"]');
     creditsEl.innerHTML = '';

@@ -27,10 +27,11 @@
     color: var(--text); font-size: var(--fs-caption);
     font-weight: var(--fw-medium); cursor: pointer; margin-left: var(--sp-2);
   }
-  .lib-switch svg { width: 14px; height: 14px; color: var(--text-dim); }
+  .lib-switch svg { width: 14px; height: 14px; color: var(--accent); }
+  .lib-switch .caret { width: 9px; height: 9px; color: var(--text-dim); }
   .lib-menu {
     position: absolute; z-index: 20;
-    top: calc(var(--sp-14) + 34px); left: var(--gutter);
+    top: calc(100% + var(--sp-1)); left: var(--gutter);
     min-width: 210px; padding: 6px;
     background: var(--surface); border: 1px solid var(--divider);
     border-radius: var(--radius-md); box-shadow: var(--shadow-md); display: none;
@@ -126,23 +127,24 @@
   <div class="page-head">
     <h1>在线播放历史</h1>
     <button type="button" class="lib-switch" id="lib-switch" data-bridge-manual="1" aria-label="切换媒体库视图">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
       切换
+      <svg class="caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
     </button>
     <a class="back-btn" data-back href="home.html" aria-label="返回媒体库" style="margin-left:auto">
       <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
     </a>
-  </div>
 
-  <div class="lib-menu" id="lib-menu" role="menu">
-    <button type="button" data-view="library" data-bridge-manual="1">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-      <span>媒体库<span class="row-sub">已刮削的本地作品</span></span>
-    </button>
-    <button type="button" data-view="online" data-bridge-manual="1" class="on">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-      <span>在线播放历史<span class="row-sub">看过并记录了进度的资源</span></span>
-    </button>
+    <div class="lib-menu" id="lib-menu" role="menu">
+      <button type="button" data-view="library" data-bridge-manual="1">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>媒体库<span class="row-sub">已刮削的本地作品</span></span>
+      </button>
+      <button type="button" data-view="online" data-bridge-manual="1" class="on">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        <span>在线播放历史<span class="row-sub">看过并记录了进度的资源</span></span>
+      </button>
+    </div>
   </div>
 
   <div class="chips" data-slot="history-chips">

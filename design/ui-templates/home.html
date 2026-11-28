@@ -327,6 +327,9 @@
        Syncing → Scanning → Thinking → Proposing → Done
      ============================================================ */
 
+  /* 标题栏作为切换菜单的定位锚点（tokens.css 的 .page-head 是 static） */
+  .page-head { position: relative; }
+
   /* 标题栏右侧的刮削入口（布局对齐复用 tokens.css .page-head） */
   .scrape-entry {
     display: inline-flex;
@@ -348,7 +351,7 @@
   /* ---- 媒体库 / 在线播放历史 切换器（标题右侧） ---- */
   .lib-switch {
     display: inline-flex; align-items: center; gap: 3px;
-    min-height: 30px; padding: 0 10px;
+    min-height: 44px; padding: 0 10px;
     border-radius: var(--radius-pill);
     background: var(--surface); border: 1px solid var(--divider);
     color: var(--text); font-size: var(--fs-caption);
@@ -360,7 +363,8 @@
   /* 弹出菜单：两行，锚在标题下方 */
   .lib-menu {
     position: absolute; z-index: 20;
-    top: calc(var(--sp-14) + 34px); left: var(--gutter);
+    /* 锚在 page-head 底边：不同页 head 高度不同也自适应，不再用不存在的 --sp-14 */
+    top: calc(100% + var(--sp-1)); left: var(--gutter);
     min-width: 210px; padding: 6px;
     background: var(--surface); border: 1px solid var(--divider);
     border-radius: var(--radius-md); box-shadow: var(--shadow-md);
@@ -777,18 +781,18 @@
       </svg>
       刮削
     </a>
-  </div>
 
-  <!-- 媒体库 / 在线播放历史 双行菜单 -->
-  <div class="lib-menu" id="lib-menu" role="menu">
-    <button type="button" data-view="library" data-bridge-manual="1" class="on">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-      <span>媒体库<span class="row-sub">已刮削的本地作品</span></span>
-    </button>
-    <button type="button" data-view="online" data-bridge-manual="1">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-      <span>在线播放历史<span class="row-sub">看过并记录了进度的资源</span></span>
-    </button>
+    <!-- 媒体库 / 在线播放历史 双行菜单（锚在标题栏下方） -->
+    <div class="lib-menu" id="lib-menu" role="menu">
+      <button type="button" data-view="library" data-bridge-manual="1" class="on">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>媒体库<span class="row-sub">已刮削的本地作品</span></span>
+      </button>
+      <button type="button" data-view="online" data-bridge-manual="1">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        <span>在线播放历史<span class="row-sub">看过并记录了进度的资源</span></span>
+      </button>
+    </div>
   </div>
 
   <div class="scroll">

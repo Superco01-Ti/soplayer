@@ -4,44 +4,8 @@
 
   var page = B.page();
 
+  /* index.html（搜索首页）不再有「继续观看」回访卡，无需填充，直接收尾 */
   if (page === 'index.html') {
-    var resume = B.q('.resume');
-    if (resume) {
-      try {
-        var h = JSON.parse(AndroidBridge.hero());
-        if (!h || !h.ok) {
-          resume.style.display = 'none';
-        } else {
-          resume.href = 'detail.html?work=' + h.tmdbId;
-          var thumb = B.q('.thumb', resume);
-          var img = AndroidBridge.imageUrl(h.backdropPath || '', 'small');
-          if (thumb && img) {
-            thumb.style.backgroundImage = 'url("' + img + '")';
-            thumb.style.backgroundSize = 'cover';
-            thumb.style.backgroundPosition = 'center';
-          }
-          var nameEl = B.q('.body .n', resume);
-          if (nameEl) nameEl.textContent = h.title || '';
-          var progEl = B.q('.body .p', resume);
-          if (progEl) {
-            if (h.hasProgress && h.resumeEpisode > 0) {
-              var rest = h.durationMs > h.positionMs
-                ? ' \u00b7 \u8fd8\u5269 ' + Math.max(1, Math.round((h.durationMs - h.positionMs) / 60000)) + ' \u5206\u949f'
-                : '';
-              progEl.textContent = '\u7b2c ' + h.resumeEpisode + ' \u96c6' + rest;
-            } else {
-              var bits = [];
-              if (h.year) bits.push(String(h.year));
-              if (h.episodeCount > 0) bits.push('\u5168 ' + h.episodeCount + ' \u96c6');
-              else bits.push('\u7535\u5f71');
-              progEl.textContent = bits.join(' \u00b7 ');
-            }
-          }
-        }
-      } catch (e) {
-        resume.style.display = 'none';
-      }
-    }
     B.cleanFakes();
     return;
   }

@@ -113,7 +113,7 @@
   .hist-empty h2 { font-size: var(--fs-body); color: var(--text); font-weight: var(--fw-semibold); margin-bottom: 6px; }
   .hist-empty p { font-size: var(--fs-caption); line-height: 1.6; }
   [data-state="empty"] .hist-grid { display: none; }
-  [data-state="empty"] .chips { display: none; }
+  /* 分类栏是导航，空态也要留着（Master：空页面把分类挤没了） */
   [data-state="empty"] .hist-empty { display: flex; }
 </style>
 </head>
@@ -153,6 +153,11 @@
     <button type="button" class="chip on" data-cat="all">全部</button>
     <button type="button" class="chip" data-cat="series">剧集</button>
     <button type="button" class="chip" data-cat="movie">电影</button>
+    <button type="button" class="chip" data-cat="variety">综艺</button>
+    <button type="button" class="chip" data-cat="anime">动漫</button>
+    <button type="button" class="chip" data-cat="documentary">纪录片</button>
+    <button type="button" class="chip" data-cat="short">短剧</button>
+    <button type="button" class="chip" data-cat="sports">体育</button>
   </div>
 
   <div class="scroll">

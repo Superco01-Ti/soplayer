@@ -30,6 +30,9 @@
     width: 210px; aspect-ratio: 2/3; border-radius: var(--radius-md);
     overflow: hidden; box-shadow: var(--shadow-lg);
     background: var(--surface);
+    /* 海报由 JS 以 backgroundImage 注入（1080×1620 竖版）：
+       必须 cover，否则按原始像素画在 210px 盒里，只露出左上角大字 */
+    background-size: cover; background-position: center;
   }
   .od-poster img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .od-hero::after {

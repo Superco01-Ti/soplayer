@@ -42,7 +42,8 @@
     pointer-events: none;
   }
   .od-back {
-    position: absolute; z-index: 3; top: var(--sp-12); left: var(--gutter);
+    /* 真实设备上由 runtime.css 按 env(safe-area-inset-top) 覆盖 */
+    position: absolute; z-index: 3; top: var(--sp-10); left: var(--gutter);
     width: 40px; height: 40px; border-radius: 50%;
     background: rgba(8,14,12,.45); color: #fff;
     display: flex; align-items: center; justify-content: center; cursor: pointer;

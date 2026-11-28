@@ -14,10 +14,13 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import org.json.JSONObject
@@ -148,10 +151,47 @@ fun WebUiHost(
     onPageChanged: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val webRef = remember { mutableStateOf<WebView?>(null) }
+    /*
+     * WebView 池（Master 要求切 tab 无缝 + 跟手）：
+     * 4 个底部 tab 页各一个常驻 WebView，切页只切 visibility，不重载；
+     * 另有一个 sub WebView 承载详情页等动态页（带 query 才需要重载）。
+     * 单 WebView + loadDataWithBaseURL 每次整页重建 = 白闪，已证伪。
+     */
+    val tabViews = remember { mutableMapOf<String, WebView>() }
+    var subView by remember { mutableStateOf<WebView?>(null) }
+    val activeKey = remember { mutableStateOf(startPage) }
+    val lastTabKey = remember { mutableStateOf("home.html") }
+    var containerRef by remember { mutableStateOf<android.widget.FrameLayout?>(null) }
     val historyState = remember { mutableIntStateOf(0) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val context = LocalContext.current
+    val pageBg = AppTheme.resolve(androidx.compose.foundation.isSystemInDarkTheme()).bg.toArgb()
+
+    /** 当前显示的 WebView。 */
+    fun activeWv(): WebView? = tabViews[activeKey.value] ?: subView
+
+    /** 遍历全部 WebView（主题广播用）。 */
+    fun allViews(): List<WebView> = tabViews.values + listOfNotNull(subView)
+
+    /**
+     * 切到某个 tab / 子页 —— 纯原生 visibility 切换，零重组、零重载。
+     * 用 INVISIBLE（保留尺寸）而非 GONE，避免 VISIBLE 时重新测量多一帧。
+     */
+    fun showView(key: String) {
+        val c = containerRef ?: return
+        val target = if (key == "__sub__") subView else tabViews[key]
+        for (i in 0 until c.childCount) {
+            c.getChildAt(i).visibility = android.view.View.INVISIBLE
+        }
+        target?.visibility = android.view.View.VISIBLE
+        target?.bringToFront()
+        activeKey.value = key
+        if (key in ROOT_ASSET_PAGES) {
+            lastTabKey.value = key
+            /* tab 根页没有内部历史，返回键交给系统 */
+            historyState.intValue = 0
+        }
+    }
 
     /*
      * 统一的页面加载入口：读 HTML 字节 → 内联 CSS/JS → loadDataWithBaseURL。
@@ -187,20 +227,46 @@ fun WebUiHost(
         wv.loadDataWithBaseURL(ASSET_BASE, html, "text/html", "utf-8", historyUrl)
     }
 
-    fun navigateOrBack(fallbackHref: String, tryHistoryBack: Boolean) {
+    /**
+     * 导航分流：tab 页直接切可见性（零闪）；动态页用 sub WebView 加载。
+     */
+    fun routeNavigate(href: String) {
         mainHandler.post {
-            val wv = webRef.value ?: return@post
-            if (tryHistoryBack && wv.canGoBack()) {
-                wv.goBack()
+            val page = pageBaseName(href)
+            if (page in ROOT_ASSET_PAGES) {
+                showView(page)
             } else {
-                loadPage(wv, fallbackHref)
+                val sub = subView ?: return@post
+                loadPage(sub, href)
+                showView("__sub__")
             }
         }
     }
 
-    LaunchedEffect(active, webRef.value) {
-        val wv = webRef.value ?: return@LaunchedEffect
-        if (active) wv.onResume() else wv.onPause()
+    /** 返回：tab 根页不消费；子页先走自己的历史，没有则回来源 tab。 */
+    fun routeGoBack(fallbackHref: String) {
+        mainHandler.post {
+            val cur = activeWv()
+            if (activeKey.value == "__sub__" && cur?.canGoBack() == true) {
+                cur.goBack()
+                return@post
+            }
+            val page = pageBaseName(fallbackHref)
+            if (page in ROOT_ASSET_PAGES) showView(page) else {
+                subView?.let { loadPage(it, fallbackHref) }
+                showView("__sub__")
+            }
+        }
+    }
+
+    LaunchedEffect(active, activeKey.value) {
+        val cur = activeWv() ?: return@LaunchedEffect
+        if (active) cur.onResume() else cur.onPause()
+    }
+
+    /* 切主题时同步更新所有 WebView 的垫片底色 */
+    LaunchedEffect(pageBg) {
+        allViews().forEach { it.setBackgroundColor(pageBg) }
     }
 
     /*
@@ -221,14 +287,14 @@ fun WebUiHost(
          * evaluateJavascript 是异步的，但返回手势本身有动画，
          * 这点延迟用户感知不到。
          */
-        val wv = webRef.value
+        val wv = activeWv()
         if (wv == null) {
-            navigateOrBack("home.html", tryHistoryBack = true)
+            routeGoBack(lastTabKey.value)
             return@BackHandler
         }
         wv.evaluateJavascript("(function(){return !!(window.__pageBack && window.__pageBack());})()") { consumed ->
             if (consumed != "true") {
-                mainHandler.post { navigateOrBack("home.html", tryHistoryBack = true) }
+                mainHandler.post { routeGoBack(lastTabKey.value) }
             }
         }
     }
@@ -244,23 +310,30 @@ fun WebUiHost(
         val acc = data?.account() ?: "{}"
         mainHandler.post {
             val arg = jsString(acc)
-            webRef.value?.evaluateJavascript(
-                "window.__onLoginResult && window.__onLoginResult($arg);",
-                null,
-            )
+            /* 账号相关 tab 主动重载一次（登录低频，一次闪可接受），其余广播 */
+            listOf("home.html", "drive.html").forEach { key ->
+                tabViews[key]?.let { loadPage(it, buildStartUrl(key, null), null) }
+            }
+            allViews().forEach { view ->
+                view.evaluateJavascript("window.__onLoginResult && window.__onLoginResult($arg);", null)
+            }
         }
     }
 
-    val effectiveBridge = remember(bridge) {
+    /*
+     * 每个 WebView 一个 bridge 实例：闭包捕获自己的 wv，
+     * 异步 push 结果只回推给发起它的那页，不会串台到别的 tab。
+     */
+    fun createBridge(wv: WebView): WebBridge {
         val appCtx = context.applicationContext
         fun evalCallback(fn: String, json: String) {
             mainHandler.post {
                 val arg = jsString(json)
-                webRef.value?.evaluateJavascript("window.$fn && window.$fn($arg);", null)
+                wv.evaluateJavascript("window.$fn && window.$fn($arg);", null)
             }
         }
 
-        WebBridge(
+        return WebBridge(
             /* WebBridge 自己不认识 WebView —— 推结果的事交给外面做 */
             push = { fn, json -> evalCallback(fn, json) },
             /*
@@ -270,16 +343,20 @@ fun WebUiHost(
              */
             onImeRequest = {
                 mainHandler.post {
-                    val wv = webRef.value ?: return@post
                     wv.requestFocus()
                     val imm = appCtx.getSystemService(Context.INPUT_METHOD_SERVICE)
                         as? android.view.inputmethod.InputMethodManager
                     imm?.showSoftInput(wv, 0)
                 }
             },
-            onDepthChanged = { d -> mainHandler.post { historyState.intValue = d } },
-            onNavigate = { href -> navigateOrBack(href, tryHistoryBack = false) },
-            onGoBack = { fallback -> navigateOrBack(fallback, tryHistoryBack = true) },
+            onDepthChanged = { d ->
+                mainHandler.post {
+                    /* 只有当前页上报才更新返回栈状态 */
+                    if (activeWv() === wv) historyState.intValue = d
+                }
+            },
+            onNavigate = { href -> routeNavigate(href) },
+            onGoBack = { fallback -> routeGoBack(fallback) },
             /* 用户原始选择（设置页单选要显示「跟随系统」） */
             onGetTheme = { AppTheme.mode.webThemeName() },
             /*
@@ -303,6 +380,26 @@ fun WebUiHost(
              */
             onSetTheme = { value ->
                 ThemeMode.byWebName(value)?.let { AppTheme.set(appCtx, it) }
+                /* 广播到所有 WebView：只改 data-theme，不重载（零闪） */
+                val resolved = if (AppTheme.mode == ThemeMode.SYSTEM) {
+                    val night = appCtx.resources.configuration.uiMode and
+                        android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
+                        android.content.res.Configuration.UI_MODE_NIGHT_YES
+                    if (night) "dark" else "indigo"
+                } else AppTheme.mode.webThemeName()
+                val radioId = when (value) {
+                    "teal" -> "th-teal"; "indigo" -> "th-indigo"; "warm" -> "th-warm"
+                    "violet" -> "th-violet"; "dark" -> "th-dark"; "system" -> "th-system"
+                    else -> null
+                }
+                mainHandler.post {
+                    allViews().forEach { view ->
+                        val js = "(function(){document.documentElement.setAttribute('data-theme',${jsString(resolved)});" +
+                            (radioId?.let { "var e=document.getElementById(${jsString(it)});if(e)e.checked=true;" } ?: "") +
+                            "})()"
+                        view.evaluateJavascript(js, null)
+                    }
+                }
             },
             onCatalog = { data?.catalog() ?: "{}" },
             onWork = { id -> data?.work(id) ?: "{}" },
@@ -421,19 +518,24 @@ fun WebUiHost(
     AndroidView(
         modifier = modifier.fillMaxSize(),
         factory = { ctx ->
-            WebView(ctx).apply {
-                webRef.value = this
+            val container = android.widget.FrameLayout(ctx).apply {
+                layoutParams = android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                )
+            }
+            fun newWv(): WebView = WebView(ctx).apply {
+                layoutParams = android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                )
+                setBackgroundColor(pageBg)
                 isFocusable = true
                 isFocusableInTouchMode = true
                 settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
-                    /*
-                     * 图片缓存：TMDB 海报带 Cache-Control max-age=一年，
-                     * LOAD_DEFAULT 让 WebView 走标准 HTTP 缓存（磁盘命中，
-                     * 缓存落在 App 私有 cacheDir，卸载自动清，不碰用户数据）。
-                     * 不用已废弃的 AppCache API。
-                     */
+                    /* TMDB 海报带一年缓存头，LOAD_DEFAULT 走标准 HTTP 磁盘缓存 */
                     cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
                     useWideViewPort = false
                     loadWithOverviewMode = false
@@ -446,7 +548,6 @@ fun WebUiHost(
                     @Suppress("DEPRECATION")
                     allowUniversalAccessFromFileURLs = false
                 }
-
                 webViewClient = object : WebViewClient() {
                     override fun shouldInterceptRequest(
                         view: WebView?,
@@ -454,12 +555,6 @@ fun WebUiHost(
                     ): WebResourceResponse? {
                         val url = request?.url?.toString().orEmpty()
                         if (!url.startsWith(ASSET_BASE)) {
-                            /*
-                             * 外域图片白名单：
-                             * · image.tmdb.org —— 媒体库海报
-                             * · static.szqng.com —— 在线源（荐片）作品封面
-                             * 按 host 精确匹配，不放开任意外域。
-                             */
                             val host = request?.url?.host?.lowercase().orEmpty()
                             return if (url.startsWith("data:") || host in IMAGE_HOST_ALLOWLIST) {
                                 null
@@ -467,34 +562,10 @@ fun WebUiHost(
                                 WebResourceResponse("text/plain", "utf-8", null)
                             }
                         }
-
-                        /*
-                         * 这里只做白名单，不再做 HTML 注入 ——
-                         * 所有页面都走 loadPage() 的 loadDataWithBaseURL，
-                         * 内联在该函数里一次性完成（见上方 loadPage 注释）。
-                         * file:// 的 HTML 请求根本不会到这里，
-                         * 早先放这里的注入代码是死代码，已移除。
-                         *
-                         * 放行的只有：tokens.css、assets/图片等相对资源。
-                         */
                         return null
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
-                        /*
-                         * depth 由页面脚本 bridge-core.js 权威上报
-                         * （syncDepth → AndroidBridge.setDepth → onDepthChanged）。
-                         * 它读 window.__PAGE__ 判断当前是不是根页，准确。
-                         *
-                         * 这里**绝不能**用 WebView 的 canGoBack() 覆盖它 ——
-                         * tab 切换走 loadDataWithBaseURL 会累积历史，
-                         * 根页上 canGoBack() 也是 true，覆盖了就把
-                         * BackHandler 误开，返回退到「刚才点过的根页」，
-                         * 要退完整栈才出桌面（Master 报的现象）。
-                         *
-                         * 也不要用这里的 url 判断：loadDataWithBaseURL 的
-                         * onPageFinished url 有时只有 baseURL，取不到页面名。
-                         */
                         url?.let(onPageChanged)
                     }
 
@@ -510,19 +581,44 @@ fun WebUiHost(
                         return true
                     }
                 }
-
-                addJavascriptInterface(effectiveBridge, WebBridge.JS_NAME)
-                loadPage(this, buildStartUrl(startPage, startState), startState)
+                addJavascriptInterface(createBridge(this), WebBridge.JS_NAME)
+                visibility = android.view.View.INVISIBLE
             }
+
+            /*
+             * 初始 tab 最先加载并显示（用户第一眼看到它），
+             * 其余 tab 随后预加载 —— 首次切 tab 也是零闪。
+             */
+            val initialTab = if (startPage in ROOT_ASSET_PAGES) startPage else "home.html"
+            val first = newWv().also { tabViews[initialTab] = it; container.addView(it) }
+            loadPage(first, buildStartUrl(initialTab, null), null)
+
+            (ROOT_ASSET_PAGES - initialTab).forEach { key ->
+                val wv = newWv().also { tabViews[key] = it; container.addView(it) }
+                loadPage(wv, buildStartUrl(key, null), null)
+            }
+            subView = newWv().also { container.addView(it) }
+            containerRef = container
+
+            if (startPage in ROOT_ASSET_PAGES) {
+                showView(startPage)
+            } else {
+                subView?.let { loadPage(it, buildStartUrl(startPage, startState), startState) }
+                showView("__sub__")
+            }
+            container
         },
-        /*
-         * 只销毁「本 AndroidView 创建的那个」WebView —— dispose 回调拿到的
-         * 就是本实例，不会误伤重建后的新 WebView（偶发白屏的根因）。
-         */
-        onRelease = { wv ->
-            wv.stopLoading()
-            wv.destroy()
-            if (webRef.value === wv) webRef.value = null
+        /* 只销毁本 AndroidView 创建的容器里那批 WebView */
+        onRelease = { container ->
+            for (i in 0 until container.childCount) {
+                (container.getChildAt(i) as? WebView)?.let { wv ->
+                    wv.stopLoading()
+                    wv.destroy()
+                }
+            }
+            tabViews.clear()
+            subView = null
+            containerRef = null
         },
     )
 }

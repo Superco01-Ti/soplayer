@@ -48,25 +48,36 @@ object OnlineHistory {
     ) {
         if (workId.isBlank()) return
         val all = load(context)
-        val oldTotal = all.firstOrNull { it.optString("workId") == workId }?.optInt("epTotal") ?: 0
+        val old = all.firstOrNull { it.optString("workId") == workId }
+        /*
+         * 空值不覆盖已有字段（关键）——
+         * 切集/续播时可能只带部分元数据（如没带海报），
+         * 直接 put 空串会把之前存好的海报/简介抹掉，历史卡片就空了。
+         */
+        fun keep(oldKey: String, fresh: String): String =
+            fresh.ifBlank { old?.optString(oldKey).orEmpty() }
+        fun keepInt(oldKey: String, fresh: Int): Int =
+            if (fresh > 0) fresh else (old?.optInt(oldKey) ?: 0)
+        fun keepArray(oldKey: String, fresh: JSONArray): JSONArray =
+            if (fresh.length() > 0) fresh else (old?.optJSONArray(oldKey) ?: JSONArray())
+
         val updated = LinkedHashMap<String, JSONObject>().apply {
             all.forEach { put(it.optString("workId"), it) }
             put(workId, JSONObject().apply {
-                /* 总集数只在本次有值时更新，避免旧调用方传 0 抹掉已有数据 */
-                put("epTotal", if (epTotal > 0) epTotal else oldTotal)
                 put("workId", workId)
-                put("title", title.ifBlank { workId })
-                put("kind", kind.ifBlank { "series" })
-                put("year", year)
-                put("area", area)
-                put("posterUrl", posterUrl)
-                put("score", score)
-                put("language", language)
-                put("synopsis", synopsis)
-                put("backdropUrl", backdropUrl)
-                put("heatScore", heatScore)
-                put("classes", JSONArray().also { a -> classes.forEach { a.put(it) } })
-                put("credits", JSONArray().also { a ->
+                put("title", title.ifBlank { old?.optString("title").orEmpty() }.ifBlank { workId })
+                put("kind", kind.ifBlank { old?.optString("kind").orEmpty() }.ifBlank { "series" })
+                put("year", keepInt("year", year))
+                put("area", keep("area", area))
+                put("posterUrl", keep("posterUrl", posterUrl))
+                put("score", keepInt("score", score))
+                put("language", keep("language", language))
+                put("synopsis", keep("synopsis", synopsis))
+                put("backdropUrl", keep("backdropUrl", backdropUrl))
+                put("heatScore", keepInt("heatScore", heatScore))
+                put("epTotal", keepInt("epTotal", epTotal))
+                put("classes", keepArray("classes", JSONArray().also { a -> classes.forEach { a.put(it) } }))
+                put("credits", keepArray("credits", JSONArray().also { a ->
                     credits.forEach { c ->
                         a.put(JSONObject().apply {
                             put("name", c.name)
@@ -74,7 +85,7 @@ object OnlineHistory {
                             put("sortOrder", c.sortOrder)
                         })
                     }
-                })
+                }))
                 put("lastPlayed", System.currentTimeMillis())
             })
         }

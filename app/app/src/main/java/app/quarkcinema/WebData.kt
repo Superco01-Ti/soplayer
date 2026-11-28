@@ -1118,6 +1118,29 @@ class WebData(
             }
         }.getOrDefault(emptyMap())
 
+        /*
+         * 存量数据自愈：历史里海报为空（旧版本被空值覆盖过），
+         * 进详情页拿到正确海报后写回去，历史卡片就恢复了。
+         */
+        val resolvedPoster = tmdb?.posterUrl?.ifBlank { null }
+            ?: detail?.posterUrl?.ifBlank { null } ?: w.optString("posterUrl")
+        if (resolvedPoster.isNotBlank() && w.optString("posterUrl").isBlank()) {
+            OnlineHistory.record(
+                app, workId, w.optString("title"), w.optString("kind"),
+                w.optInt("year"), w.optString("area"), resolvedPoster, w.optInt("score"),
+                w.optString("language"), w.optString("synopsis"),
+                w.optString("backdropUrl"), w.optInt("heatScore"),
+                w.optJSONArray("classes")?.let { a -> (0 until a.length()).map { a.optString(it) } }.orEmpty(),
+                w.optJSONArray("credits")?.let { a ->
+                    (0 until a.length()).mapNotNull { i ->
+                        val c = a.optJSONObject(i) ?: return@mapNotNull null
+                        OnlineCredit(c.optString("name"), c.optString("role"), c.optInt("sortOrder"))
+                    }
+                }.orEmpty(),
+                w.optInt("epTotal"),
+            )
+        }
+
         JSONObject().apply {
             put("ok", true)
             put("workId", workId)
@@ -1128,8 +1151,7 @@ class WebData(
             put("language", detail?.language?.ifBlank { null } ?: w.optString("language"))
             /* 匹配到 TMDB 就用它的海报墙（与媒体库详情页一致），否则 jianpian 兜底 */
             put("tmdbId", tmdb?.id ?: 0)
-            put("posterUrl", tmdb?.posterUrl?.ifBlank { null }
-                ?: detail?.posterUrl?.ifBlank { null } ?: w.optString("posterUrl"))
+            put("posterUrl", resolvedPoster)
             /* 头图轮换：TMDB 的 images（多张），退化到 jianpian 的横版剧照 */
             put("gallery", JSONArray().also { a ->
                 val urls = tmdb?.galleryUrls?.filter { it.isNotBlank() }.orEmpty().ifEmpty {

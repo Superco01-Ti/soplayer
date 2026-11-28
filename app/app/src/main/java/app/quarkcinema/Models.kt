@@ -405,6 +405,12 @@ sealed interface Screen {
      */
     data object OnlineSearch : Screen
 
+    /** 在线播放历史：用户自己播过的资源记录（非推荐、非发现）。 */
+    data object OnlineHistory : Screen
+
+    /** 在线作品详情：从播放历史点进来，workId 定位。 */
+    data class OnlineDetail(val workId: String) : Screen
+
     /** 我的网盘：账号总览，点进去才到 [Drive]。 */
     data object Accounts : Screen
 
@@ -495,6 +501,8 @@ val Screen.isTabRoot: Boolean
 fun Screen.webPageName(): String = when (this) {
     is Screen.Search -> "index.html"
     is Screen.OnlineSearch -> "search.html"
+    is Screen.OnlineHistory -> "online-history.html"
+    is Screen.OnlineDetail -> "online-detail.html"
     is Screen.Library -> "home.html"
     is Screen.Accounts -> "drive.html"
     is Screen.Settings -> "settings.html"

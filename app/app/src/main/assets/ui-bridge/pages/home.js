@@ -920,6 +920,31 @@
     });
   }
 
+  /* ---- 媒体库 / 在线播放历史 切换器 ---- */
+  var libSwitch = B.q('#lib-switch');
+  var libMenu = B.q('#lib-menu');
+  if (libSwitch && libMenu) {
+    libSwitch.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      libMenu.classList.toggle('on');
+    });
+    B.qa('[data-view]', libMenu).forEach(function (btn) {
+      btn.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        if (btn.getAttribute('data-view') === 'online') {
+          /* 在线播放历史是个人观看记录，不是新 Tab —— 共用媒体库入口 */
+          AndroidBridge.navigate('online-history.html');
+        }
+        libMenu.classList.remove('on');
+      });
+    });
+    document.addEventListener('click', function (ev) {
+      if (libMenu && !libMenu.contains(ev.target) && ev.target !== libSwitch) {
+        libMenu.classList.remove('on');
+      }
+    });
+  }
+
   B.cleanFakes();
 })();
 

@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="teal" data-state="list">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="dsh-design" content="app">
+<meta name="dsh-states" content="list:有历史, empty:空状态">
+<title>在线播放历史 · SoPlayer</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+  /* ============================================================
+     在线播放历史 · 个人观看记录（非推荐、非发现）
+
+     合规边界：这里只展示用户**自己看过**的资源，数据全部来自本机
+     播放记录；不接任何推荐/热门/猜你喜欢接口，不做内容发现入口。
+
+     布局：一行 3 部海报卡 + 分类 chips。分类只用于对已有历史归类，
+     不引导新内容。空态明确告知「还没有在线观看记录」。
+     ============================================================ */
+
+  .page-head { position: relative; }
+  .lib-switch {
+    display: inline-flex; align-items: center; gap: 3px;
+    min-height: 44px; padding: 0 10px;
+    border-radius: var(--radius-pill);
+    background: var(--surface); border: 1px solid var(--divider);
+    color: var(--text); font-size: var(--fs-caption);
+    font-weight: var(--fw-medium); cursor: pointer; margin-left: var(--sp-2);
+  }
+  .lib-switch svg { width: 14px; height: 14px; color: var(--text-dim); }
+  .lib-menu {
+    position: absolute; z-index: 20;
+    top: calc(var(--sp-14) + 34px); left: var(--gutter);
+    min-width: 210px; padding: 6px;
+    background: var(--surface); border: 1px solid var(--divider);
+    border-radius: var(--radius-md); box-shadow: var(--shadow-md); display: none;
+  }
+  .lib-menu.on { display: block; }
+  .lib-menu button {
+    display: flex; align-items: center; gap: 10px;
+    width: 100%; min-height: 46px; padding: 0 10px;
+    border: 0; border-radius: var(--radius-sm);
+    background: transparent; color: var(--text);
+    font-size: var(--fs-label); text-align: left; cursor: pointer;
+  }
+  .lib-menu button.on { color: var(--accent); font-weight: var(--fw-semibold); }
+  .lib-menu button svg { width: 18px; height: 18px; flex-shrink: 0; }
+  .lib-menu .row-sub { display: block; font-size: 11px; color: var(--text-dim); font-weight: 400; margin-top: 1px; }
+
+  /* 分类 chips：只对已有历史归类 */
+  .chips {
+    display: flex; gap: 8px; padding: 0 var(--gutter) var(--sp-3);
+    overflow-x: auto; flex-shrink: 0; scrollbar-width: none;
+  }
+  .chips::-webkit-scrollbar { display: none; }
+  .chip {
+    flex: 0 0 auto; min-height: 44px; padding: 0 16px;
+    border-radius: var(--radius-pill); border: 1px solid var(--divider);
+    background: var(--surface); color: var(--text-dim);
+    font-size: var(--fs-caption); font-weight: var(--fw-medium);
+    cursor: pointer; white-space: nowrap;
+  }
+  .chip.on { background: var(--accent-solid); border-color: var(--accent-solid); color: #fff; }
+
+  /* 一行 3 部：网格固定三列 */
+  .hist-grid {
+    display: grid; grid-template-columns: repeat(3, 1fr);
+    gap: var(--sp-3) var(--sp-2);
+    padding: var(--sp-2) var(--gutter) var(--sp-6);
+  }
+  .hist-card {
+    display: block; text-decoration: none; color: inherit;
+    min-width: 0; cursor: pointer;
+  }
+  .hist-poster {
+    position: relative; aspect-ratio: 2 / 3;
+    border-radius: var(--radius-sm); overflow: hidden;
+    background: var(--surface); box-shadow: var(--shadow-sm);
+  }
+  .hist-poster img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .hist-poster .ph {
+    width: 100%; height: 100%;
+    background: linear-gradient(135deg, var(--surface), var(--divider));
+  }
+  /* 集进度角标 */
+  .hist-badge {
+    position: absolute; left: 4px; right: 4px; bottom: 4px;
+    padding: 3px 5px; border-radius: 5px;
+    background: rgba(8,14,12,.78); color: #fff;
+    font-size: 10px; text-align: center;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  /* 卡片底部细进度条 */
+  .hist-bar { height: 3px; background: var(--divider); border-radius: 0 0 var(--radius-sm) var(--radius-sm); overflow: hidden; }
+  .hist-bar i { display: block; height: 100%; background: var(--accent-solid); }
+  .hist-name {
+    font-size: var(--fs-caption); font-weight: var(--fw-medium);
+    margin-top: 6px; line-height: 1.35;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+    overflow: hidden;
+  }
+  .hist-meta { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+
+  /* 空态 */
+  .hist-empty {
+    display: none; flex-direction: column; align-items: center;
+    justify-content: center; text-align: center;
+    padding: 96px var(--gutter); color: var(--text-dim);
+  }
+  .hist-empty svg { width: 56px; height: 56px; color: var(--divider); margin-bottom: var(--sp-4); }
+  .hist-empty h2 { font-size: var(--fs-body); color: var(--text); font-weight: var(--fw-semibold); margin-bottom: 6px; }
+  .hist-empty p { font-size: var(--fs-caption); line-height: 1.6; }
+  [data-state="empty"] .hist-grid { display: none; }
+  [data-state="empty"] .chips { display: none; }
+  [data-state="empty"] .hist-empty { display: flex; }
+</style>
+</head>
+<body>
+<div class="screen">
+
+  <div class="statusbar">
+    <span>19:08</span>
+    <span>5G ▮▮▮ 80</span>
+  </div>
+
+  <div class="page-head">
+    <h1>在线播放历史</h1>
+    <button type="button" class="lib-switch" id="lib-switch" data-bridge-manual="1" aria-label="切换媒体库视图">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+      切换
+    </button>
+    <a class="back-btn" data-back href="home.html" aria-label="返回媒体库" style="margin-left:auto">
+      <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+    </a>
+  </div>
+
+  <div class="lib-menu" id="lib-menu" role="menu">
+    <button type="button" data-view="library" data-bridge-manual="1">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+      <span>媒体库<span class="row-sub">已刮削的本地作品</span></span>
+    </button>
+    <button type="button" data-view="online" data-bridge-manual="1" class="on">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+      <span>在线播放历史<span class="row-sub">看过并记录了进度的资源</span></span>
+    </button>
+  </div>
+
+  <div class="chips" data-slot="history-chips">
+    <button type="button" class="chip on" data-cat="all">全部</button>
+    <button type="button" class="chip" data-cat="series">剧集</button>
+    <button type="button" class="chip" data-cat="movie">电影</button>
+  </div>
+
+  <div class="scroll">
+    <div class="hist-grid" data-slot="history-grid"></div>
+
+    <div class="hist-empty">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+      <h2>还没有在线观看记录</h2>
+      <p>在「在线源」搜索并播放过的资源<br>会自动出现在这里，并记录到每一集的进度。</p>
+    </div>
+  </div>
+
+  <nav class="tabbar">
+    <a class="tab" href="index.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <span>搜索</span>
+    </a>
+    <a class="tab on" href="home.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+      <span>媒体库</span>
+    </a>
+    <a class="tab" href="drive.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 18a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17 9.5a3.5 3.5 0 0 1 .5 6.96"/></svg>
+      <span>网盘</span>
+    </a>
+    <a class="tab" href="settings.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6 1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>设置</span>
+    </a>
+  </nav>
+</div>
+</body>
+</html>

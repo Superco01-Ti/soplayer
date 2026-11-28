@@ -58,8 +58,14 @@ fun WebUiHost(
     onOnlineSearch: (String, (String) -> Unit) -> Unit = { _, deliver -> deliver("{}") },
     /** 在线源作品详情：异步，结果交 deliver（页面 __onOnlineManifest）。 */
     onOnlineManifest: (String, (String) -> Unit) -> Unit = { _, deliver -> deliver("{}") },
-    /** 在线源播放：取直链并进入播放器，结果交 deliver（页面 __onOnlinePlay）。 */
+    /** 在线源播放：workId / 集号 / 线路 / 作品元数据 JSON，结果交 deliver（页面 __onOnlinePlay）。 */
     onPlayOnline: (String, Int, String, String, (String) -> Unit) -> Unit = { _, _, _, _, deliver -> deliver("{}") },
+    /** 在线播放历史列表：同步返回 JSON（页面直接渲染）。 */
+    onOnlineHistory: () -> String = { "{}" },
+    /** 在线作品详情：异步，结果交 deliver（页面 __onOnlineWorkDetail）。 */
+    onOnlineWorkDetail: (String, (String) -> Unit) -> Unit = { _, deliver -> deliver("{}") },
+    /** 从历史页进入在线作品详情（同步原生 screen，返回语义正确）。 */
+    onOpenOnlineDetail: (String) -> Unit = {},
     onSaveFolders: (fid: String, deliver: (String) -> Unit) -> Unit =
         { _, deliver -> deliver("{}") },
     onLoadSeason: (tmdbId: Int, season: Int, deliver: (String) -> Unit) -> Unit =
@@ -319,9 +325,14 @@ fun WebUiHost(
             onOnlineManifest = { wid ->
                 onOnlineManifest(wid) { json -> evalCallback("__onOnlineManifest", json) }
             },
-            onPlayOnline = { wid, ep, line, title ->
-                onPlayOnline(wid, ep, line, title) { json -> evalCallback("__onOnlinePlay", json) }
+            onPlayOnline = { wid, ep, line, meta ->
+                onPlayOnline(wid, ep, line, meta) { json -> evalCallback("__onOnlinePlay", json) }
             },
+            onOnlineHistory = { onOnlineHistory() },
+            onOnlineWorkDetail = { wid ->
+                onOnlineWorkDetail(wid) { json -> evalCallback("__onOnlineWorkDetail", json) }
+            },
+            onOpenOnlineDetail = { wid -> onOpenOnlineDetail(wid) },
             /* ---- 全量适配新增：登录 / 刮削 / 转存 ---- */
             onLoginRequest = { mainHandler.post { onLogin() } },
             onStartScrapeRequest = { mode -> mainHandler.post { onStartScrape(mode) } },
@@ -522,6 +533,8 @@ private object BridgeAssets {
         "dev.html" to "pages/settings.js",
         "connect.html" to "pages/connect.js",
         "share-files.html" to "pages/share-files.js",
+        "online-history.html" to "pages/online-history.js",
+        "online-detail.html" to "pages/online-detail.js",
     )
 
     /**
@@ -643,6 +656,9 @@ class WebBridge(
     private val onOnlineSearch: (String) -> Unit = {},
     private val onOnlineManifest: (String) -> Unit = {},
     private val onPlayOnline: (String, Int, String, String) -> Unit = { _, _, _, _ -> },
+    private val onOnlineHistory: () -> String = { "{}" },
+    private val onOnlineWorkDetail: (String) -> Unit = {},
+    private val onOpenOnlineDetail: (String) -> Unit = {},
     /* ---- 全量适配新增 ---- */
     private val onLoginRequest: () -> Unit = {},
     private val onStartScrapeRequest: (String) -> Unit = {},
@@ -801,8 +817,17 @@ class WebBridge(
     fun onlineManifest(workId: String) = onOnlineManifest(workId)
 
     @JavascriptInterface
-    fun playOnline(workId: String, episodeIndex: Int, lineKey: String, title: String) =
-        onPlayOnline(workId, episodeIndex, lineKey, title)
+    fun playOnline(workId: String, episodeIndex: Int, lineKey: String, metaJson: String) =
+        onPlayOnline(workId, episodeIndex, lineKey, metaJson)
+
+    @JavascriptInterface
+    fun onlineHistory() = onOnlineHistory()
+
+    @JavascriptInterface
+    fun onlineWorkDetail(workId: String) = onOnlineWorkDetail(workId)
+
+    @JavascriptInterface
+    fun openOnlineDetail(workId: String) = onOpenOnlineDetail(workId)
 
     /**
      * 页面重建后取回当前搜索状态（不重发请求）。

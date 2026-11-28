@@ -162,4 +162,37 @@ object PlaybackProgress {
             // 忽略
         }
     }
+
+    /**
+     * 汇总某部在线作品的全部集进度。
+     *
+     * 在线源的 fid 格式是 `jp:{workId}:{epIndex}`，进度本身已经存在这份
+     * prefs 里 —— 这里只按前缀扫出来汇总，不另存一份（避免两份数据打架）。
+     *
+     * @return 每集的 index / 已看毫秒 / 总时长 / 是否看完，按集号升序。
+     */
+    fun onlineWorkProgress(context: Context, workId: String): List<OnlineEpProgress> {
+        val prefix = "jp:$workId:"
+        val all = try { prefs(context).all } catch (e: Exception) { return emptyList() }
+        val indices = all.keys.mapNotNull { key ->
+            key.removePrefix(prefix).takeIf { key.startsWith(prefix) && it.all { c -> c.isDigit() } }?.toIntOrNull()
+        }.distinct().sorted()
+        return indices.map { idx ->
+            val fid = "$prefix$idx"
+            OnlineEpProgress(
+                index = idx,
+                positionMs = (all[fid] as? Long) ?: 0L,
+                durationMs = (all[fid + SUFFIX_DURATION] as? Long) ?: 0L,
+                finished = (all[fid + SUFFIX_FINISHED] as? Boolean) ?: false,
+            )
+        }
+    }
 }
+
+/** 在线源单集进度（从 [PlaybackProgress] 汇总而来）。 */
+data class OnlineEpProgress(
+    val index: Int,
+    val positionMs: Long,
+    val durationMs: Long,
+    val finished: Boolean,
+)

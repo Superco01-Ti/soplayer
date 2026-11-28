@@ -1074,9 +1074,28 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             catch (e: Exception) { deliver(webData.dirError(e.message ?: "读取剧集失败")) }
                         }
                     },
-                    onPlayOnline = { workId, episodeIndex, lineKey, title, deliver ->
+                    onPlayOnline = { workId, episodeIndex, lineKey, metaJson, deliver ->
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                            deliver(webData.playOnline(workId, episodeIndex, lineKey, title))
+                            val m = runCatching { org.json.JSONObject(metaJson) }.getOrNull()
+                            deliver(webData.playOnline(
+                                workId = workId,
+                                episodeIndex = episodeIndex,
+                                lineKey = lineKey,
+                                title = m?.optString("title", "").orEmpty().ifBlank { workId },
+                                kind = m?.optString("kind", "series").orEmpty(),
+                                year = m?.optInt("year", 0) ?: 0,
+                                area = m?.optString("area", "").orEmpty(),
+                                posterUrl = m?.optString("posterUrl", "").orEmpty(),
+                                score = m?.optInt("score", 0) ?: 0,
+                            ))
+                        }
+                    },
+                    onOnlineHistory = { webData.onlineHistory() },
+                    onOpenOnlineDetail = { workId -> viewModel.goOnlineDetail(workId) },
+                    onOnlineWorkDetail = { workId, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            try { deliver(webData.onlineWorkDetail(workId)) }
+                            catch (e: Exception) { deliver(webData.dirError(e.message ?: "读取详情失败")) }
                         }
                     },
                     /* ---- 全量适配：登录 / 刮削 / 转存 ---- */

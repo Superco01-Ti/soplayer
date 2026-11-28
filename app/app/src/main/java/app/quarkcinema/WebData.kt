@@ -893,8 +893,17 @@ class WebData(
         }.toString()
     }.getOrElse { err(it) }
 
-    /** 在线源播放：取直链并构造 PlaySession 交给统一播放器。 */
-    suspend fun playOnline(workId: String, episodeIndex: Int, lineKey: String, title: String): String = runCatching {
+    /**
+     * 在线源播放：取直链并构造 PlaySession 交给统一播放器。
+     *
+     * 同时写一条个人观看记录（[OnlineHistory]）—— 这是「在线播放历史」页的
+     * 数据来源。只记用户自己播过的作品元数据，不碰任何推荐内容。
+     */
+    suspend fun playOnline(
+        workId: String, episodeIndex: Int, lineKey: String, title: String,
+        kind: String = "series", year: Int = 0, area: String = "",
+        posterUrl: String = "", score: Int = 0,
+    ): String = runCatching {
         val pb = jianPian.mediaAccess(workId, episodeIndex, lineKey)
         if (pb.url.isBlank()) throw IllegalStateException("没拿到播放地址")
         val isHls = pb.url.contains(".m3u8", true) || pb.protocol.equals("hls", true)
@@ -906,16 +915,98 @@ class WebData(
             width = 0,
             height = 0,
             fid = "jp:$workId:$episodeIndex",
-            /*
-             * 在线源是可直连的 m3u8/mp4 —— 必须 directPlay=true，
-             * 否则 VlcPlayer 会把它塞进为夸克设计LocalMediaProxy，
-             * 代理按网盘 Range/签名逻辑取流，VLC 拿到的是错误内容，
-             * 报 "cannot peek / unable to open MRL"。
-             */
+            /* 在线源直连 m3u8，不能走为夸克设计的 LocalMediaProxy。 */
             directPlay = true,
+            fileName = title,
+        )
+        /* 记一条个人历史（按 workId 去重，保留最新元数据） */
+        OnlineHistory.record(
+            viewModel.getApplication(), workId, title, kind, year, area, posterUrl, score
         )
         viewModel.goPlay(session, title, PlayOrigin.FromOnline(workId))
         JSONObject().put("ok", true).toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * 在线播放历史列表（个人观看记录）。
+     *
+     * 只从 [OnlineHistory] 读用户播过的作品；每集进度从 [PlaybackProgress]
+     * 按 `jp:{workId}:` 前缀汇总，不另存副本。
+     */
+    fun onlineHistory(): String = runCatching {
+        val app: android.content.Context = viewModel.getApplication()
+        val works = OnlineHistory.load(app)
+        JSONObject().apply {
+            put("ok", true)
+            put("works", JSONArray().also { arr ->
+                works.forEach { w ->
+                    val workId = w.optString("workId")
+                    val eps = PlaybackProgress.onlineWorkProgress(app, workId)
+                    val watched = eps.filter { it.finished || it.positionMs > 0L }
+                    val totalMin = watched.sumOf {
+                        (if (it.finished) it.durationMs else it.positionMs) / 60_000L
+                    }
+                    arr.put(JSONObject().apply {
+                        put("workId", workId)
+                        put("title", w.optString("title"))
+                        put("kind", w.optString("kind"))
+                        put("year", w.optInt("year"))
+                        put("area", w.optString("area"))
+                        put("posterUrl", w.optString("posterUrl"))
+                        put("score", w.optInt("score"))
+                        put("epTotal", eps.size)
+                        put("epWatched", watched.size)
+                        put("minutes", totalMin)
+                        put("hasProgress", watched.isNotEmpty())
+                    })
+                }
+            })
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * 在线作品详情：作品元数据（本地记录）+ 每集进度（精确到分钟）。
+     * 集名从 jianpian manifest 取 —— 只有用户点进详情时才调，低频。
+     */
+    suspend fun onlineWorkDetail(workId: String): String = runCatching {
+        val app: android.content.Context = viewModel.getApplication()
+        val w = OnlineHistory.find(app, workId)
+            ?: return@runCatching JSONObject().put("ok", false).put("error", "没有这条观看记录").toString()
+        val progress = PlaybackProgress.onlineWorkProgress(app, workId).associateBy { it.index }
+        /* 集名从上游取；取不到就退化成「第 N 集」，不影响进度展示 */
+        val names = runCatching {
+            val m = jianPian.manifest(workId)
+            val arr = m.optJSONArray("episodes")
+            (0 until (arr?.length() ?: 0)).associate { i ->
+                val e = arr!!.getJSONObject(i)
+                (e.optInt("index", i)) to e.optString("name", "第${i + 1}集")
+            }
+        }.getOrDefault(emptyMap())
+
+        JSONObject().apply {
+            put("ok", true)
+            put("workId", workId)
+            put("title", w.optString("title"))
+            put("kind", w.optString("kind"))
+            put("year", w.optInt("year"))
+            put("area", w.optString("area"))
+            put("posterUrl", w.optString("posterUrl"))
+            put("score", w.optInt("score"))
+            put("episodes", JSONArray().also { arr ->
+                progress.values.sortedBy { it.index }.forEach { ep ->
+                    arr.put(JSONObject().apply {
+                        put("index", ep.index)
+                        put("name", names[ep.index] ?: "第${ep.index + 1}集")
+                        put("positionMs", ep.positionMs)
+                        put("durationMs", ep.durationMs)
+                        put("finished", ep.finished)
+                        put("watchedMinutes",
+                            (if (ep.finished) ep.durationMs else ep.positionMs) / 60_000L)
+                        put("totalMinutes", ep.durationMs / 60_000L)
+                    })
+                }
+            })
+        }.toString()
     }.getOrElse { err(it) }
 
     fun searchJson(keyword: String, hits: List<SearchHit>): String =

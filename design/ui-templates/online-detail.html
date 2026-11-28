@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="teal" data-state="tv" data-kind="tv">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="dsh-design" content="app">
+<meta name="dsh-states" content="tv:剧集详情, movie:电影详情">
+<title>在线资源详情 · SoPlayer</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+  /* ============================================================
+     在线资源详情 —— 媒体库详情页的「在线源适配版」
+
+     数据来自用户自己的观看记录 + jianpian 的作品元数据，
+     不接推荐、不引导新内容。最大差别：进度精确到每集多少分钟
+     （网盘源只有百分比），所以每集行都显示「已看 / 总时长」。
+     ============================================================ */
+
+  .od-hero {
+    position: relative; flex-shrink: 0; height: 420px;
+    overflow: hidden; background: #0C1210;
+  }
+  .od-hero .od-bg {
+    position: absolute; inset: 0;
+    background-size: cover; background-position: center 22%;
+    filter: blur(2px) brightness(.55); transform: scale(1.08);
+  }
+  .od-hero .od-poster {
+    position: absolute; left: 50%; top: 46%; transform: translate(-50%,-50%);
+    width: 210px; aspect-ratio: 2/3; border-radius: var(--radius-md);
+    overflow: hidden; box-shadow: var(--shadow-lg);
+    background: var(--surface);
+  }
+  .od-poster img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .od-hero::after {
+    content: ''; position: absolute; inset: 0;
+    background: linear-gradient(180deg, rgba(8,14,12,.55) 0%, transparent 22%, transparent 55%, var(--bg) 100%);
+    pointer-events: none;
+  }
+  .od-back {
+    position: absolute; z-index: 3; top: var(--sp-12); left: var(--gutter);
+    width: 40px; height: 40px; border-radius: 50%;
+    background: rgba(8,14,12,.45); color: #fff;
+    display: flex; align-items: center; justify-content: center; cursor: pointer;
+  }
+  .od-back svg { width: 21px; height: 21px; }
+
+  .od-info { padding: 0 var(--gutter) var(--sp-4); }
+  .od-title { font-size: var(--fs-title-s); font-weight: var(--fw-bold); line-height: 1.25; }
+  .od-meta {
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+    margin-top: 8px; color: var(--text-dim); font-size: var(--fs-caption);
+  }
+  .od-meta .dot-sep { width: 3px; height: 3px; border-radius: 50%; background: var(--divider); }
+  .od-score { color: var(--accent); font-weight: var(--fw-semibold); }
+  .od-overview {
+    margin-top: var(--sp-3); font-size: var(--fs-label);
+    line-height: 1.65; color: var(--text);
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
+  }
+
+  /* 继续观看条 */
+  .od-resume {
+    display: flex; align-items: center; gap: var(--sp-3);
+    margin: var(--sp-3) var(--gutter) 0; padding: var(--sp-3);
+    border-radius: var(--radius-md); background: var(--surface);
+    border: 1px solid var(--divider); cursor: pointer;
+  }
+  .od-resume .play-ico {
+    flex: 0 0 42px; height: 42px; border-radius: 50%;
+    background: var(--accent-solid); color: #fff;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .od-resume .txt { flex: 1; min-width: 0; }
+  .od-resume .t1 { font-size: var(--fs-label); font-weight: var(--fw-semibold); }
+  .od-resume .t2 { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+
+  /* 选集区 */
+  .od-section-head {
+    display: flex; align-items: baseline; justify-content: space-between;
+    padding: var(--sp-5) var(--gutter) var(--sp-2);
+  }
+  .od-section-head h2 { font-size: var(--fs-body); font-weight: var(--fw-semibold); }
+  .od-section-head .cnt { font-size: var(--fs-caption); color: var(--text-dim); }
+  .od-lines {
+    display: flex; gap: 8px; padding: 0 var(--gutter) var(--sp-3);
+    overflow-x: auto; scrollbar-width: none;
+  }
+  .od-lines::-webkit-scrollbar { display: none; }
+  .od-line {
+    flex: 0 0 auto; min-height: 32px; padding: 0 13px;
+    border-radius: var(--radius-pill); border: 1px solid var(--divider);
+    background: var(--surface); color: var(--text-dim);
+    font-size: var(--fs-caption); cursor: pointer;
+  }
+  .od-line.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: var(--fw-semibold); }
+
+  /* 集列表：每行显示「已看分钟 / 总分钟」 */
+  .ep-list { padding: 0 var(--gutter) var(--sp-8); }
+  .ep-row {
+    display: flex; align-items: center; gap: var(--sp-3);
+    min-height: 60px; padding: var(--sp-2) 0;
+    border-bottom: 1px solid var(--divider); cursor: pointer;
+  }
+  .ep-idx {
+    flex: 0 0 44px; font-size: var(--fs-body); font-weight: var(--fw-semibold);
+    font-variant-numeric: tabular-nums; color: var(--text);
+  }
+  .ep-main { flex: 1; min-width: 0; }
+  .ep-name {
+    font-size: var(--fs-label); color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .ep-time { font-size: 11px; color: var(--text-dim); margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .ep-bar { height: 3px; border-radius: 2px; background: var(--divider); margin-top: 6px; overflow: hidden; }
+  .ep-bar i { display: block; height: 100%; background: var(--accent-solid); }
+  .ep-ico { flex: 0 0 20px; color: var(--text-dim); }
+  .ep-row.watched .ep-ico { color: var(--accent); }
+
+  /* 电影态：没有选集，直接一个播放按钮 */
+  [data-state="movie"] .od-episodes { display: none; }
+  [data-state="tv"] .od-movie-play { display: none; }
+  .od-movie-play {
+    margin: var(--sp-4) var(--gutter) 0; min-height: 46px;
+    border-radius: var(--radius-pill); background: var(--accent-solid); color: #fff;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    font-size: var(--fs-label); font-weight: var(--fw-semibold); cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div class="screen">
+
+  <div class="od-hero">
+    <div class="od-bg" data-slot="od-bg"></div>
+    <a class="od-back" data-back href="online-history.html" aria-label="返回播放历史">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+    </a>
+    <div class="od-poster" data-slot="od-poster"></div>
+  </div>
+
+  <div class="od-info">
+    <h1 class="od-title" data-slot="od-title">谷雨</h1>
+    <div class="od-meta" data-slot="od-meta"></div>
+    <p class="od-overview" data-slot="od-overview"></p>
+  </div>
+
+  <div class="od-resume" data-slot="od-resume" data-mock-show="work.hasProgress">
+    <span class="play-ico"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span>
+    <span class="txt">
+      <span class="t1" data-slot="od-resume-t1">继续播放</span>
+      <span class="t2" data-slot="od-resume-t2">上次看到第 1 集</span>
+    </span>
+  </div>
+
+  <div class="od-movie-play" data-slot="od-movie-play">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+    播放电影
+  </div>
+
+  <div class="od-episodes">
+    <div class="od-section-head">
+      <h2>选集</h2>
+      <span class="cnt" data-slot="od-ep-count"></span>
+    </div>
+    <div class="od-lines" data-slot="od-lines"></div>
+    <div class="ep-list" data-slot="od-ep-list"></div>
+  </div>
+
+</div>
+</body>
+</html>

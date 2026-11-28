@@ -225,6 +225,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         persistRoute()
     }
 
+    /** 在线播放历史（个人观看记录，非推荐）。 */
+    fun goOnlineHistory() {
+        screen = Screen.OnlineHistory
+        persistRoute()
+    }
+
+    /** 在线作品详情：从播放历史点进来。 */
+    fun goOnlineDetail(workId: String) {
+        screen = Screen.OnlineDetail(workId)
+        persistRoute()
+    }
+
     fun goPlay(session: PlaySession, title: String, origin: PlayOrigin) {
         screen = Screen.Play(session, title, origin)
         persistRoute()
@@ -390,6 +402,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 三个 Tab 根页之间靠底部导航切换，返回键不该拦截
             is Screen.Search, is Screen.Accounts, is Screen.Settings -> false
             is Screen.OnlineSearch -> { goSearch(); true }
+            /* 在线历史是媒体库的子页：详情退回历史，历史退回媒体库 */
+            is Screen.OnlineDetail -> { goOnlineHistory(); true }
+            is Screen.OnlineHistory -> { goLibrary(); true }
             is Screen.Files -> { goSearch(); true }
             /*
              * 网盘目录浏览的上一级是「我的网盘」账号页（它才是入口），
@@ -466,7 +481,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             is Screen.Library -> false
             is Screen.Files, is Screen.Drive, is Screen.Play,
             is Screen.WorkDetail, is Screen.DevMode, is Screen.OtherMedia,
-            is Screen.OnlineSearch -> true
+            is Screen.OnlineSearch, is Screen.OnlineHistory, is Screen.OnlineDetail -> true
         }
     }
 
@@ -578,6 +593,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val route = when (val current = screen) {
             is Screen.Search -> ""
             is Screen.OnlineSearch -> ""
+            is Screen.OnlineHistory, is Screen.OnlineDetail -> ""
             is Screen.Accounts -> ROUTE_ACCOUNTS
             is Screen.Settings -> ROUTE_SETTINGS
             is Screen.Files -> current.hit.shareUrl

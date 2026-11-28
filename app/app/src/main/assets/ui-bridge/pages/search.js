@@ -684,6 +684,10 @@
       classes: w.classes || [], credits: w.credits || [],
       /* 真实总集数从 manifest 取 */
       epTotal: (d.episodes || []).length,
+      /* 集列表给播放器选集面板用 */
+      episodes: (d.episodes || []).map(function (e) {
+        return { index: e.index, name: e.name };
+      }),
     };
     epPick.lines = d.lines || [];
     epPick.episodes = d.episodes || [];

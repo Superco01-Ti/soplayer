@@ -24,6 +24,8 @@ class SourceRegistry(
     /** 夸克的固定 sourceId。 */
     companion object {
         const val QUARK_ID = "quark"
+        /** 在线源（荐片）：不走 MediaSource，切集用 WebData.playOnline。 */
+        const val ONLINE_ID = "online"
     }
 
     private val external = ExternalSourceStore(context)

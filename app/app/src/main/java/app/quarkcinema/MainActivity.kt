@@ -888,11 +888,19 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     },
                     onPickEpisode = { fid, name ->
                         scope.launch {
-                            playVideo(
-                                fid = fid, siblings = null, displayName = name,
-                                sourceId = current.session.sourceId,
-                                origin = current.origin,
-                            )
+                            if (current.session.sourceId == SourceRegistry.ONLINE_ID) {
+                                /* 在线源：fid = jp:{workId}:{epIndex}，切集重新取直链 */
+                                val parts = fid.split(":")
+                                val workId = parts.getOrNull(1).orEmpty()
+                                val epIndex = parts.getOrNull(2)?.toIntOrNull() ?: 0
+                                webData.playOnlineByIndex(workId, epIndex)
+                            } else {
+                                playVideo(
+                                    fid = fid, siblings = null, displayName = name,
+                                    sourceId = current.session.sourceId,
+                                    origin = current.origin,
+                                )
+                            }
                         }
                     },
                 )
@@ -1105,6 +1113,8 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                                     }
                                 }.orEmpty(),
                                 epTotal = m?.optInt("epTotal", 0) ?: 0,
+                                episodesJson = m?.optJSONArray("episodes")?.toString()
+                                    .takeUnless { it.isNullOrBlank() } ?: "[]",
                             ))
                         }
                     },

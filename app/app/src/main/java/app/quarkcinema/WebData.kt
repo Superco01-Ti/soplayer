@@ -914,10 +914,29 @@ class WebData(
         language: String = "", synopsis: String = "", backdropUrl: String = "",
         heatScore: Int = 0, classes: List<String> = emptyList(),
         credits: List<OnlineCredit> = emptyList(), epTotal: Int = 0,
+        /** 整部剧的集列表 JSON（[{index,name}]），用于播放器内切集。空则不带列表。 */
+        episodesJson: String = "[]",
     ): String = runCatching {
         val pb = jianPian.mediaAccess(workId, episodeIndex, lineKey)
         if (pb.url.isBlank()) throw IllegalStateException("没拿到播放地址")
         val isHls = pb.url.contains(".m3u8", true) || pb.protocol.equals("hls", true)
+        val app: android.content.Context = viewModel.getApplication()
+        /* 整部剧的集列表 → 播放器选集面板（在线源没有网盘目录可列） */
+        val embedded = runCatching {
+            val arr = org.json.JSONArray(episodesJson)
+            (0 until arr.length()).mapNotNull { i ->
+                val e = arr.optJSONObject(i) ?: return@mapNotNull null
+                val idx = e.optInt("index")
+                val epFid = "jp:$workId:$idx"
+                Playlist.Item(
+                    fid = epFid,
+                    name = e.optString("name").ifBlank { "第${idx + 1}集" },
+                    progressMs = PlaybackProgress.positionOf(app, epFid),
+                    durationMs = PlaybackProgress.durationOf(app, epFid),
+                    finished = PlaybackProgress.isFinished(app, epFid),
+                )
+            }.ifEmpty { null }
+        }.getOrNull()
         val session = PlaySession(
             mediaUrl = pb.url,
             cookie = "",
@@ -929,6 +948,8 @@ class WebData(
             /* 在线源直连 m3u8，不能走为夸克设计的 LocalMediaProxy。 */
             directPlay = true,
             fileName = title,
+            sourceId = SourceRegistry.ONLINE_ID,
+            embeddedPlaylist = embedded,
         )
         /* 记一条个人历史（按 workId 去重，保留最新元数据） */
         OnlineHistory.record(
@@ -937,6 +958,49 @@ class WebData(
         )
         viewModel.goPlay(session, title, PlayOrigin.FromOnline(workId))
         JSONObject().put("ok", true).toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * 播放器内切集：给定 workId + 集号，重建一个完整的在线播放会话。
+     *
+     * 元数据从本地观看记录读（不联网补），集列表和线路从 manifest 拿 ——
+     * 全程匿名，不碰用户个人信息。
+     */
+    suspend fun playOnlineByIndex(workId: String, episodeIndex: Int): String = runCatching {
+        val app: android.content.Context = viewModel.getApplication()
+        val w = OnlineHistory.find(app, workId)
+            ?: return@runCatching JSONObject().put("ok", false).put("error", "没有这条记录").toString()
+        val m = jianPian.manifest(workId)
+        val line = m.optJSONArray("lines")?.optJSONObject(0)?.optString("key").orEmpty()
+            .ifBlank { "default" }
+        val eps = m.optJSONArray("episodes")
+        val arr = org.json.JSONArray()
+        if (eps != null) for (i in 0 until eps.length()) {
+            val e = eps.optJSONObject(i) ?: continue
+            arr.put(org.json.JSONObject().apply {
+                put("index", e.optInt("index"))
+                put("name", e.optString("name"))
+            })
+        }
+        val classes = w.optJSONArray("classes")?.let { a ->
+            (0 until a.length()).map { a.optString(it) }
+        }.orEmpty()
+        val credits = w.optJSONArray("credits")?.let { a ->
+            (0 until a.length()).mapNotNull { i ->
+                val c = a.optJSONObject(i) ?: return@mapNotNull null
+                OnlineCredit(c.optString("name"), c.optString("role"), c.optInt("sortOrder"))
+            }
+        }.orEmpty()
+        playOnline(
+            workId = workId, episodeIndex = episodeIndex, lineKey = line,
+            title = w.optString("title"), kind = w.optString("kind"),
+            year = w.optInt("year"), area = w.optString("area"),
+            posterUrl = w.optString("posterUrl"), score = w.optInt("score"),
+            language = w.optString("language"), synopsis = w.optString("synopsis"),
+            backdropUrl = w.optString("backdropUrl"), heatScore = w.optInt("heatScore"),
+            classes = classes, credits = credits,
+            epTotal = w.optInt("epTotal"), episodesJson = arr.toString(),
+        )
     }.getOrElse { err(it) }
 
     /**

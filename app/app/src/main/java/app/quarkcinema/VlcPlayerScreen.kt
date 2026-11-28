@@ -664,21 +664,31 @@ fun VlcPlayerScreen(
      */
     LaunchedEffect(session.mediaUrl) {
         playlistLoading = true
-        val loaded = withContext(Dispatchers.IO) {
-            runCatching {
-                PlaylistLoader.load(
-                    api = api,
-                    context = context,
-                    cookie = session.cookie,
-                    // 列目录用裸路径（外部源 fid 带 sourceId 前缀，不能当路径）
-                    currentFid = session.playlistFid,
-                    currentName = displayName,
-                    currentSize = session.totalBytes,
-                    listDir = listDir,
-                )
-            }.getOrElse {
-                android.util.Log.w("VlcPlayer", "播放列表加载失败：${it.message}")
-                null
+        /*
+         * 在线源（jianpian）播进来时已带整部剧的集列表 —— 直接用，
+         * 不再走 PlaylistLoader 列网盘目录（在线源根本没有目录可列）。
+         */
+        val loaded = if (session.embeddedPlaylist != null) {
+            val items = session.embeddedPlaylist!!
+            val cur = items.indexOfFirst { it.fid == session.fid }
+            Playlist(items = items, currentIndex = if (cur >= 0) cur else 0)
+        } else {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    PlaylistLoader.load(
+                        api = api,
+                        context = context,
+                        cookie = session.cookie,
+                        // 列目录用裸路径（外部源 fid 带 sourceId 前缀，不能当路径）
+                        currentFid = session.playlistFid,
+                        currentName = displayName,
+                        currentSize = session.totalBytes,
+                        listDir = listDir,
+                    )
+                }.getOrElse {
+                    android.util.Log.w("VlcPlayer", "播放列表加载失败：${it.message}")
+                    null
+                }
             }
         }
         playlist = loaded

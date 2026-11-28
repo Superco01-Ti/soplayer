@@ -335,6 +335,14 @@ data class PlaySession(
      */
     val probeSize: Long = 0L,
     val probeReader: ((offset: Long, length: Int) -> ByteArray)? = null,
+    /**
+     * 预置播放列表（可选）。
+     *
+     * 在线源（jianpian）没有网盘目录可列，集列表在播放时一次性拿到，
+     * 直接把它塞进来 —— VlcPlayerScreen 有这个值就不再走 PlaylistLoader。
+     * 网盘源保持 null，维持原逻辑。
+     */
+    val embeddedPlaylist: List<Playlist.Item>? = null,
 ) {
     /** 画质摘要，直接显示给用户，例如 `1920×1080 · 2024kbps · 原画`。 */
     val qualityLabel: String

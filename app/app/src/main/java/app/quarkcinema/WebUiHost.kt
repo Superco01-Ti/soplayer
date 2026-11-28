@@ -412,9 +412,14 @@ fun WebUiHost(
                     ): WebResourceResponse? {
                         val url = request?.url?.toString().orEmpty()
                         if (!url.startsWith(ASSET_BASE)) {
-                            return if (url.startsWith("data:") ||
-                                url.startsWith("https://image.tmdb.org/")
-                            ) {
+                            /*
+                             * 外域图片白名单：
+                             * · image.tmdb.org —— 媒体库海报
+                             * · static.szqng.com —— 在线源（荐片）作品封面
+                             * 按 host 精确匹配，不放开任意外域。
+                             */
+                            val host = request?.url?.host?.lowercase().orEmpty()
+                            return if (url.startsWith("data:") || host in IMAGE_HOST_ALLOWLIST) {
                                 null
                             } else {
                                 WebResourceResponse("text/plain", "utf-8", null)
@@ -473,6 +478,8 @@ fun WebUiHost(
 
 private const val ASSET_BASE = "file:///android_asset/ui/"
 private val ROOT_ASSET_PAGES = setOf("index.html", "home.html", "drive.html", "settings.html")
+/** WebView 允许加载的外域图片 host：媒体库海报 + 在线源荐片封面。 */
+private val IMAGE_HOST_ALLOWLIST = setOf("image.tmdb.org", "static.szqng.com")
 
 private fun pageBaseName(url: String?): String {
     val clean = url.orEmpty().substringBefore('?').substringBefore('#')

@@ -16,6 +16,9 @@
      （网盘源只有百分比），所以每集行都显示「已看 / 总时长」。
      ============================================================ */
 
+  /* 滚动容器：覆盖 .scroll 默认左右 padding（各子块自己管），底部留白 */
+  .od-scroll { padding-left: 0; padding-right: 0; padding-bottom: var(--sp-10); }
+
   /* ---- 沉浸海报：和媒体库详情页同款（满屏海报背景 + 多张轮换） ---- */
   .od-hero {
     position: relative; flex-shrink: 0; height: 520px;
@@ -188,6 +191,9 @@
     </a>
   </div>
 
+  <!-- 信息区与选集放进滚动容器，海报留在外面随滚动滑走 -->
+  <div class="scroll od-scroll">
+
   <div class="od-info">
     <h1 class="od-title" data-slot="od-title">谷雨</h1>
     <div class="od-meta" data-slot="od-meta"></div>
@@ -217,6 +223,8 @@
     <div class="od-lines" data-slot="od-lines"></div>
     <div class="ep-list" data-slot="od-ep-list"></div>
   </div>
+
+  </div><!-- /scroll -->
 
 </div>
 </body>

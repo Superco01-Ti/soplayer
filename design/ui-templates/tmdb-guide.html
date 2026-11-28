@@ -62,6 +62,11 @@
               border-radius: 4px; font-size: 10px; word-break: break-all; margin-top: 5px; }
   .mock-cap { font-size: 10px; color: var(--text-dim); text-align: center;
               margin: -14px 0 var(--sp-4); }
+  /* 真实官网截图（已打码）：宽度自适应、圆角、边框 */
+  .real-shot { display: block; width: 100%; height: auto; border-radius: var(--radius-sm);
+               border: 1px solid var(--divider); margin: var(--sp-2) 0; }
+  .shot-cap { font-size: 10px; color: var(--text-dim); text-align: center;
+              margin: -8px 0 var(--sp-4); line-height: 1.5; }
 
   /* 步骤提示条 */
   .tip { display: flex; gap: 8px; align-items: flex-start;
@@ -122,69 +127,43 @@
       </div>
     </div>
 
-    <!-- 2 准备 -->
+    <!-- 2 准备与登录 -->
     <div class="sec">
-      <div class="sec-h"><span class="sec-no">2</span><h2>动手前先准备两样</h2></div>
-      <p class="para">① 一个邮箱，用来注册 TMDB 账号；<br>② <span class="dim">电脑浏览器（手机也行，但官网申请页在电脑上更顺手）</span>。</p>
-      <div class="mock">
-        <div class="mock-bar"><i></i><i></i><i></i><span>themoviedb.org — 首页</span></div>
-        <div class="mock-body">
-          <div class="mock-main">
-            <div class="mock-title">THE MOVIE DATABASE</div>
-            <div class="mock-line"></div><div class="mock-line s"></div>
-            <div style="display:flex;gap:8px;margin-top:12px">
-              <span class="mock-btn" style="background:#1c2b32">Login</span>
-              <span class="mock-btn">Join TMDB</span>
-            </div>
-          </div>
-        </div>
-      </div>
-      <p class="mock-cap">▲ 官网右上角：先点「Join TMDB」注册，填邮箱→去邮箱点验证链接</p>
+      <div class="sec-h"><span class="sec-no">2</span><h2>先注册并登录</h2></div>
+      <p class="para">① 一个邮箱，用来注册 TMDB 账号；<br>② <span class="dim">浏览器打开 themoviedb.org，点右上角「加入 TMDB」注册，再去邮箱点验证链接。</span></p>
+      <img class="real-shot" src="assets/tmdb-guide/step1-login.png" alt="未登录访问 TMDB API 页提示需要登录">
+      <p class="shot-cap">▲ 没登录直接点 API 链接，会看到这个提示 → 按提示登录</p>
       <div class="tip warn">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
         <span>一定要去邮箱点验证链接！跳过这步，后面会报一个莫名其妙的 401（邮箱未验证）。</span>
       </div>
     </div>
 
-    <!-- 3 申请四步 -->
+    <!-- 3 申请流程 -->
     <div class="sec">
-      <div class="sec-h"><span class="sec-no">3</span><h2>申请 Key（四步，照着点）</h2></div>
+      <div class="sec-h"><span class="sec-no">3</span><h2>申请 Key（照着点）</h2></div>
 
-      <p class="para"><b>第 1 步</b>　登录后点右上角头像 → <b>Settings（设置）</b>。</p>
-      <div class="mock">
-        <div class="mock-bar"><i></i><i></i><i></i><span>Account Settings — 左侧菜单</span></div>
-        <div class="mock-body">
-          <div class="mock-side">
-            <div>Overview</div><div class="hot">API</div><div>Profile</div>
-            <div>Favorites</div><div>Watchlist</div><div>Password</div>
-          </div>
-          <div class="mock-main">
-            <div class="mock-title">API</div>
-            <div class="mock-line"></div><div class="mock-line s"></div>
-            <span class="mock-btn">Create / 请求 API Key</span>
-          </div>
-        </div>
-      </div>
-      <p class="mock-cap">▲ 设置页左侧栏点「API」，再点「请求 API Key」</p>
+      <p class="para"><b>第 1 步</b>　登录后点右上角<b>个人头像</b>，在弹出面板里点「<b>账户设置</b>」。</p>
+      <img class="real-shot" src="assets/tmdb-guide/step2-avatar.png" alt="点击头像后的账户面板，账户设置高亮" style="max-width: 300px; margin-left: 0">
+      <p class="shot-cap">▲ 头像菜单里点「账户设置」（用户名已打码）</p>
 
-      <p class="para"><b>第 2 步</b>　同意使用条款，然后填一张小表。</p>
-      <div class="mock">
-        <div class="mock-bar"><i></i><i></i><i></i><span>API 申请表单</span></div>
-        <div class="mock-body"><div class="mock-main">
-          <div class="mock-field">类型：Developer（个人用选这个）</div>
-          <div class="mock-field">应用名称：SoPlayer</div>
-          <div class="mock-field">应用网址：http://localhost</div>
-          <div class="mock-field">用途：本地媒体库海报与资料匹配</div>
-          <span class="mock-btn">提交 Submit</span>
-        </div></div>
-      </div>
-      <p class="mock-cap">▲ 用途随便写清楚就行；网址没有就填 http://localhost</p>
+      <p class="para"><b>第 2 步</b>　进来后看<b>左侧栏</b>，找到「<b>API</b>」点它 → 右侧点「<b>创建</b>」。</p>
+      <img class="real-shot" src="assets/tmdb-guide/step3-api.png" alt="账户设置页左侧 API 高亮，右侧创建按钮与个人用途选择">
+      <p class="shot-cap">▲ 左侧 API 高亮 → 点「+ 创建」→ 先选「Yes，仅个人使用」（用户名已打码）</p>
+
+      <p class="para"><b>第 3 步</b>　填创建表单。<b>应用名称填 SoPlayer</b>，<b>使用类型选手机应用</b>，其余照下面填。</p>
+      <img class="real-shot" src="assets/tmdb-guide/step4-form.png" alt="Developer Plan 免费申请表单：应用名称、使用类型、应用概述、联系信息">
+      <p class="shot-cap">▲ Developer 计划（免费）；应用名称填 SoPlayer，使用类型选手机应用（邮箱已打码）</p>
       <div class="tip">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
-        <span>个人用一定选 <b>Developer</b>。选了商业用途要跟官方签协议，个人没必要。</span>
+        <span><b>应用网址</b>：现在可以先留空或填 <b>http://localhost</b>；等 SoPlayer 传到 GitHub 有了主页，再回来填正式网址即可，不影响 Key 使用。</span>
+      </div>
+      <div class="tip warn">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
+        <span><b>使用类型</b>在下拉框里选 <b>Mobile Application</b>（手机应用），别选默认的 Desktop。个人用选 Developer 计划（免费）。</span>
       </div>
 
-      <p class="para"><b>第 3 步</b>　提交后，同一个页面立刻出现两串字符。</p>
+      <p class="para"><b>第 4 步</b>　提交后，同一个页面出现两串字符（API Key v3 / Read Access Token v4）。</p>
       <div class="mock">
         <div class="mock-bar"><i></i><i></i><i></i><span>API 凭据页面</span></div>
         <div class="mock-body"><div class="mock-main">
@@ -196,7 +175,7 @@
       </div>
       <p class="mock-cap">▲ 两个都能用，复制任意一个填进 App</p>
 
-      <p class="para"><b>第 4 步</b>　把复制的那串，填回 App 的设置页。</p>
+      <p class="para"><b>第 5 步</b>　把复制的那串，填回 App 的设置页。</p>
       <div class="path">
         设置 → <b>影视识别（刮削）</b> → TMDB 凭证 →<br>
         粘贴到「<b>API Key 或 Read Access Token</b>」输入框 → 点<b>保存</b>

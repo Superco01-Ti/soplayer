@@ -13,7 +13,6 @@ import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -204,12 +203,12 @@ fun WebUiHost(
         if (active) wv.onResume() else wv.onPause()
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            webRef.value?.destroy()
-            webRef.value = null
-        }
-    }
+    /*
+     * 销毁走 AndroidView 的 dispose 回调（见下方），不再用
+     * DisposableEffect(Unit) + webRef.value —— 那是可变的全局引用，
+     * 重组时序错乱时旧实例的 onDispose 会 destroy 掉**新建的** WebView，
+     * 表现就是返回后偶发白屏（URL 停在空的 data:）。
+     */
 
     BackHandler(enabled = active && historyState.intValue > 0) {
         /*
@@ -495,6 +494,15 @@ fun WebUiHost(
                 addJavascriptInterface(effectiveBridge, WebBridge.JS_NAME)
                 loadPage(this, buildStartUrl(startPage, startState), startState)
             }
+        },
+        /*
+         * 只销毁「本 AndroidView 创建的那个」WebView —— dispose 回调拿到的
+         * 就是本实例，不会误伤重建后的新 WebView（偶发白屏的根因）。
+         */
+        onRelease = { wv ->
+            wv.stopLoading()
+            wv.destroy()
+            if (webRef.value === wv) webRef.value = null
         },
     )
 }

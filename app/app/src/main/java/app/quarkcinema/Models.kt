@@ -510,7 +510,8 @@ fun Screen.webPageName(): String = when (this) {
     is Screen.Search -> "index.html"
     is Screen.OnlineSearch -> "search.html"
     is Screen.OnlineHistory -> "online-history.html"
-    is Screen.OnlineDetail -> "online-detail.html"
+    /* 带 id：从播放返回时 WebView 重建要靠它重新拉详情数据 */
+    is Screen.OnlineDetail -> "online-detail.html?id=$workId"
     is Screen.Library -> "home.html"
     is Screen.Accounts -> "drive.html"
     is Screen.Settings -> "settings.html"
@@ -553,5 +554,12 @@ sealed interface PlayOrigin {
      * 返回目标：搜索页（在线源结果页）—— 用户是从搜索结果点进来的。
      * @param workId 作品 id，返回后可定位回该作品
      */
-    data class FromOnline(val workId: String = "") : PlayOrigin
+    /**
+     * 从在线源进的播放。
+     * @param back 从详情页进播放时带上它，返回就回详情；从搜索进则留空回搜索。
+     */
+    data class FromOnline(
+        val workId: String = "",
+        val back: Screen.OnlineDetail? = null,
+    ) : PlayOrigin
 }

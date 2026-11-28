@@ -207,6 +207,8 @@
       episodes: (d.episodes || []).map(function (e) {
         return { index: e.index, name: e.name };
       }),
+      /* 从详情页进播放，返回要回这里而不是搜索主页 */
+      fromDetail: true,
     });
     AndroidBridge.playOnline(workId, pendingIndex, line, meta);
   };

@@ -916,6 +916,8 @@ class WebData(
         credits: List<OnlineCredit> = emptyList(), epTotal: Int = 0,
         /** 整部剧的集列表 JSON（[{index,name}]），用于播放器内切集。空则不带列表。 */
         episodesJson: String = "[]",
+        /** 从详情页进播放：返回时要退回详情而不是搜索页。 */
+        fromDetail: Boolean = false,
     ): String = runCatching {
         val pb = jianPian.mediaAccess(workId, episodeIndex, lineKey)
         if (pb.url.isBlank()) throw IllegalStateException("没拿到播放地址")
@@ -956,7 +958,13 @@ class WebData(
             viewModel.getApplication(), workId, title, kind, year, area, posterUrl, score,
             language, synopsis, backdropUrl, heatScore, classes, credits, epTotal,
         )
-        viewModel.goPlay(session, title, PlayOrigin.FromOnline(workId))
+        viewModel.goPlay(
+            session, title,
+            PlayOrigin.FromOnline(
+                workId = workId,
+                back = if (fromDetail) Screen.OnlineDetail(workId) else null,
+            ),
+        )
         JSONObject().put("ok", true).toString()
     }.getOrElse { err(it) }
 
@@ -1000,6 +1008,7 @@ class WebData(
             backdropUrl = w.optString("backdropUrl"), heatScore = w.optInt("heatScore"),
             classes = classes, credits = credits,
             epTotal = w.optInt("epTotal"), episodesJson = arr.toString(),
+            fromDetail = true,
         )
     }.getOrElse { err(it) }
 

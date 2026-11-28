@@ -436,8 +436,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         origin.work?.let { Screen.WorkDetail(it) } ?: Screen.Library
                     // 从「其他视频」进的：退回那个分页继续翻
                     is PlayOrigin.FromOther -> Screen.OtherMedia
-                    // 从在线源进的：退回搜索页
-                    is PlayOrigin.FromOnline -> Screen.OnlineSearch
+                    /* 在线源：从详情页进的退回详情，否则退回搜索页 */
+                    is PlayOrigin.FromOnline -> origin.back ?: Screen.OnlineSearch
                 }
                 persistRoute()
                 true

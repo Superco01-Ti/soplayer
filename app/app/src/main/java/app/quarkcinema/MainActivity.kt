@@ -1115,6 +1115,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                                 epTotal = m?.optInt("epTotal", 0) ?: 0,
                                 episodesJson = m?.optJSONArray("episodes")?.toString()
                                     .takeUnless { it.isNullOrBlank() } ?: "[]",
+                                fromDetail = m?.optBoolean("fromDetail", false) ?: false,
                             ))
                         }
                     },

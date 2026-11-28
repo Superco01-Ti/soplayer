@@ -80,7 +80,7 @@ class LocalMediaProxy(
     private val cacheKey: String? = null,
     /** 缓存实例。 */
     private val cache: androidx.media3.datasource.cache.Cache? = null,
-) {
+) : MediaProxy {
 
     private companion object {
         const val TAG = "LocalMediaProxy"
@@ -95,11 +95,11 @@ class LocalMediaProxy(
 
     /** 实际监听的端口，0 表示还没起。 */
     @Volatile
-    var port: Int = 0
+    override var port: Int = 0
         private set
 
     /** 本代理对应的播放地址，直接交给 VLC。 */
-    val localUrl: String
+    override val localUrl: String
         get() = "http://127.0.0.1:$port/media.mp4"
 
     /**
@@ -108,7 +108,7 @@ class LocalMediaProxy(
      * 用 0 端口让系统挑一个空闲端口 —— 写死端口会在多实例或
      * 端口被占时失败，而用户完全无从知道自己该改什么。
      */
-    fun start(): Boolean {
+    override fun start(): Boolean {
         if (running.get()) return true
 
         return try {
@@ -174,7 +174,7 @@ class LocalMediaProxy(
         Log.i(TAG, "上游已更新: ${url.take(60)}")
     }
 
-    fun stop() {
+    override fun stop() {
         running.set(false)
         runCatching { server?.close() }
         server = null

@@ -293,7 +293,12 @@ fun WebUiHost(
             onImageUrl = { p, s -> data?.imageUrl(p, s) ?: "" },
             onHero = { data?.hero() ?: "{}" },
             onSettings = { data?.settings() ?: "{}" },
-            onClearCache = { runCatching { PlayCache.clear(appCtx) }.getOrDefault(0L) },
+            /* 清缓存：网盘 Range 缓存 + 在线 HLS 分片缓存一起清 */
+            onClearCache = {
+                val a = runCatching { PlayCache.clear(appCtx) }.getOrDefault(0L)
+                val b = HlsProxy.clearAll(appCtx)
+                a + b
+            },
             onDev = { data?.dev() ?: "{}" },
             onSetDevSwitch = { key, enabled -> data?.setDevSwitch(key, enabled) ?: "{}" },
             onCrumbs = { data?.crumbs() ?: "{}" },

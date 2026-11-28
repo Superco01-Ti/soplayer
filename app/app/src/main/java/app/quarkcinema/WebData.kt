@@ -790,9 +790,11 @@ class WebData(
             put("debug", BuildConfig.DEBUG)
 
             put("cache", JSONObject().apply {
-                put("usedBytes", PlayCache.usedBytes(ctx))
+                /* 网盘 Range 缓存 + 在线 HLS 分片缓存，用户清缓存时一起清 */
+                val used = PlayCache.usedBytes(ctx) + HlsProxy.usedBytes(ctx)
+                put("usedBytes", used)
                 put("capacityBytes", PlayCache.capacityBytes(ctx))
-                put("usedText", PlayCache.formatSize(PlayCache.usedBytes(ctx)))
+                put("usedText", PlayCache.formatSize(used))
                 put("capacityText", PlayCache.formatSize(PlayCache.capacityBytes(ctx)))
             })
 

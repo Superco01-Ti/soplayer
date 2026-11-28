@@ -158,8 +158,17 @@ fun VlcPlayerScreen(
      */
     val proxyHeaders = if (session.directPlay) emptyMap() else buildVlcHeaders(session)
 
-    val proxy = remember(session.mediaUrl) {
-        if (session.directPlay) {
+    val proxy: MediaProxy? = remember(session.mediaUrl) {
+        if (session.isHls && session.mediaUrl.contains(".m3u8", true)) {
+            /*
+             * 在线 HLS 源：走 HlsProxy —— 把 m3u8 分片 URL 重写到本地、
+             * 8 路并发预取 + 磁盘缓存，把带宽吃满（Master 要求至少 60%）。
+             * 在线源虽然 directPlay=true（不需要 cookie 代理），但 HLS 的
+             * 并发/缓存是另一回事，两者不冲突。
+             */
+            HlsProxy(context, session.mediaUrl, session.fid)
+        } else if (session.directPlay) {
+            /* WebDAV / SMB：源自己支持 Range，直连即可 */
             null
         } else {
             /*
@@ -561,7 +570,8 @@ fun VlcPlayerScreen(
             val readRange: (Long, Int) -> ByteArray = if (useSessionProbe) {
                 { off, len -> session.probeReader!!(off, len) }
             } else {
-                { off, len -> proxy!!.readRange(off, len) }
+                /* HlsProxy 不做字节级 probe（HLS 没有单一容器头），只有夸克代理支持 */
+                { off, len -> (proxy as? LocalMediaProxy)?.readRange(off, len) ?: ByteArray(0) }
             }
 
             val mp4 = Mp4Probe.probe(probeSize, readRange)

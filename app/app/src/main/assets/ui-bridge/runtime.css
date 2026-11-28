@@ -30,8 +30,8 @@ html, body {
   padding-top: calc(10px + env(safe-area-inset-top, 28px)) !important;
 }
 
-/* 沉浸海报页的返回键浮在顶部，要避开系统状态栏 */
-.od-back {
+/* 沉浸海报页的返回键浮在顶部，要避开系统状态栏（媒体库/在线页共用件） */
+.hero-back {
   top: calc(env(safe-area-inset-top, 28px) + 8px) !important;
 }
 

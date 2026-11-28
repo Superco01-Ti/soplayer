@@ -11,21 +11,6 @@
   var work = null;
   var episodes = [];
 
-  /* ---- 源切换菜单 ---- */
-  var sw = B.q('#lib-switch');
-  var menu = B.q('#lib-menu');
-  if (sw && menu) {
-    sw.addEventListener('click', function (e) { e.preventDefault(); menu.classList.toggle('on'); });
-    B.qa('[data-view]', menu).forEach(function (b) {
-      b.addEventListener('click', function (e) {
-        e.preventDefault();
-        if (b.getAttribute('data-view') === 'library') AndroidBridge.navigate('home.html');
-        else AndroidBridge.navigate('online-history.html');
-        menu.classList.remove('on');
-      });
-    });
-  }
-
   function fmtMin(ms) {
     /* 和后端 totalMinutes 同口径（整数分钟向下取），避免同集两处显示不一致 */
     var m = Math.floor(ms / 60_000);
@@ -220,4 +205,54 @@
   };
 
   if (workId) AndroidBridge.onlineWorkDetail(workId);
+
+  /*
+   * 上滑收起海报手势 —— 直接复用媒体库详情页方案（detail.js 同款）。
+   * 只监听 hero，返回键排除，横向意图让位给海报轮播；
+   * 最多收到 1/3 屏，松手定格当前值（rAF 后恢复过渡，避免闪跳）。
+   */
+  (function () {
+    var hero = B.q('.od-hero');
+    var screen = B.q('.screen');
+    if (!hero || !screen) return;
+    var startY = 0, startX = 0, startCollapse = 0, dragging = false, maxCollapse = 0;
+    var heroFullH = hero.offsetHeight || 520;
+
+    function computeMax() {
+      var screenH = screen.clientHeight || 844;
+      return Math.max(0, heroFullH - screenH / 3);
+    }
+    function setCollapse(px) { screen.style.setProperty('--hero-collapse', px + 'px'); }
+
+    function onStart(e) {
+      if (e.touches.length !== 1) return;
+      if (e.target.closest && e.target.closest('.hero-back')) return;
+      maxCollapse = computeMax();
+      startY = e.touches[0].clientY;
+      startX = e.touches[0].clientX;
+      startCollapse = parseFloat(screen.style.getPropertyValue('--hero-collapse')) || 0;
+      dragging = true;
+      screen.classList.add('collapsing');
+    }
+    function onMove(e) {
+      if (!dragging || e.touches.length !== 1) return;
+      var dy = startY - e.touches[0].clientY;
+      var dx = Math.abs(e.touches[0].clientX - startX);
+      if (dx > Math.abs(dy)) return;  /* 横向优先，不抢轮播 */
+      setCollapse(Math.max(0, Math.min(maxCollapse, startCollapse + dy)));
+      if (Math.abs(dy) > 4 && e.cancelable) e.preventDefault();
+    }
+    function onEnd() {
+      if (!dragging) return;
+      dragging = false;
+      var current = parseFloat(screen.style.getPropertyValue('--hero-collapse')) || 0;
+      setCollapse(current);
+      void hero.offsetHeight;  /* 强制布局，锁定过渡起点 */
+      requestAnimationFrame(function () { screen.classList.remove('collapsing'); });
+    }
+    hero.addEventListener('touchstart', onStart, { passive: true });
+    hero.addEventListener('touchmove', onMove, { passive: false });
+    hero.addEventListener('touchend', onEnd, { passive: true });
+    hero.addEventListener('touchcancel', onEnd, { passive: true });
+  })();
 })();

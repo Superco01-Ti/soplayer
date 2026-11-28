@@ -33,6 +33,8 @@ import org.json.JSONObject
 class WebData(
     private val viewModel: AppViewModel,
 ) {
+    /** 在线源客户端（荐片）——懒加载，只有用户切到在线源才构造。 */
+    private val jianPian by lazy { JianPianClient(viewModel.getApplication()) }
 
     /**
      * 外部源列表（WebDAV / SMB）。
@@ -849,6 +851,73 @@ class WebData(
      * 设计稿里的 `.hit` 还有「62 个文件 · 218 GB」这类副信息 ——
      * 那是打开分享之后才知道的，搜索结果里没有，页面按需隐藏。
      */
+    // ---------------------------------------------------------------- 在线源（荐片）
+
+    /** 在线源搜索：返回作品列表（不带画质字段——该站数据层没有）。 */
+    suspend fun onlineSearch(keyword: String): String = runCatching {
+        val works = jianPian.search(keyword)
+        JSONObject().apply {
+            put("ok", true)
+            put("keyword", keyword)
+            put("works", JSONArray().also { arr ->
+                works.forEach { w ->
+                    arr.put(JSONObject().apply {
+                        put("id", w.id)
+                        put("title", w.title)
+                        put("kind", w.kind)
+                        put("year", w.year)
+                        put("area", w.area)
+                        put("posterUrl", w.posterUrl)
+                        put("remarks", w.remarks)
+                    })
+                }
+            })
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /** 在线源作品详情：剧集列表 + 线路列表（电影集数为 1）。 */
+    suspend fun onlineManifest(workId: String): String = runCatching {
+        val m = jianPian.manifest(workId)
+        val lines = m.optJSONArray("lines")
+        val lineList = mutableListOf<JSONObject>()
+        if (lines != null) for (i in 0 until lines.length()) lineList.add(lines.getJSONObject(i))
+        val eps = m.optJSONArray("episodes")
+        val epList = mutableListOf<JSONObject>()
+        if (eps != null) for (i in 0 until eps.length()) epList.add(eps.getJSONObject(i))
+        JSONObject().apply {
+            put("ok", true)
+            put("workId", workId)
+            put("episodeTotal", m.optInt("episode_total", epList.size))
+            put("lines", JSONArray().also { arr -> lineList.forEach { arr.put(it) } })
+            put("episodes", JSONArray().also { arr -> epList.forEach { arr.put(it) } })
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /** 在线源播放：取直链并构造 PlaySession 交给统一播放器。 */
+    suspend fun playOnline(workId: String, episodeIndex: Int, lineKey: String, title: String): String = runCatching {
+        val pb = jianPian.mediaAccess(workId, episodeIndex, lineKey)
+        if (pb.url.isBlank()) throw IllegalStateException("没拿到播放地址")
+        val isHls = pb.url.contains(".m3u8", true) || pb.protocol.equals("hls", true)
+        val session = PlaySession(
+            mediaUrl = pb.url,
+            cookie = "",
+            isHls = isHls,
+            durationMs = 0L,
+            width = 0,
+            height = 0,
+            fid = "jp:$workId:$episodeIndex",
+            /*
+             * 在线源是可直连的 m3u8/mp4 —— 必须 directPlay=true，
+             * 否则 VlcPlayer 会把它塞进为夸克设计LocalMediaProxy，
+             * 代理按网盘 Range/签名逻辑取流，VLC 拿到的是错误内容，
+             * 报 "cannot peek / unable to open MRL"。
+             */
+            directPlay = true,
+        )
+        viewModel.goPlay(session, title, PlayOrigin.FromOnline(workId))
+        JSONObject().put("ok", true).toString()
+    }.getOrElse { err(it) }
+
     fun searchJson(keyword: String, hits: List<SearchHit>): String =
         JSONObject().apply {
             put("ok", true)

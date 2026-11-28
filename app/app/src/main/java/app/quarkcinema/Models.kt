@@ -396,6 +396,15 @@ sealed interface Screen {
 
     data object Search : Screen
 
+    /**
+     * 在线源搜索结果页（荐片）。
+     *
+     * 从在线播放返回时回到这里，而不是搜索主页 ——
+     * 用户是从在线源结果点进播放的，要能看到刚才的列表。
+     * WebView 恢复靠 sessionStorage 里的 so_search_state（source=online）。
+     */
+    data object OnlineSearch : Screen
+
     /** 我的网盘：账号总览，点进去才到 [Drive]。 */
     data object Accounts : Screen
 
@@ -485,6 +494,7 @@ val Screen.isTabRoot: Boolean
  */
 fun Screen.webPageName(): String = when (this) {
     is Screen.Search -> "index.html"
+    is Screen.OnlineSearch -> "search.html"
     is Screen.Library -> "home.html"
     is Screen.Accounts -> "drive.html"
     is Screen.Settings -> "settings.html"
@@ -520,4 +530,12 @@ sealed interface PlayOrigin {
      * 录屏/教程，播完要继续找下一个。
      */
     data object FromOther : PlayOrigin
+
+    /**
+     * 从在线源（荐片）进入播放。
+     *
+     * 返回目标：搜索页（在线源结果页）—— 用户是从搜索结果点进来的。
+     * @param workId 作品 id，返回后可定位回该作品
+     */
+    data class FromOnline(val workId: String = "") : PlayOrigin
 }

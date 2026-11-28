@@ -389,6 +389,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return when (current) {
             // 三个 Tab 根页之间靠底部导航切换，返回键不该拦截
             is Screen.Search, is Screen.Accounts, is Screen.Settings -> false
+            is Screen.OnlineSearch -> { goSearch(); true }
             is Screen.Files -> { goSearch(); true }
             /*
              * 网盘目录浏览的上一级是「我的网盘」账号页（它才是入口），
@@ -420,6 +421,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         origin.work?.let { Screen.WorkDetail(it) } ?: Screen.Library
                     // 从「其他视频」进的：退回那个分页继续翻
                     is PlayOrigin.FromOther -> Screen.OtherMedia
+                    // 从在线源进的：退回搜索页
+                    is PlayOrigin.FromOnline -> Screen.OnlineSearch
                 }
                 persistRoute()
                 true
@@ -462,7 +465,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             is Screen.Search, is Screen.Accounts, is Screen.Settings,
             is Screen.Library -> false
             is Screen.Files, is Screen.Drive, is Screen.Play,
-            is Screen.WorkDetail, is Screen.DevMode, is Screen.OtherMedia -> true
+            is Screen.WorkDetail, is Screen.DevMode, is Screen.OtherMedia,
+            is Screen.OnlineSearch -> true
         }
     }
 
@@ -573,6 +577,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun persistRoute() {
         val route = when (val current = screen) {
             is Screen.Search -> ""
+            is Screen.OnlineSearch -> ""
             is Screen.Accounts -> ROUTE_ACCOUNTS
             is Screen.Settings -> ROUTE_SETTINGS
             is Screen.Files -> current.hit.shareUrl
@@ -599,6 +604,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // 媒体库同样不持久化，重启回搜索页即可
                 is PlayOrigin.FromLibrary -> ""
                 is PlayOrigin.FromOther -> ""
+                is PlayOrigin.FromOnline -> ""
             }
         }
         NavSnapshot.save(getApplication(), route)

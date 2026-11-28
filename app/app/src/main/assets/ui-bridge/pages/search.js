@@ -57,6 +57,29 @@
   var clearBtn = B.q('.clear-btn', field);
   var realInput = B.q('.search-real-input', field);
   var histKey = 'so_search_hist';
+
+  /*
+   * 搜索源：drive（网盘源，kuakeku 分享链接）/ online（在线源，荐片直链）。
+   * 网盘源保持原交互；在线源搜索走另一套 API，剧集可展开选集，
+   * 电影点击直接播 m3u8。切换状态存 sessionStorage。
+   */
+  var sourceKey = 'so_search_source';
+  var curSource = 'drive';
+  function loadSource() {
+    try { return sessionStorage.getItem(sourceKey) === 'online' ? 'online' : 'drive'; }
+    catch (e) { return 'drive'; }
+  }
+  function setSource(s) {
+    curSource = s;
+    try { sessionStorage.setItem(sourceKey, s); } catch (e) {}
+    root.setAttribute('data-source', s);
+    B.qa('[data-source-seg]').forEach(function (b) {
+      b.classList.toggle('on', b.getAttribute('data-source-seg') === s);
+    });
+    var tip = B.q('[data-slot="source-tip"]');
+    if (tip) tip.textContent = s === 'online'
+      ? '荐片在线 · 可直接播放' : '夸克网盘 · 需转存后播放';
+  }
   /*
    * 搜索页状态缓存：切到别的页 / App 退后台再唤醒，WebView 会重建
    * （WebUiHost 每次 loadDataWithBaseURL），JS 内存里的关键词、结果、
@@ -87,6 +110,22 @@
     try { sessionStorage.setItem(checkKey, on ? '1' : '0'); } catch (e) {}
     if (checkToggle) checkToggle.checked = on;
   }
+  /* 源切换 */
+  B.qa('[data-source-seg]').forEach(function (btn) {
+    btn.setAttribute('data-bridge-manual', '1');
+    btn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      var s = btn.getAttribute('data-source-seg');
+      if (s === curSource) return;
+      setSource(s);
+      /* 切换源后：若当前有关键词，用新源重搜 */
+      var kw = realInput ? realInput.value.trim() : '';
+      if (kw) runSearch(kw);
+      else if (resHost) resHost.innerHTML = '';
+    });
+  });
+  setSource(loadSource());
+
   if (checkToggle) {
     checkToggle.checked = loadCheckEnabled();
     checkToggle.addEventListener('change', function () {
@@ -175,7 +214,9 @@
        * · 已完成（有 hits）：直接恢复列表
        */
       if (!s || !s.keyword) return null;
-      if (!s.searching && (!Array.isArray(s.hits) || !s.hits.length)) return null;
+      /* 在线源缓存的是 works，网盘源缓存的是 hits/searching */
+      if (!s.searching && s.source !== 'online' && (!Array.isArray(s.hits) || !s.hits.length)) return null;
+      if (s.source === 'online' && (!Array.isArray(s.works) || !s.works.length) && !s.searching) return null;
       if (!Array.isArray(s.hits)) s.hits = [];
       return s;
     } catch (e) { return null; }
@@ -352,7 +393,8 @@
     setTabCounts('...', 0, 0, '...');
     showSearching(term);
     try {
-      AndroidBridge.search(term);
+      if (curSource === 'online') AndroidBridge.onlineSearch(term);
+      else AndroidBridge.search(term);
     } catch (e) {
       showStatus('\u641c\u7d22\u8c03\u7528\u5931\u8d25');
     }
@@ -562,6 +604,161 @@
     startLinkCheck();
   };
 
+  /* ============================================================
+     在线源（荐片）结果渲染 + 剧集选集面板
+     ============================================================ */
+  var onlineWorks = [];
+  var epPick = { workId: '', title: '', lines: [], episodes: [], lineKey: '' };
+
+  window.__onOnlineSearch = function (json) {
+    var d;
+    try { d = JSON.parse(json); } catch (e) { return; }
+    if (!resHost) return;
+    if (!d || !d.ok) {
+      showStatus((d && d.error) || '\u5728\u7ebf\u641c\u7d22\u5931\u8d25');
+      return;
+    }
+    onlineWorks = d.works || [];
+    /* 缓存在线源结果：切播放页返回后 WebView 重建，据此恢复 */
+    try {
+      sessionStorage.setItem(stateKey, JSON.stringify({
+        keyword: d.keyword || '', hits: [], tab: 'online',
+        searching: false, source: 'online', works: onlineWorks,
+      }));
+    } catch (e) {}
+    resHost.innerHTML = '';
+    setTabCounts(onlineWorks.length, 0, 0, onlineWorks.length);
+    if (!onlineWorks.length) {
+      showStatus('\u6ca1\u627e\u5230\u76f8\u5173\u8d44\u6e90\n\u6362\u4e2a\u5173\u952e\u8bcd\u8bd5\u8bd5');
+      return;
+    }
+    var gl = document.createElement('div');
+    gl.className = 'group-label';
+    gl.textContent = '\u5728\u7ebf\u8d44\u6e90 \u00b7 \u8350\u7247';
+    resHost.appendChild(gl);
+    onlineWorks.forEach(function (w) {
+      var item = document.createElement('div');
+      item.className = 'hit';
+      item.setAttribute('data-kind', 'online');
+      item.innerHTML =
+        '<div class="thumb">' +
+        (w.posterUrl ? '<img src="' + w.posterUrl + '" alt="" style="width:100%;height:100%;object-fit:cover;border-radius:inherit">' : '') +
+        '</div><div class="body"><div class="name"></div><div class="sub"></div></div>';
+      var nameEl = B.q('.name', item);
+      nameEl.textContent = w.title;
+      var bits = [String(w.year || ''), w.area || '', w.kind === 'movie' ? '\u7535\u5f71' : '\u5267\u96c6', w.remarks || ''].filter(Boolean);
+      B.q('.sub', item).textContent = bits.join(' \u00b7 ');
+      item.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        /* 电影/剧集都要先拿线路：电影直接播，剧集弹选集面板 */
+        try { AndroidBridge.onlineManifest(w.id); }
+        catch (e) { showStatus('\u8bfb\u53d6\u8d44\u6e90\u5931\u8d25'); }
+        pendingOnlineWork = w;
+      });
+      resHost.appendChild(item);
+    });
+  };
+
+  /* onlineManifest 回来前的待处理作品 */
+  var pendingOnlineWork = null;
+
+  window.__onOnlineManifest = function (json) {
+    var d;
+    try { d = JSON.parse(json); } catch (e) { return; }
+    if (!d || !d.ok) {
+      showStatus((d && d.error) || '\u8bfb\u53d6\u8d44\u6e90\u5931\u8d25');
+      return;
+    }
+    var w = pendingOnlineWork || { id: d.workId, title: '', kind: 'series' };
+    pendingOnlineWork = null;
+    epPick.workId = d.workId;
+    epPick.title = w.title;
+    epPick.lines = d.lines || [];
+    epPick.episodes = d.episodes || [];
+    epPick.lineKey = epPick.lines.length ? epPick.lines[0].key : '';
+    /* 电影：直接播第 0 集；剧集：弹选集面板 */
+    if (w.kind === 'movie' || epPick.episodes.length <= 1) {
+      doPlayOnline(0);
+      return;
+    }
+    openEpPicker();
+  };
+
+  function doPlayOnline(index) {
+    if (!epPick.lineKey) { showStatus('\u6ca1\u6709\u53ef\u7528\u7684\u64ad\u653e\u7ebf\u8def'); return; }
+    closeEpPicker();
+    try {
+      AndroidBridge.playOnline(epPick.workId, index, epPick.lineKey, epPick.title);
+    } catch (e) { showStatus('\u64ad\u653e\u8c03\u7528\u5931\u8d25'); }
+  }
+
+  window.__onOnlinePlay = function (json) {
+    var d;
+    try { d = JSON.parse(json); } catch (e) { return; }
+    if (d && d.ok === false) showStatus(d.error || '\u64ad\u653e\u5931\u8d25');
+  };
+
+  function openEpPicker() {
+    var mask = B.q('[data-ep-mask]');
+    var sheet = B.q('.ep-pick-sheet');
+    if (!mask || !sheet) return;
+    B.q('[data-slot="ep-pick-title"]').textContent = epPick.title;
+    B.q('[data-slot="ep-pick-sub"]').textContent = '\u5171 ' + epPick.episodes.length + ' \u96c6';
+    /* 线路 */
+    var lb = B.q('[data-slot="ep-lines"]');
+    lb.innerHTML = '';
+    epPick.lines.forEach(function (line) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = line.name || line.key;
+      b.className = line.key === epPick.lineKey ? 'on' : '';
+      b.addEventListener('click', function () {
+        epPick.lineKey = line.key;
+        B.qa('[data-slot="ep-lines"] button').forEach(function (x) { x.classList.remove('on'); });
+        b.classList.add('on');
+        /* 换线路：集数可能变，重新拉 manifest（保留当前作品） */
+        pendingOnlineWork = { id: epPick.workId, title: epPick.title, kind: 'series' };
+        try { AndroidBridge.onlineManifest(epPick.workId); } catch (e) {}
+      });
+      lb.appendChild(b);
+    });
+    /* 集网格 */
+    var grid = B.q('[data-slot="ep-grid"]');
+    grid.innerHTML = '';
+    if (!epPick.episodes.length) {
+      var em = document.createElement('div');
+      em.className = 'ep-pick-empty';
+      em.textContent = '\u6682\u65e0\u53ef\u64ad\u7684\u96c6';
+      grid.appendChild(em);
+    }
+    epPick.episodes.forEach(function (ep, idx) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = ep.name || String(idx + 1);
+      b.addEventListener('click', function () { doPlayOnline(ep.index != null ? ep.index : idx); });
+      grid.appendChild(b);
+    });
+    mask.classList.add('on');
+    sheet.classList.add('on');
+  }
+
+  function closeEpPicker() {
+    var mask = B.q('[data-ep-mask]');
+    var sheet = B.q('.ep-pick-sheet');
+    if (mask) mask.classList.remove('on');
+    if (sheet) sheet.classList.remove('on');
+  }
+  /* 遮罩点击关闭 */
+  var epMask = B.q('[data-ep-mask]');
+  if (epMask) epMask.addEventListener('click', closeEpPicker);
+  /* 选集面板打开时，手势返回先关面板 */
+  var prevPageBack = window.__pageBack;
+  window.__pageBack = function () {
+    var sheet = B.q('.ep-pick-sheet');
+    if (sheet && sheet.classList.contains('on')) { closeEpPicker(); return true; }
+    return prevPageBack ? prevPageBack() : false;
+  };
+
   var sp = B.query();
   var qParam = (sp.get('q') || '').trim();
   renderHistory(loadHistory());
@@ -582,9 +779,17 @@
     }
     root.setAttribute('data-state', currentTab);
 
-    if (cached.searching) {
+    if (cached.source === 'online') {
+      /* 在线源：恢复源切换状态 + 结果列表 */
+      setSource('online');
+      root.setAttribute('data-state', 'results');
+      if (cached.searching) showSearching(cached.keyword);
+      else window.__onOnlineSearch(JSON.stringify({
+        ok: true, keyword: cached.keyword, works: cached.works || [],
+      }));
+    } else if (cached.searching) {
       /*
-       * 切走时还在搜 → 回来必须仍是「搜索中」。
+       * 网盘源切走时还在搜 → 回来必须仍是「搜索中」。
        * 绝不重发请求（Master：来回切就永远搜不出来）——
        * 搜索由原生一次跑到底，结果由新页面就绪时主动来取。
        */
@@ -592,7 +797,7 @@
       /* 向原生登记当前页面，原生会把正在跑的结果推过来 */
       try { AndroidBridge.attachSearch(cached.keyword); } catch (e) {}
     } else {
-      /* 已搜完 → 直接还原结果列表 */
+      /* 网盘源已搜完 → 直接还原结果列表 */
       window.__onSearch(JSON.stringify({
         ok: true,
         keyword: cached.keyword,

@@ -54,6 +54,12 @@ fun WebUiHost(
         { _, deliver -> deliver("{}") },
     /** 取消正在跑的资源检测（用户关掉开关）。 */
     onCancelCheck: () -> Unit = {},
+    /** 在线源（荐片）搜索：异步，结果交 deliver（页面 __onOnlineSearch）。 */
+    onOnlineSearch: (String, (String) -> Unit) -> Unit = { _, deliver -> deliver("{}") },
+    /** 在线源作品详情：异步，结果交 deliver（页面 __onOnlineManifest）。 */
+    onOnlineManifest: (String, (String) -> Unit) -> Unit = { _, deliver -> deliver("{}") },
+    /** 在线源播放：取直链并进入播放器，结果交 deliver（页面 __onOnlinePlay）。 */
+    onPlayOnline: (String, Int, String, String, (String) -> Unit) -> Unit = { _, _, _, _, deliver -> deliver("{}") },
     onSaveFolders: (fid: String, deliver: (String) -> Unit) -> Unit =
         { _, deliver -> deliver("{}") },
     onLoadSeason: (tmdbId: Int, season: Int, deliver: (String) -> Unit) -> Unit =
@@ -307,6 +313,15 @@ fun WebUiHost(
                 onCheckLinks(urlsJson) { json -> evalCallback("__onLinkChecked", json) }
             },
             onCancelCheck = { onCancelCheck() },
+            onOnlineSearch = { kw ->
+                onOnlineSearch(kw) { json -> evalCallback("__onOnlineSearch", json) }
+            },
+            onOnlineManifest = { wid ->
+                onOnlineManifest(wid) { json -> evalCallback("__onOnlineManifest", json) }
+            },
+            onPlayOnline = { wid, ep, line, title ->
+                onPlayOnline(wid, ep, line, title) { json -> evalCallback("__onOnlinePlay", json) }
+            },
             /* ---- 全量适配新增：登录 / 刮削 / 转存 ---- */
             onLoginRequest = { mainHandler.post { onLogin() } },
             onStartScrapeRequest = { mode -> mainHandler.post { onStartScrape(mode) } },
@@ -618,6 +633,9 @@ class WebBridge(
     private val onSearch: (String) -> Unit = {},
     private val onCheckLinks: (String) -> Unit = {},
     private val onCancelCheck: () -> Unit = {},
+    private val onOnlineSearch: (String) -> Unit = {},
+    private val onOnlineManifest: (String) -> Unit = {},
+    private val onPlayOnline: (String, Int, String, String) -> Unit = { _, _, _, _ -> },
     /* ---- 全量适配新增 ---- */
     private val onLoginRequest: () -> Unit = {},
     private val onStartScrapeRequest: (String) -> Unit = {},
@@ -767,6 +785,17 @@ class WebBridge(
     /** 取消正在跑的资源检测（用户关开关）。 */
     @JavascriptInterface
     fun cancelCheck() = onCancelCheck()
+
+    // ---- 在线源（荐片）----
+    @JavascriptInterface
+    fun onlineSearch(keyword: String) = onOnlineSearch(keyword)
+
+    @JavascriptInterface
+    fun onlineManifest(workId: String) = onOnlineManifest(workId)
+
+    @JavascriptInterface
+    fun playOnline(workId: String, episodeIndex: Int, lineKey: String, title: String) =
+        onPlayOnline(workId, episodeIndex, lineKey, title)
 
     /**
      * 页面重建后取回当前搜索状态（不重发请求）。

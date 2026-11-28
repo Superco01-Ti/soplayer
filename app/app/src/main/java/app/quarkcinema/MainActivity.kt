@@ -1061,6 +1061,24 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     },
                     /* 用户关掉检测开关：递增代次，正在跑的循环下一批就停 */
                     onCancelCheck = { checkGeneration.intValue++ },
+                    /* ---- 在线源（荐片）：搜索/详情/播放 ---- */
+                    onOnlineSearch = { keyword, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            try { deliver(webData.onlineSearch(keyword)) }
+                            catch (e: Exception) { deliver(webData.dirError(e.message ?: "在线搜索失败")) }
+                        }
+                    },
+                    onOnlineManifest = { workId, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            try { deliver(webData.onlineManifest(workId)) }
+                            catch (e: Exception) { deliver(webData.dirError(e.message ?: "读取剧集失败")) }
+                        }
+                    },
+                    onPlayOnline = { workId, episodeIndex, lineKey, title, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            deliver(webData.playOnline(workId, episodeIndex, lineKey, title))
+                        }
+                    },
                     /* ---- 全量适配：登录 / 刮削 / 转存 ---- */
                     loginVersion = sessionVersion,
                     onLogin = { launchLogin() },

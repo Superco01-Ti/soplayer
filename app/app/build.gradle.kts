@@ -1,8 +1,31 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+/*
+ * 发布签名从 local.properties 读，密钥本身不进仓库。
+ *
+ * ## 为什么必须在 `android {}` 之前读
+ *
+ * signingConfigs 要用它，而 signingConfigs 在 android 块里。
+ * 用 keystoreFile() 这种函数在块内惰性求值更省事，但这里为了
+ * 让缺配置时的失败信息清楚，先在块外读出来。
+ *
+ * 拿不到就跑 debug 签名（本地开发 / 开源者自己构建都能过），
+ * 只是打出来的包不能用于正式分发。
+ */
+val keystoreProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+val hasReleaseKey = !keystoreProps.getProperty("RELEASE_STORE_FILE").isNullOrBlank() &&
+    !keystoreProps.getProperty("RELEASE_STORE_PASSWORD").isNullOrBlank() &&
+    !keystoreProps.getProperty("RELEASE_KEY_ALIAS").isNullOrBlank() &&
+    !keystoreProps.getProperty("RELEASE_KEY_PASSWORD").isNullOrBlank()
 
 android {
     namespace = "app.soplayer"
@@ -12,8 +35,8 @@ android {
         applicationId = "app.soplayer"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
 
         /*
          * 只打真机架构。
@@ -29,20 +52,32 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseKey) {
+            create("release") {
+                storeFile = file(keystoreProps.getProperty("RELEASE_STORE_FILE"))
+                storePassword = keystoreProps.getProperty("RELEASE_STORE_PASSWORD")
+                keyAlias = keystoreProps.getProperty("RELEASE_KEY_ALIAS")
+                keyPassword = keystoreProps.getProperty("RELEASE_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
             /*
-             * 用 debug 签名发测试包。
+             * 有正式 keystore 就用它，没有退回 debug 签名。
              *
-             * 没有正式 keystore，未签名产物装不上；用 debug key 至少能保证
-             * 与日常调试包同签名、可覆盖安装。
-             *
-             * **这不是正式分发签名**：debug key 是公开的，任何人都能签出
-             * 同签名包。要做正式发布，请自建 keystore 并通过
-             * local.properties 注入，别把密钥写进仓库。
+             * debug 签名的包能装能用，但 debug key 是公开的 ——
+             * 任何人都能签出同签名包冒充更新。只适合自己测试，
+             * 正式分发必须配 RELEASE_* 到 local.properties。
              */
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseKey) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
@@ -218,5 +253,4 @@ dependencies {
      */
     testImplementation("org.json:json:20240303")
 }
-
 

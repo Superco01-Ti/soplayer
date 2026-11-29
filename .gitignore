@@ -30,3 +30,6 @@ backup/
 
 # Kotlin 增量编译缓存
 .kotlin/
+
+# 发布签名：keystore 与密码绝不入库
+keystore/

@@ -175,11 +175,27 @@ fun WebUiHost(
     val context = LocalContext.current
     val pageBg = AppTheme.resolve(androidx.compose.foundation.isSystemInDarkTheme()).bg.toArgb()
 
-    /** 当前显示的 WebView。 */
-    fun activeWv(): WebView? = tabViews[activeKey.value] ?: subView
+    /**
+     * 子页导航栈（自管，不用 WebView 历史）。
+     *
+     * ## 为什么不能用 subView.canGoBack()
+     *
+     * 所有子页共用一个 subView，它的 WebView 历史会**跨流程累积**：
+     * 先从网盘进过目录，后来从搜索进详情，返回时 canGoBack 退到的是
+     * 那个网盘目录 —— 用户看到「从搜索结果返回却到了我的网盘」。
+     *
+     * 改成自己记一串 href：进子页 push，返回 pop；栈空就回来源 tab。
+     * 这样「逐级返回」和「回到来源页」各有一条确定的规则。
+     */
+    val subStack = remember { androidx.compose.runtime.mutableStateListOf<String>() }
+    /** 进入当前子页流程时所在的 tab（返回到底回到它）。 */
+    var subOriginTab by remember { mutableStateOf("home.html") }
 
     /** 遍历全部 WebView（主题广播用）。 */
     fun allViews(): List<WebView> = tabViews.values + listOfNotNull(subView)
+
+    /** 当前显示的 WebView。 */
+    fun activeWv(): WebView? = tabViews[activeKey.value] ?: subView
 
     /**
      * 切到某个 tab / 子页 —— 纯原生 visibility 切换，零重组、零重载。
@@ -196,8 +212,9 @@ fun WebUiHost(
         activeKey.value = key
         if (key in ROOT_ASSET_PAGES) {
             lastTabKey.value = key
-            /* tab 根页没有内部历史，返回键交给系统 */
+            /* 回到 tab 根页：返回键交给系统，同时清掉上一条子页流程 */
             historyState.intValue = 0
+            subStack.clear()
         }
     }
 
@@ -245,25 +262,37 @@ fun WebUiHost(
                 showView(page)
             } else {
                 val sub = subView ?: return@post
+                /* 第一次离开 tab 进子页：记下来源，返回到底时回它 */
+                if (subStack.isEmpty()) {
+                    subOriginTab = activeKey.value.takeIf { it in ROOT_ASSET_PAGES }
+                        ?: lastTabKey.value
+                }
+                if (subStack.lastOrNull() != href) subStack.add(href)
                 loadPage(sub, href)
                 showView("__sub__")
             }
         }
     }
 
-    /** 返回：tab 根页不消费；子页先走自己的历史，没有则回来源 tab。 */
-    fun routeGoBack(fallbackHref: String) {
+    /**
+     * 返回：先让页面消费内部状态，再沿自管栈逐级退，栈空回来源 tab。
+     *
+     * 完全不看 WebView 的 canGoBack —— 那个历史跨流程累积，会把用户
+     * 带回上一次别处的页面（曾经的「搜索结果返回却到我的网盘」）。
+     */
+    fun routeGoBack() {
         mainHandler.post {
-            val cur = activeWv()
-            if (activeKey.value == "__sub__" && cur?.canGoBack() == true) {
-                cur.goBack()
+            /* 逐级：栈里还有上一页就退上去 */
+            if (subStack.size > 1) {
+                subStack.removeAt(subStack.size - 1)
+                val prev = subStack.last()
+                subView?.let { loadPage(it, prev) }
+                showView("__sub__")
                 return@post
             }
-            val page = pageBaseName(fallbackHref)
-            if (page in ROOT_ASSET_PAGES) showView(page) else {
-                subView?.let { loadPage(it, fallbackHref) }
-                showView("__sub__")
-            }
+            /* 到底：清栈，回来源 tab（root 页由 BackHandler 决定是否拦返回键） */
+            subStack.clear()
+            showView(subOriginTab)
         }
     }
 
@@ -284,25 +313,34 @@ fun WebUiHost(
      * 表现就是返回后偶发白屏（URL 停在空的 data:）。
      */
 
-    BackHandler(enabled = active && historyState.intValue > 0) {
-        /*
-         * 先问页面自己要不要消费返回键 ——
-         * 转存页内部有 pick → browse → saving → done 多级状态，
-         * 这些是同一个 WebView 页面里的 data-state 切换，不在 WebView
-         * 历史栈里。页面覆盖了 window.__pageBack() 就能逐级回退；
-         * 返回 false 才轮到外层 WebView goBack（）。
-         *
-         * evaluateJavascript 是异步的，但返回手势本身有动画，
-         * 这点延迟用户感知不到。
-         */
+    /*
+     * 什么时候拦返回键：
+     * · **只在子页里**（activeKey == "__sub__"），且栈里还有上一页或页面有内部深度
+     * · tab 根页一律不拦 —— 交给外层 Compose 判断，最终退到系统桌面
+     *
+     * 早先少了「只在子页」这个条件：根页上残留的 depth>0 会让这里拦下返回，
+     * 然后切到另一个 tab，用户永远退不出 App。
+     */
+    BackHandler(
+        enabled = active && activeKey.value == "__sub__" &&
+            (subStack.size > 1 || historyState.intValue > 0),
+    ) {
         val wv = activeWv()
         if (wv == null) {
-            routeGoBack(lastTabKey.value)
+            routeGoBack()
             return@BackHandler
         }
         wv.evaluateJavascript("(function(){return !!(window.__pageBack && window.__pageBack());})()") { consumed ->
             if (consumed != "true") {
-                mainHandler.post { routeGoBack(lastTabKey.value) }
+                mainHandler.post {
+                    /* 页面没消费：先看栈里还有没有上一页，没有就回来源 tab */
+                    if (subStack.size > 1) {
+                        routeGoBack()
+                    } else {
+                        subStack.clear()
+                        showView(subOriginTab)
+                    }
+                }
             }
         }
     }
@@ -373,12 +411,17 @@ fun WebUiHost(
             },
             onDepthChanged = { d ->
                 mainHandler.post {
-                    /* 只有当前页上报才更新返回栈状态 */
-                    if (activeWv() === wv) historyState.intValue = d
+                    /*
+                     * 只有子页的深度有意义。tab 根页恒为 0 ——
+                     * 否则页面上报的 1 会一直留着，根目录按返回也不退系统。
+                     */
+                    if (activeWv() === wv && activeKey.value == "__sub__") {
+                        historyState.intValue = d
+                    }
                 }
             },
             onNavigate = { href -> routeNavigate(href) },
-            onGoBack = { fallback -> routeGoBack(fallback) },
+            onGoBack = { fallback -> routeGoBack() },
             /* 用户原始选择（设置页单选要显示「跟随系统」） */
             onGetTheme = { AppTheme.mode.webThemeName() },
             /*

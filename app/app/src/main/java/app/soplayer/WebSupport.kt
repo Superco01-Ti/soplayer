@@ -249,6 +249,7 @@ class WebSupport(
     suspend fun downloadUpdate(
         url: String,
         onProgress: ((Long, Long) -> Unit)? = null,
+        onStage: ((String) -> Unit)? = null,
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val ctx = ctx()
@@ -256,41 +257,109 @@ class WebSupport(
             /* 只留一个，避免旧包堆着占空间 */
             dir.listFiles()?.forEach { it.delete() }
 
-            val req = okhttp3.Request.Builder()
-                .url(url)
-                .header("User-Agent", "SoPlayer-updater")
-                .build()
+            val pref = UpdatePrefs(ctx).source
+            val mirror = UpdatePrefs.mirrorOf(url)
 
-            val client = okhttp3.OkHttpClient.Builder()
-                .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
-                .build()
+            /*
+             * 按偏好决定尝试顺序。
+             *
+             * AUTO 时官方优先、镜像兜底 —— 官方虽然慢，但来源最可信；
+             * 镜像只在连不上时上场，不因为「可能更快」就默认用它。
+             */
+            val attempts = when (pref) {
+                UpdatePrefs.Source.OFFICIAL -> listOf("官方" to url)
+                UpdatePrefs.Source.MIRROR -> listOf("镜像" to mirror)
+                UpdatePrefs.Source.AUTO -> listOf("官方" to url, "镜像" to mirror)
+            }
 
             val out = java.io.File(dir, "update.apk")
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) throw IllegalStateException("HTTP " + resp.code)
-                val body = resp.body ?: throw IllegalStateException("空响应")
-                val total = body.contentLength()
-                var done = 0L
-                body.byteStream().use { input ->
-                    out.outputStream().use { fos ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            fos.write(buf, 0, n)
-                            done += n
-                            onProgress?.invoke(done, if (total > 0) total else 0)
+            var lastError: Exception? = null
+            var usedMirror = false
+
+            for ((label, target) in attempts) {
+                try {
+                    onStage?.invoke(if (label == "镜像") "经镜像下载…" else "下载中…")
+                    var done = 0L
+                    val client = okhttp3.OkHttpClient.Builder()
+                        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                        .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+                        .build()
+                    client.newCall(
+                        okhttp3.Request.Builder()
+                            .url(target)
+                            .header("User-Agent", "SoPlayer-updater")
+                            .build(),
+                    ).execute().use { resp ->
+                        if (!resp.isSuccessful) throw IllegalStateException("HTTP " + resp.code)
+                        val body = resp.body ?: throw IllegalStateException("空响应")
+                        val total = body.contentLength()
+                        body.byteStream().use { input ->
+                            out.outputStream().use { fos ->
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    fos.write(buf, 0, n)
+                                    done += n
+                                    onProgress?.invoke(done, if (total > 0) total else 0)
+                                }
+                            }
                         }
                     }
+                    if (out.length() < 1024 * 1024) {
+                        throw IllegalStateException("下载的包太小，可能不是 APK")
+                    }
+                    usedMirror = target != url
+                    lastError = null
+                    break
+                } catch (e: Exception) {
+                    lastError = e
+                    out.delete()
                 }
             }
-            if (out.length() < 1024 * 1024) {
-                throw IllegalStateException("下载的包太小，可能不是 APK")
+            if (lastError != null) throw lastError!!
+
+            /*
+             * **签名校验**：镜像可以加速，但没有换包的权力。
+             *
+             * 拿下载到的 APK 读它的签名证书，与当前运行的这个包比对；
+             * 不一致就删包报错。这挡得住「镜像返回了别人签的包」，
+             * 也顺带挡住「镜像返回了一个 HTML 错误页」。
+             */
+            onStage?.invoke("校验安装包…")
+            val expected = currentSignatureDigest(ctx)
+            val actual = archiveSignatureDigest(ctx, out.absolutePath)
+            if (expected.isEmpty() || actual.isEmpty() || expected != actual) {
+                out.delete()
+                throw IllegalStateException(
+                    "安装包校验失败（签名不一致），已丢弃" + if (usedMirror) "。可能镜像返回了错误内容" else "",
+                )
             }
             out.absolutePath
         }
     }
+
+    /** 当前已安装包的签名摘要（SHA-256，十六进制）。 */
+    private fun currentSignatureDigest(ctx: android.content.Context): String = runCatching {
+        val pm = ctx.packageManager
+        val info = pm.getPackageInfo(ctx.packageName, android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES)
+        val signers = info.signingInfo?.apkContentsSigners ?: return ""
+        signers.joinToString(",") { sha256Hex(it.toByteArray()) }
+    }.getOrDefault("")
+
+    /** 指定 APK 文件的签名摘要。 */
+    private fun archiveSignatureDigest(ctx: android.content.Context, path: String): String = runCatching {
+        val pm = ctx.packageManager
+        val flags = android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+        val info = pm.getPackageArchiveInfo(path, flags) ?: return ""
+        val signers = info.signingInfo?.apkContentsSigners ?: return ""
+        signers.joinToString(",") { sha256Hex(it.toByteArray()) }
+    }.getOrDefault("")
+
+    private fun sha256Hex(data: ByteArray): String = runCatching {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        md.digest(data).joinToString("") { "%02x".format(it) }
+    }.getOrDefault("")
 
     /**
      * 拉起系统安装器。
@@ -328,8 +397,9 @@ class WebSupport(
         apkUrl: String,
         onProgress: ((Long, Long) -> Unit)? = null,
         onReady: ((String) -> Unit)? = null,
+        onStage: ((String) -> Unit)? = null,
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        val r = downloadUpdate(apkUrl, onProgress)
+        val r = downloadUpdate(apkUrl, onProgress, onStage)
         r.mapCatching { path ->
             onReady?.invoke(path)
             withContext(Dispatchers.Main) { installApk(path) }

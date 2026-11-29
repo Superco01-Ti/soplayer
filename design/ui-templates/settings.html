@@ -433,6 +433,21 @@
   }
   .ai-models-note.show { display: block; }
 
+  /*
+   * 收起态的「当前配色三圈」。
+   * .th-cur 全隐藏，命中当前选中主题的那一组才显示 ——
+   * 只多三个小圆点，不靠文字读当前配色。
+   */
+  .fold-sum .th-cur { display: none; }
+  .set-group:has(#th-dark:checked) .th-cur-dark,
+  .set-group:has(#th-indigo:checked) .th-cur-indigo,
+  .set-group:has(#th-warm:checked) .th-cur-warm,
+  .set-group:has(#th-teal:checked) .th-cur-teal,
+  .set-group:has(#th-violet:checked) .th-cur-violet,
+  .set-group:has(#th-system:checked) .th-cur-system {
+    display: inline-flex;
+  }
+
   /* AI 字幕说明卡：交代能力与当前状态，入口本身在播放器里 */
   .ai-sub-grp { padding-top: var(--sp-2); }
   .ai-sub-card {
@@ -618,18 +633,51 @@
     <div class="label-sec">外观</div>
 
     <div class="set-group">
-      <div class="row" style="border-top:none;min-height:46px">
-        <span class="label">主题配色</span>
-        <span class="value">
-          <span class="theme-lbl th-l-dark">深色</span>
-          <span class="theme-lbl th-l-indigo">靛蓝</span>
-          <span class="theme-lbl th-l-warm">暖白</span>
-          <span class="theme-lbl th-l-teal">墨青</span>
-          <span class="theme-lbl th-l-violet">柔紫</span>
-          <span class="theme-lbl th-l-system">跟随系统</span>
-        </span>
-      </div>
-      <div class="theme-grid">
+      <!--
+        主题配色做成可收起面板：
+        收起后摘要行右侧显示「当前配色的三圈」，一眼知道选的是哪套，
+        不用展开六个卡片去找勾。
+      -->
+      <div class="fold auto-open">
+        <input type="checkbox" id="fd-theme" class="hid-ctrl fold-inp" checked>
+        <label class="fold-sum" for="fd-theme">
+          <div class="sum-body">
+            <div class="sum-title-line">
+              <span class="sum-t">主题配色</span>
+            </div>
+            <div class="sum-s">
+              <span class="theme-lbl th-l-dark">深色</span>
+              <span class="theme-lbl th-l-indigo">靛蓝</span>
+              <span class="theme-lbl th-l-warm">暖白</span>
+              <span class="theme-lbl th-l-teal">墨青</span>
+              <span class="theme-lbl th-l-violet">柔紫</span>
+              <span class="theme-lbl th-l-system">跟随系统</span>
+            </div>
+          </div>
+          <span class="swatches th-cur th-cur-dark">
+            <i style="background:#0B0E14"></i><i style="background:#5B6EF5"></i><i style="background:#1F2636"></i>
+          </span>
+          <span class="swatches th-cur th-cur-indigo">
+            <i style="background:#F4F5F9"></i><i style="background:#4C5EE8"></i><i style="background:#EAECF3"></i>
+          </span>
+          <span class="swatches th-cur th-cur-warm">
+            <i style="background:#FBF7F2"></i><i style="background:#B84E1E"></i><i style="background:#F5EDE4"></i>
+          </span>
+          <span class="swatches th-cur th-cur-teal">
+            <i style="background:#F6F8F8"></i><i style="background:#0E7A6E"></i><i style="background:#EAF0F0"></i>
+          </span>
+          <span class="swatches th-cur th-cur-violet">
+            <i style="background:#FBF8FF"></i><i style="background:#6750A4"></i><i style="background:#F0EAF8"></i>
+          </span>
+          <span class="swatches th-cur th-cur-system">
+            <i style="background:#F6F8F8"></i><i style="background:#4C5EE8"></i><i style="background:#161B26"></i>
+          </span>
+          <svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m6 9 6 6 6-6"/>
+          </svg>
+        </label>
+        <div class="fold-body">
+          <div class="theme-grid">
         <input type="radio" name="theme" id="th-dark" class="hid-ctrl th-inp">
         <label class="th-card" for="th-dark" data-th="dark">
           <div class="th-top">
@@ -707,6 +755,8 @@
           </div>
           <span class="th-desc">随系统深浅色切换</span>
         </label>
+          </div>
+        </div>
       </div>
     </div>
 

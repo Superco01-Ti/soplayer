@@ -55,15 +55,64 @@ object SubtitlePolishService {
     /**
      * 把内嵌字幕提取成临时 VTT 文件，返回路径。
      *
-     * 落成文件是为了让后续走同一条优化路径 —— 优化只认文件路径，
-     * 不关心字幕原本是外挂还是内嵌。
+     * ## 先判容器
+     *
+     * 夸克对**普通片源**转码成 MP4（字幕留在里面），对 **4K / 杜比视界**
+     * 直接直出原始 `.mkv`。这是实测出来的：真机播放 DV 剧集时，
+     * 流头部魔数是 `1A45DFA3`（EBML），拿 MP4 的 box 解析去读必然失败。
+     *
+     * 所以先看魔数分流，两种容器各有对应的解析器。
      */
     suspend fun extractEmbedded(
         session: PlaySession,
         cacheDir: File,
         wantIndex: Int = 0,
     ): Result<Pair<String, Mp4SubtitleExtractor.Outcome>> = withContext(Dispatchers.IO) {
-        val outcome = Mp4SubtitleExtractor.extract(rangeReader(session), wantIndex)
+        val reader = rangeReader(session)
+        val magic = runCatching { reader.read(0, 3) }.getOrElse {
+            return@withContext Result.failure(
+                IllegalStateException("读取文件头失败：${it.message ?: "网络错误"}"),
+            )
+        }
+        val isEbml = magic.size >= 4 &&
+            (magic[0].toInt() and 0xFF) == 0x1A &&
+            (magic[1].toInt() and 0xFF) == 0x45 &&
+            (magic[2].toInt() and 0xFF) == 0xDF &&
+            (magic[3].toInt() and 0xFF) == 0xA3
+
+        if (isEbml) {
+            /* MKV：先探测字幕轨类型。位图字幕（PGS）提不出文本，直接说清楚 */
+            val probe = MkvSubtitleExtractor.probe(
+                MkvSubtitleExtractor.Reader { start, end -> reader.read(start, end) },
+            )
+            if (!probe.ok) {
+                return@withContext Result.failure(IllegalStateException(probe.error))
+            }
+            val textTracks = probe.textTracks
+            if (textTracks.isEmpty()) {
+                val kinds = probe.tracks.joinToString("、") { "${it.language.ifBlank { "?" }}(${it.kindLabel})" }
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "这是 MKV，字幕轨都是图形字幕（$kinds），提取不出文字 —— " +
+                            "AI 优化只支持文本字幕",
+                    ),
+                )
+            }
+            return@withContext Result.failure(
+                IllegalStateException(
+                    "这是 MKV，找到 ${textTracks.size} 条文本字幕轨" +
+                        "（${textTracks.joinToString("、") { it.language.ifBlank { "?" } }}），" +
+                        "MKV 文本提取还在开发中",
+                ),
+            )
+        }
+
+        val outcome = Mp4SubtitleExtractor.extract(
+            reader = reader,
+            wantIndex = wantIndex,
+            /* 已知总长时告诉它，跳读不会越界空转 */
+            fileSizeHint = session.totalBytes,
+        )
         if (!outcome.ok) {
             return@withContext Result.failure(IllegalStateException(outcome.error))
         }

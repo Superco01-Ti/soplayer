@@ -59,10 +59,12 @@ object Mp4SubtitleExtractor {
      * 提取字幕。
      *
      * @param wantIndex 想取的轨 id（[Track.index]）；0 = 自动挑第一条
+     * @param fileSizeHint 文件总字节数（已知时传，用于判断跳读是否越界）
      */
     suspend fun extract(
         reader: Reader,
         wantIndex: Int = 0,
+        fileSizeHint: Long = 0,
     ): Outcome {
         /* ---- 1. 拿 moov ---- */
         var head = runCatching { reader.read(0, INITIAL_HEAD.toLong() - 1) }.getOrElse {
@@ -72,19 +74,32 @@ object Mp4SubtitleExtractor {
         var moov = boxes.firstOrNull { it.type == "moov" }
 
         /*
-         * moov 不在开头（没做 faststart）：按 mdat 结尾跳读，最多试两次。
+         * moov 不在开头（没做 faststart）：按 mdat 的**声明大小**跳到它后面再找。
+         *
+         * 注意用 `off + size` 而不是 `end` —— `end` 是「落在本次缓冲区里」
+         * 的位置，mdat 声明 900MB 时它会被夹到 8MB，照它跳就永远在原地打转。
+         * 真机就是栽在这里：报「这个文件里没有 moov」。
          */
         var tries = 0
         while (moov == null && tries < 2) {
             val mdat = boxes.firstOrNull { it.type == "mdat" } ?: break
-            val from = mdat.end.toLong()
+            val from = mdat.off + mdat.size.toLong()
+            if (from >= fileSizeHint && fileSizeHint > 0) break
             head = runCatching { reader.read(from, from + INITIAL_HEAD - 1) }.getOrElse { break }
             boxes = Mp4Box.readBoxes(head)
             moov = boxes.firstOrNull { it.type == "moov" }
             tries++
         }
         if (moov == null) {
-            return Outcome(ok = false, error = "这个文件里没有 moov（不是标准 MP4）")
+            /* 把实际读到的东西说清楚，别让用户只看到一句「没有 moov」 */
+            val magic = head.take(8).joinToString("") { "%02X".format(it) }
+            val ascii = String(head.take(8).toByteArray(), Charsets.ISO_8859_1)
+                .map { if (it.code in 32..126) it else '.' }
+                .joinToString("")
+            return Outcome(
+                ok = false,
+                error = "这个文件里没有 moov（不是标准 MP4）。头部 ${head.size} 字节：[$ascii] 魔数=$magic",
+            )
         }
 
         /* moov 被截断：按它声明的完整大小重取 */

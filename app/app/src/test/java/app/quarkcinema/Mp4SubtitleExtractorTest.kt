@@ -173,6 +173,60 @@ class Mp4SubtitleExtractorTest {
     }
 
     @Test
+    fun `moov 在 mdat 之后时 跳读要按声明大小算文件偏移`() = runBlocking {
+        /*
+         * 真实场景：没做 faststart 的 MP4 把 moov 放在文件末尾，
+         * mdat 声明几百 MB。早先按「缓冲区里的 end」跳，mdat 被夹到
+         * 8MB 边界，跳读永远在原地 —— 报「这个文件里没有 moov」。
+         */
+        val hdlr = box("hdlr", cat(ByteArray(8), "sbtl".toByteArray(), ByteArray(13)))
+        val trak = box("trak", hdlr)
+        val moov = box("moov", trak)
+        /* mdat 声明 12MB（超过首次读取的 8MB），缓冲区只能给前 1KB —— 必须跳读 */
+        val mdatSize = 12 * 1024 * 1024
+        val mdatHead = ByteArray(1024)
+        mdatHead[0] = ((mdatSize shr 24) and 0xFF).toByte()
+        mdatHead[1] = ((mdatSize shr 16) and 0xFF).toByte()
+        mdatHead[2] = ((mdatSize shr 8) and 0xFF).toByte()
+        mdatHead[3] = (mdatSize and 0xFF).toByte()
+        for (i in 0 until 4) mdatHead[4 + i] = "mdat"[i].code.toByte()
+
+        val ftyp = box("ftyp", "isom".toByteArray())
+        val moovOffset = ftyp.size + mdatSize.toLong()
+        val totalSize = moovOffset + moov.size
+        val file = ByteArray(totalSize.toInt())
+        System.arraycopy(ftyp, 0, file, 0, ftyp.size)
+        System.arraycopy(mdatHead, 0, file, ftyp.size, mdatHead.size)
+        System.arraycopy(moov, 0, file, moovOffset.toInt(), moov.size)
+
+        var moovReadFrom = -1L
+        val r = Mp4SubtitleExtractor.extract(
+            reader = { start, end ->
+                /* 记录是否从 mdat 之后开始读 —— 那就是正确的跳读 */
+                if (start >= moovOffset - 16 && moovReadFrom < 0) moovReadFrom = start
+                val from = start.toInt().coerceIn(0, file.size)
+                val to = (end.toInt() + 1).coerceIn(from, file.size)
+                file.copyOfRange(from, to)
+            },
+            fileSizeHint = totalSize,
+        )
+        /* 找到了 moov（有字幕轨，但轨道缺样本表 → 走"缺样本表"分支） */
+        assertTrue("应跳过 mdat 找到 moov，实际错误=${r.error}", r.error.contains("样本表"))
+        assertTrue("跳读起点应对准 mdat 之后，实际 $moovReadFrom", moovReadFrom >= moovOffset - 16)
+    }
+
+    @Test
+    fun `读到非 MP4 内容时把魔数报出来`() = runBlocking {
+        /* 模拟拿到的其实是错误页 / HLS 清单 */
+        val junk = "#EXTM3U\n#EXT-X-VERSION:3\n".toByteArray()
+        val r = Mp4SubtitleExtractor.extract(
+            reader = { _, _ -> junk },
+        )
+        assertTrue(!r.ok)
+        assertTrue("错误信息要带魔数便于诊断，实际=${r.error}", r.error.contains("魔数="))
+    }
+
+    @Test
     fun `没有 moov 时报错而不是崩`() = runBlocking {
         val ftyp = box("ftyp", "isom".toByteArray())
         val mdat = box("mdat", ByteArray(8))

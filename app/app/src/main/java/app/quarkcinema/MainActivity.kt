@@ -136,6 +136,9 @@ class MainActivity : ComponentActivity() {
             viewModel.requestDirectPlay(it)
         }
 
+        /* 系统「用其他应用打开」：把 URI 记下来，由 AppRoot 构造播放会话 */
+        handleExternalView(intent)
+
         enableEdgeToEdge()
         // 主题是长期偏好，启动时读一次
         AppTheme.load(this)
@@ -182,6 +185,35 @@ class MainActivity : ComponentActivity() {
             viewModel.requestDirectPlay(it)
             android.util.Log.d("MainActivity", "requestDirectPlay tick=${viewModel.directPlayTick}")
         }
+        /* 已在运行时又被「打开方式」唤起 */
+        handleExternalView(intent)
+    }
+
+    /**
+     * 系统「用其他应用打开」的媒体：记下 URI 名称，交给 AppRoot 建会话。
+     *
+     * `data` 为空、或不是 VIEW 的都忽略（点图标启动、深链 extra 走别的路）。
+     */
+    private fun handleExternalView(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        val scheme = uri.scheme.orEmpty()
+        if (scheme !in setOf("content", "file", "http", "https")) return
+        /* 显示名优先用 ContentResolver 查到的文件名（file:// 取路径末段） */
+        val name = runCatching {
+            if (scheme == "content") {
+                contentResolver.query(uri, null, null, null, null)?.use { c ->
+                    val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+                }
+            } else {
+                null
+            }
+        }.getOrNull()
+            ?: uri.lastPathSegment?.substringAfterLast('/')
+            ?: "外部媒体"
+        android.util.Log.i("MainActivity", "外部打开: $uri name=$name")
+        viewModel.requestExternalPlay(uri.toString(), name)
     }
 
     companion object {
@@ -844,6 +876,33 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
         }
         busyText = "正在获取播放地址…"
         playVideo(fid = fid, siblings = null, displayName = null)
+    }
+
+    /**
+     * 处理系统「用其他应用打开」的媒体。
+     *
+     * 与深链同理用 tick 当 key：App 已在运行时再次被唤起也能触发。
+     * 外部媒体的 URL 直接交给 VLC（content:// 由 WebView→VLC 的
+     * content 支持处理），不走网盘 cookie/代理那一套。
+     */
+    LaunchedEffect(viewModel.externalPlayTick) {
+        if (viewModel.externalPlayTick == 0) return@LaunchedEffect
+        val (rawUri, name) = viewModel.consumeExternalPlay() ?: return@LaunchedEffect
+        val lower = rawUri.lowercase()
+        val session = PlaySession(
+            mediaUrl = rawUri,
+            cookie = "",
+            isHls = lower.contains(".m3u8") || lower.contains("mpegurl"),
+            durationMs = 0L,
+            width = 0,
+            height = 0,
+            /* fid 用 URI 本身：进度记忆按文件稳定，重开同一文件能续播 */
+            fid = "ext:$rawUri",
+            directPlay = true,
+            fileName = name,
+            sourceId = SourceRegistry.EXTERNAL_ID,
+        )
+        viewModel.goPlay(session, name, PlayOrigin.FromExternal(rawUri))
     }
 
 

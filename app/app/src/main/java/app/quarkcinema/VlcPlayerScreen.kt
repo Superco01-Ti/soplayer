@@ -679,6 +679,9 @@ fun VlcPlayerScreen(
             val items = session.embeddedPlaylist!!
             val cur = items.indexOfFirst { it.fid == session.fid }
             Playlist(items = items, currentIndex = if (cur >= 0) cur else 0)
+        } else if (session.sourceId == SourceRegistry.EXTERNAL_ID) {
+            /* 外部媒体（系统「打开方式」）：没有网盘目录可列，只有它自己 */
+            null
         } else {
             withContext(Dispatchers.IO) {
                 runCatching {

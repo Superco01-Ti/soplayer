@@ -562,4 +562,11 @@ sealed interface PlayOrigin {
         val workId: String = "",
         val back: Screen.OnlineDetail? = null,
     ) : PlayOrigin
+
+    /**
+     * 从系统「用其他应用打开」进来的外部媒体（本 App 注册为播放器）。
+     *
+     * 没有网盘上下文，播完回媒体库让用户继续在 App 里操作。
+     */
+    data class FromExternal(val uri: String = "") : PlayOrigin
 }

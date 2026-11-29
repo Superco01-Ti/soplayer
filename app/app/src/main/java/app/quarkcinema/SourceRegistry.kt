@@ -26,6 +26,8 @@ class SourceRegistry(
         const val QUARK_ID = "quark"
         /** 在线源（荐片）：不走 MediaSource，切集用 WebData.playOnline。 */
         const val ONLINE_ID = "online"
+        /** 系统「用其他应用打开」传进来的外部媒体：没有网盘/列表上下文。 */
+        const val EXTERNAL_ID = "external"
     }
 
     private val external = ExternalSourceStore(context)

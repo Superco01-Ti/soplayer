@@ -379,6 +379,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return value
     }
 
+    /* ---------------------------------------------------------------- 外部打开 */
+
+    /**
+     * 系统「用其他应用打开」传来的媒体（[android.content.Intent.ACTION_VIEW]）。
+     *
+     * 与 [requestDirectPlay] 同一套 tick 机制：ViewModel 不碰 IO，
+     * 只留待办标记，由 UI 层构造会话去播。
+     */
+    private var externalUri by mutableStateOf<String?>(null)
+    private var externalName by mutableStateOf("")
+    var externalPlayTick by mutableStateOf(0)
+        private set
+
+    fun requestExternalPlay(uri: String, name: String) {
+        externalUri = uri
+        externalName = name
+        externalPlayTick += 1
+    }
+
+    /** 取出待播的外部媒体（uri to 显示名），取完即清。 */
+    fun consumeExternalPlay(): Pair<String, String>? {
+        val u = externalUri ?: return null
+        val n = externalName
+        externalUri = null
+        externalName = ""
+        return u to n
+    }
+
     /**
      * 系统返回键的统一处理。返回 true 表示"我消费了这次返回"。
      *
@@ -438,6 +466,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     is PlayOrigin.FromOther -> Screen.OtherMedia
                     /* 在线源：从详情页进的退回详情，否则退回搜索页 */
                     is PlayOrigin.FromOnline -> origin.back ?: Screen.OnlineSearch
+                    // 外部媒体：没有 App 内上一跳，回媒体库
+                    is PlayOrigin.FromExternal -> Screen.Library
                 }
                 persistRoute()
                 true
@@ -621,6 +651,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 is PlayOrigin.FromLibrary -> ""
                 is PlayOrigin.FromOther -> ""
                 is PlayOrigin.FromOnline -> ""
+                // 外部媒体是系统一次性的打开请求，不持久化
+                is PlayOrigin.FromExternal -> ""
             }
         }
         NavSnapshot.save(getApplication(), route)

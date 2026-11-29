@@ -56,6 +56,11 @@ class HlsProxy(
         /** 缓存根目录名。独立于 play-cache，设置页清缓存会一起清（见 clearAll）。 */
         const val CACHE_DIR = "hls-cache"
 
+        /** 单个分片体积上限（正常 1~3MB；BYTERANGE 解析错时靠它挡住整文件）。 */
+        private const val MAX_SEG_BYTES = 32L * 1024 * 1024
+        /** 初始化段/密钥上限，它们本该是几 KB。 */
+        private const val MAX_RES_BYTES = 8L * 1024 * 1024
+
         /** hls-cache 当前占用字节（设置页显示用）。 */
         fun usedBytes(context: Context): Long = try {
             val dir = File(context.cacheDir, CACHE_DIR)
@@ -97,12 +102,25 @@ class HlsProxy(
     }
 
     /** 原始分片 URL 列表（解析 m3u8 后填充），下标 = 集内序号。 */
+    /**
+     * 一个待拉资源。
+     *
+     * fMP4 的 HLS 用「单文件 + BYTERANGE」：所有分片都是同一个 mp4 的
+     * 不同字节区间（实测 Apple 示例流是 150MB 单文件切 100 段）。
+     * 不按区间取就只能整文件下载 —— 那是 150MB/片，必然 OOM。
+     */
+    private data class ResRef(val url: String, val range: String? = null)
+
     @Volatile
-    private var segmentUrls: List<String> = emptyList()
+    private var segmentRefs: List<ResRef> = emptyList()
 
     /** 原始 m3u8 文本（已重写分片 URL 指向本地）。 */
     @Volatile
     private var rewrittenPlaylist: String = ""
+
+    /** 附属资源（EXT-X-MAP 初始化段 / EXT-X-KEY 密钥）：本地名 → 远端引用。 */
+    @Volatile
+    private var resourceRefs: Map<String, ResRef> = emptyMap()
 
     /** 缓存目录：cacheDir/hls-cache/<cacheKey 摘要>/。 */
     private val cacheDir: File by lazy {
@@ -158,31 +176,120 @@ class HlsProxy(
         }
     }
 
-    /** 拉原始 m3u8，把每个分片 URL 重写成本地 /seg/{index}。 */
+    /** 拉原始 m3u8，把分片/初始化段重写成本地路径（含 BYTERANGE 区间）。 */
     private fun preparePlaylist() {
         try {
-            val text = http.newCall(Request.Builder().url(masterUrl).build()).execute().use { r ->
-                r.body?.string().orEmpty()
-            }
+            var base = masterUrl
+            var text = fetchText(masterUrl)
             if (text.isBlank()) { Log.e(TAG, "m3u8 为空"); return }
+            /*
+             * 多码率 master playlist：每个 #EXT-X-STREAM-INF 下面跟的是**子清单**，
+             * 不是分片。直接把它当分片重写，VLC 会拿 m3u8 当 ts 解 → demux 失败。
+             * 这里扁平化：选一个码率，用它的媒体清单当主清单。
+             */
+            if (text.contains("#EXT-X-STREAM-INF")) {
+                val variant = pickVariant(text, base)
+                if (variant != null) {
+                    val sub = fetchText(variant)
+                    if (sub.isNotBlank()) {
+                        base = variant
+                        text = sub
+                        Log.i(TAG, "master → 选码率 ${variant.take(80)}")
+                    }
+                }
+            }
             val lines = text.lines().toMutableList()
-            val urls = mutableListOf<String>()
+            val segs = mutableListOf<ResRef>()
+            val res = LinkedHashMap<String, ResRef>()
+            /* #EXT-X-BYTERANGE 作用于**紧随其后的分片行**，要先记下来 */
+            var pendingRange: String? = null
             for (i in lines.indices) {
                 val line = lines[i].trim()
-                if (line.isEmpty() || line.startsWith("#")) continue
-                val abs = if (line.startsWith("http")) line else {
-                    masterUrl.substringBeforeLast('/') + "/" + line
+                if (line.isEmpty()) continue
+                if (line.startsWith("#EXT-X-BYTERANGE")) {
+                    pendingRange = parseRange(line.substringAfter(':', ""))
+                    continue
                 }
-                val idx = urls.size
-                urls.add(abs)
-                lines[i] = "/seg/$idx"
+                if (line.startsWith("#")) {
+                    lines[i] = rewriteTag(line, base, res)
+                    continue
+                }
+                val ref = ResRef(absolute(line, base), pendingRange)
+                pendingRange = null
+                lines[i] = "/seg/${segs.size}"
+                segs.add(ref)
             }
-            segmentUrls = urls
+            segmentRefs = segs
+            resourceRefs = res
             rewrittenPlaylist = lines.joinToString("\n")
-            Log.i(TAG, "playlist 就绪: ${urls.size} 分片")
+            Log.i(TAG, "playlist 就绪: ${segs.size} 分片 ${res.size} 附属资源")
         } catch (e: Exception) {
             Log.e(TAG, "preparePlaylist 失败 url=${masterUrl.take(100)}", e)
         }
+    }
+
+    /**
+     * `1508000@719` → `bytes=719-1508718`。
+     * 不带 `@offset` 时表示「接在上一个区间后面」，这种极少见，按无区间处理。
+     */
+    private fun parseRange(spec: String): String? {
+        val m = Regex("""(\d+)@(\d+)""").find(spec) ?: return null
+        val len = m.groupValues[1].toLongOrNull() ?: return null
+        val off = m.groupValues[2].toLongOrNull() ?: return null
+        if (len <= 0) return null
+        return "bytes=$off-${off + len - 1}"
+    }
+
+    private fun fetchText(url: String): String = try {
+        http.newCall(Request.Builder().url(url).build()).execute().use { r ->
+            if (r.isSuccessful) r.body?.string().orEmpty() else ""
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "fetch $url: ${e.message}")
+        ""
+    }
+
+    /** 取 master 里第一个子清单 URL（绝对化）。 */
+    private fun pickVariant(text: String, base: String): String? {
+        var pending = false
+        for (raw in text.lines()) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#EXT-X-STREAM-INF")) { pending = true; continue }
+            if (line.startsWith("#")) continue
+            if (pending) return absolute(line, base)
+        }
+        return null
+    }
+
+    /**
+     * `#EXT-X-MAP:URI="x"[,BYTERANGE="len@off"]` / `#EXT-X-KEY:URI="x"`
+     * → URI 指向 `/res/<name>`，区间记进引用。
+     */
+    private fun rewriteTag(
+        line: String,
+        base: String,
+        resources: MutableMap<String, ResRef>,
+    ): String {
+        val marker = "URI=\""
+        val at = line.indexOf(marker)
+        if (at < 0) return line
+        val start = at + marker.length
+        val end = line.indexOf('"', start)
+        if (end <= start) return line
+        val remote = absolute(line.substring(start, end), base)
+        val prefix = if (line.startsWith("#EXT-X-MAP")) "map" else "key"
+        val name = prefix + resources.size
+        /* MAP 自带 BYTERANGE 属性；没有就是整文件（init 段通常很小） */
+        val br = Regex("""BYTERANGE="([^"]*)"""").find(line)?.groupValues?.get(1)
+        resources[name] = ResRef(remote, br?.let { parseRange(it) })
+        return line.substring(0, start) + "/res/$name" + line.substring(end)
+    }
+
+    private fun absolute(ref: String, base: String): String = when {
+        ref.startsWith("http") -> ref
+        ref.startsWith("//") -> "https:$ref"
+        else -> base.substringBeforeLast('/') + "/" + ref
     }
 
     private fun handleClient(client: Socket) {
@@ -198,7 +305,7 @@ class HlsProxy(
                 }
                 path.startsWith("/seg/") -> {
                     val idx = path.removePrefix("/seg/").substringBefore('?').toIntOrNull() ?: return
-                    Log.d(TAG, "请求分片 $idx / 共 ${segmentUrls.size}")
+                    Log.d(TAG, "请求分片 $idx / 共 ${segmentRefs.size}")
                     val file = segFile(idx)
                     if (!file.exists() || file.length() == 0L) {
                         /* 同步等这一片（VLC 正等着），同时后台预取后续片 */
@@ -213,6 +320,24 @@ class HlsProxy(
                         writeResponse(client, 404, "text/plain", "segment missing".toByteArray())
                     }
                 }
+                path.startsWith("/res/") -> {
+                    /*
+                     * 附属资源：EXT-X-MAP 初始化段（fMP4 必需）/ EXT-X-KEY 密钥。
+                     * 不缓存到磁盘 —— 它们很小，且 VLC 只在起播要一次。
+                     */
+                    val name = path.removePrefix("/res/").substringBefore('?')
+                    val ref = resourceRefs[name]
+                    if (ref == null) {
+                        writeResponse(client, 404, "text/plain", "res missing".toByteArray())
+                    } else {
+                        val bytes = fetchBytes(ref, MAX_RES_BYTES)
+                        if (bytes != null) {
+                            writeResponse(client, 200, "application/octet-stream", bytes)
+                        } else {
+                            writeResponse(client, 404, "text/plain", "res fetch failed".toByteArray())
+                        }
+                    }
+                }
                 else -> writeResponse(client, 404, "text/plain", "not found".toByteArray())
             }
         } catch (e: Exception) {
@@ -222,9 +347,33 @@ class HlsProxy(
         }
     }
 
+    /**
+     * 按引用拉一次（带 Range），并带单次体积闸门。
+     *
+     * 闸门是防 OOM 的硬保险：BYTERANGE 解析错时曾把 150MB 整文件
+     * 当分片读进来直接崩掉进程。分片不该这么大，超限宁可当失败。
+     */
+    private fun fetchBytes(ref: ResRef, maxBytes: Long): ByteArray? = try {
+        val b = Request.Builder().url(ref.url)
+        ref.range?.let { b.header("Range", it) }
+        http.newCall(b.build()).execute().use { r ->
+            if (!r.isSuccessful && r.code != 206) return null
+            val body = r.body ?: return null
+            val len = body.contentLength()
+            if (len < 0 || len > maxBytes) {
+                Log.w(TAG, "拒绝超额资源 len=$len max=$maxBytes ${ref.url.take(80)}")
+                return null
+            }
+            body.bytes()
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "fetchBytes: ${e.message}")
+        null
+    }
+
     /** 下载单个分片到缓存（已缓存/下载中则跳过）。 */
     private fun fetchSegment(index: Int) {
-        if (index < 0 || index >= segmentUrls.size) return
+        if (index < 0 || index >= segmentRefs.size) return
         val file = segFile(index)
         if (file.exists() && file.length() > 0) return
         /* 已在下载：等它完成，不能直接返回（否则 VLC 拿到 404 卡死） */
@@ -239,8 +388,7 @@ class HlsProxy(
             return
         }
         try {
-            val bytes = http.newCall(Request.Builder().url(segmentUrls[index]).build())
-                .execute().use { r -> if (r.isSuccessful) r.body?.bytes() else null }
+            val bytes = fetchBytes(segmentRefs[index], MAX_SEG_BYTES)
             Log.d(TAG, "fetchSegment[$index] bytes=${bytes?.size ?: -1}")
             if (bytes != null && bytes.isNotEmpty()) {
                 val tmp = File(cacheDir, "$index.ts.tmp")
@@ -260,7 +408,7 @@ class HlsProxy(
     private fun prefetchAhead(current: Int) {
         scope.launch {
             for (i in (current + 1)..(current + PREFETCH_CONCURRENCY)) {
-                if (i >= segmentUrls.size) break
+                if (i >= segmentRefs.size) break
                 val f = segFile(i)
                 if (f.exists() && f.length() > 0) continue
                 fetchExecutor.execute { fetchSegment(i) }

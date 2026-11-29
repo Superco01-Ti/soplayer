@@ -20,6 +20,61 @@ import java.io.File
  */
 object SubtitlePolishService {
 
+    /** 拉流时用的 UA —— 和播放器保持一致，否则 CDN 可能拒。 */
+    private const val UA =
+        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    /**
+     * 给内嵌字幕提取用的区间读取器。
+     *
+     * 直接打上游 CDN（和播放同源），带 cookie 过校验、带 Range 只取需要的那几段。
+     * 不经过本地代理：提取可能在起播前就跑，那时代理还没起来。
+     */
+    fun rangeReader(session: PlaySession): Mp4SubtitleExtractor.Reader =
+        Mp4SubtitleExtractor.Reader { start, end ->
+            val client = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            val req = okhttp3.Request.Builder()
+                .url(session.mediaUrl)
+                .header("Range", "bytes=$start-$end")
+                .header("User-Agent", UA)
+                .header("Referer", "https://pan.quark.cn/")
+                .apply { if (session.cookie.isNotBlank()) header("Cookie", session.cookie) }
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful && resp.code != 206) {
+                    throw IllegalStateException("HTTP ${resp.code}")
+                }
+                resp.body?.bytes() ?: ByteArray(0)
+            }
+        }
+
+    /**
+     * 把内嵌字幕提取成临时 VTT 文件，返回路径。
+     *
+     * 落成文件是为了让后续走同一条优化路径 —— 优化只认文件路径，
+     * 不关心字幕原本是外挂还是内嵌。
+     */
+    suspend fun extractEmbedded(
+        session: PlaySession,
+        cacheDir: File,
+        wantIndex: Int = 0,
+    ): Result<Pair<String, Mp4SubtitleExtractor.Outcome>> = withContext(Dispatchers.IO) {
+        val outcome = Mp4SubtitleExtractor.extract(rangeReader(session), wantIndex)
+        if (!outcome.ok) {
+            return@withContext Result.failure(IllegalStateException(outcome.error))
+        }
+        cacheDir.mkdirs()
+        val out = File(cacheDir, "embedded-${session.fid.ifBlank { "video" }}.vtt")
+        runCatching { out.writeText(outcome.vtt) }.getOrElse {
+            return@withContext Result.failure(IllegalStateException("写不了提取结果"))
+        }
+        Result.success(out.absolutePath to outcome)
+    }
+
     /** 优化结果。 */
     data class Outcome(
         val ok: Boolean,

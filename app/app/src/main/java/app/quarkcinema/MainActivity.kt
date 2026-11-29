@@ -832,7 +832,11 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     Log.w("MainActivity", "找字幕失败（不影响播放）：${e.message}")
                     emptyList()
                 }
-                session = base.copy(subtitles = subs, fileName = n)
+                session = base.copy(
+                    subtitles = subs,
+                    fileName = n,
+                    sourceId = SourceRegistry.QUARK_ID,
+                )
                 name = n
             } else {
                 session = source.playOf(fid, siblings)

@@ -1541,28 +1541,46 @@ fun VlcPlayerScreen(
     /**
      * 启动 AI 优化。
      *
-     * 源永远取**原文**（第一条外挂字幕），不取已优化的那份 ——
-     * 反复点应该基于原文，否则改两轮会越改越偏。
+     * 源优先级：**外挂字幕**（直接读文件）→ 否则**内嵌字幕**（先按 MP4
+     * 样本表提取成 VTT，再走同一条优化路径）。
+     *
+     * 反复点永远基于原文，不取已优化的那份 —— 否则改两轮会越改越偏。
      */
     val aiScope = rememberCoroutineScope()
     fun startAiPolish() {
         if (aiPolishing) return
-        val src = session.subtitles.firstOrNull() ?: run {
-            aiError = "这一集没有外挂字幕，没法优化"
-            return
-        }
         val ai = AiConfig(context)
         if (!ai.isReady) {
             aiError = "先在设置页配好 AI（地址、Key、模型）"
+            return
+        }
+        val external = session.subtitles.firstOrNull()
+        if (external == null && embeddedSubs.isEmpty()) {
+            aiError = "这一集没有可优化的字幕"
             return
         }
         aiPolishing = true
         aiError = null
         aiProgressText = "准备中…"
         aiScope.launch {
+            /* 内嵌字幕先提取成文件，之后和外挂走同一条路 */
+            var sourcePath = external?.url.orEmpty()
+            if (external == null) {
+                aiProgressText = "提取内嵌字幕…"
+                val cacheDir = java.io.File(context.cacheDir, "ai-subs")
+                val extracted = SubtitlePolishService.extractEmbedded(session, cacheDir)
+                val pair = extracted.getOrNull()
+                if (pair == null) {
+                    aiPolishing = false
+                    aiError = extracted.exceptionOrNull()?.message ?: "内嵌字幕提取失败"
+                    return@launch
+                }
+                sourcePath = "file://${pair.first}"
+            }
+
             val outcome = SubtitlePolishService.polish(
                 context = context,
-                rawPath = src.url,
+                rawPath = sourcePath,
                 ai = ai,
                 cacheDir = java.io.File(context.cacheDir, "ai-subs"),
                 onProgress = { done, total ->
@@ -1991,6 +2009,13 @@ fun VlcPlayerScreen(
                             }
                             else -> -1
                         },
+                        /*
+                         * AI 优化入口只在两个前提同时成立时出现：
+                         *   1. 当前源是夸克（内嵌字幕提取依赖它转码流里的字幕轨）
+                         *   2. 有字幕可优化（外挂文件，或容器内嵌轨）
+                         */
+                        aiEnabled = session.sourceId == SourceRegistry.QUARK_ID &&
+                            (session.subtitles.isNotEmpty() || embeddedSubs.isNotEmpty()),
                         aiPolishing = aiPolishing,
                         aiStatus = aiProgressText,
                         aiError = aiError,
@@ -3464,6 +3489,13 @@ private fun VlcSubtitleMenu(
     onPick: (Int) -> Unit,
     onDelay: (Long) -> Unit,
     /* ---- AI 优化字幕 ---- */
+    /**
+     * 是否显示 AI 优化入口。
+     *
+     * 由调用方判断两个前提：当前源是夸克、且有外挂或内嵌字幕。
+     * 不满足就整块不渲染 —— 不出现比「出现但点了没用」好。
+     */
+    aiEnabled: Boolean = false,
     /** 是否正在优化（按钮转成进度状态） */
     aiPolishing: Boolean = false,
     /** 进度/批次文案，如「第 3/12 批 · 改 8 删 2」 */
@@ -3597,35 +3629,33 @@ private fun VlcSubtitleMenu(
              * 放在字幕列表紧下方 —— 用户的动线是「发现这集字幕很机翻 →
              * 就在这儿点优化」，不该跳出去找设置。
              *
-             * 三种状态共用一行位置：可点 / 优化中 / 失败原因，
-             * 避免面板高度跳来跳去。
+             * `aiEnabled` 由调用方算好：当前源是夸克、且有外挂或内嵌字幕。
+             * 不满足就整块不渲染 —— 与其给一个点了没用的按钮，不如不出现。
              */
-            Box(Modifier.padding(top = 10.dp))
-            val canPolish = tracks.isNotEmpty() && !aiPolishing
-            Text(
-                text = when {
-                    aiPolishing -> "✦  $aiStatus"
-                    hasAiSub -> "✦  AI 优化后已就绪（在上方列表里）"
-                    else -> "✦  AI 优化字幕"
-                },
-                color = when {
-                    aiPolishing -> overlayAccent()
-                    canPolish -> Color(0xFFE8EDF7)
-                    else -> Color(0xFF4A4F5C)
-                },
-                fontSize = 13.sp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = canPolish) { onAiPolish() }
-                    .padding(vertical = 8.dp),
-            )
-            if (!aiError.isNullOrBlank()) {
+            if (aiEnabled) {
+                Box(Modifier.padding(top = 10.dp))
+                val canPolish = !aiPolishing
                 Text(
-                    text = aiError,
-                    color = Color(0xFFFF8A80),
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(bottom = 6.dp),
+                    text = when {
+                        aiPolishing -> "✦  $aiStatus"
+                        hasAiSub -> "✦  AI 优化后已就绪（在上方列表里）"
+                        else -> "✦  AI 优化字幕"
+                    },
+                    color = if (aiPolishing) overlayAccent() else Color(0xFFE8EDF7),
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = canPolish) { onAiPolish() }
+                        .padding(vertical = 8.dp),
                 )
+                if (!aiError.isNullOrBlank()) {
+                    Text(
+                        text = aiError,
+                        color = Color(0xFFFF8A80),
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(bottom = 6.dp),
+                    )
+                }
             }
 
             Box(Modifier.padding(top = 8.dp))

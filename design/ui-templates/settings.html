@@ -433,6 +433,73 @@
   }
   .ai-models-note.show { display: block; }
 
+  /* ---------- 打赏 / 检查更新 ---------- */
+  .row-tap { cursor: pointer; }
+  .row-tap:active { background: var(--surface-2, rgba(0,0,0,.03)); }
+
+  .tip-sheet {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(8, 10, 16, .55);
+    padding: 24px;
+  }
+  .tip-sheet[hidden] { display: none; }
+  .tip-card {
+    width: 100%;
+    max-width: 320px;
+    background: var(--surface);
+    border-radius: var(--radius-lg, 16px);
+    padding: 20px 18px 16px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, .28);
+    text-align: center;
+  }
+  .tip-title {
+    font-size: var(--fs-title, 16px);
+    font-weight: var(--fw-semibold, 600);
+    color: var(--text);
+  }
+  .tip-desc {
+    margin: 8px 0 14px;
+    font-size: var(--fs-caption);
+    line-height: var(--lh-normal);
+    color: var(--text-dim);
+  }
+  .tip-qr {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 160px;
+    border-radius: var(--radius-md);
+    background: var(--surface-2, rgba(0,0,0,.03));
+    margin-bottom: 14px;
+    overflow: hidden;
+  }
+  .tip-qr img { width: 100%; height: auto; display: block; }
+  .tip-qr-missing {
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+    line-height: 1.7;
+  }
+  .tip-qr-missing code {
+    font-size: 11px;
+    opacity: .8;
+  }
+  .tip-close {
+    width: 100%;
+    min-height: 44px;
+    border: none;
+    border-radius: var(--radius-md);
+    background: var(--primary, #4C5EE8);
+    color: #fff;
+    font-size: var(--fs-label);
+    font-weight: var(--fw-semibold, 600);
+    cursor: pointer;
+  }
+
   /*
    * 主题配色这个 fold 是**嵌在 .set-group 里面**的。
    *
@@ -1028,8 +1095,43 @@
       </div>
     </div>
 
-    <p class="ver">SoPlayer 1.8.0<br>可从 TMDB 免费获取你的 API key，仅供个人使用。</p>
+    <!--
+      打赏作者 / 检查更新。
+      两者都是「入口 + 结果反馈」的形态，跟「开发者模式」那种行一致：
+      点一下就有反应，不占版面。
+    -->
+    <div class="set-group" style="margin-top:var(--sp-1)">
+      <label class="row row-tap" data-action="tip-author">
+        <span class="label">打赏作者</span>
+        <span class="value">
+          支持一下
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;opacity:.45;margin-left:4px"><path d="m9 6 6 6-6 6"/></svg>
+        </span>
+      </label>
+      <label class="row row-tap" data-action="check-update">
+        <span class="label">检查更新</span>
+        <span class="value" data-slot="update-state">当前 <span data-slot="app-ver">—</span></span>
+      </label>
+    </div>
 
+    <p class="ver"><span data-slot="app-ver-full">SoPlayer</span><br>可从 TMDB 免费获取你的 API key，仅供个人使用。</p>
+
+  </div>
+
+  <!-- 打赏弹层：点「打赏作者」浮出，点空白收起 -->
+  <div class="tip-sheet" data-slot="tip-sheet" hidden>
+    <div class="tip-card">
+      <div class="tip-title">支持 SoPlayer</div>
+      <p class="tip-desc">
+        这个 App 没有广告、没有会员、不上报任何数据。<br>
+        如果它帮你省了时间，可以请作者喝杯咖啡。
+      </p>
+      <div class="tip-qr" data-slot="tip-qr">
+        <!-- 收款码图片放 assets/tip-qr.png，没有时显示这行提示 -->
+        <span class="tip-qr-missing">收款码待补<br><code>assets/tip-qr.png</code></span>
+      </div>
+      <button type="button" class="tip-close" data-action="tip-close">知道了</button>
+    </div>
   </div>
 
   <nav class="tabbar">

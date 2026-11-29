@@ -110,6 +110,8 @@ fun WebUiHost(
     /** AI 优化字幕：源字幕路径 + 进度/结果推送（页面 __onSubtitlePolish）。 */
     onPolishSubtitleRequest: (String, (String) -> Unit) -> Unit =
         { _, deliver -> deliver("{}") },
+    /** 检查更新：结果推页面 __onUpdateCheck。 */
+    onCheckUpdateRequest: ((String) -> Unit) -> Unit = { deliver -> deliver("{}") },
     /** 缩略图：结果交给 deliver（页面 __onThumb）。 */
     onThumbnailRequest: (fid: String, deliver: (String) -> Unit) -> Unit = { _, deliver -> deliver("{}") },
 
@@ -399,6 +401,7 @@ fun WebUiHost(
         }
 
         return WebBridge(
+            appContext = appCtx,
             /* WebBridge 自己不认识 WebView —— 推结果的事交给外面做 */
             push = { fn, json -> evalCallback(fn, json) },
             /*
@@ -565,6 +568,7 @@ fun WebUiHost(
             onPolishSubtitle = { url, deliver ->
                 onPolishSubtitleRequest(url) { json -> deliver(json) }
             },
+            onCheckUpdate = { deliver -> onCheckUpdateRequest { json -> deliver(json) } },
             onSetAutoClean = { enabled -> data?.saveAutoClean(enabled) ?: "{}" },
             onExternalSources = { support?.externalSources() ?: "{}" },
             onSetSourceEnabled = { id, en -> support?.setSourceEnabled(id, en) ?: "{}" },
@@ -834,6 +838,12 @@ private object BridgeAssets {
  */
 class WebBridge(
     /**
+     * 应用上下文：少数同步查询（版本号）需要 PackageManager。
+     *
+     * 可空是为了让不需要这些查询的构造点（测试、纯渲染路径）不用硬塞一个。
+     */
+    private val appContext: android.content.Context? = null,
+    /**
      * 把结果推给页面上的 `window.<fn>(json)`。
      *
      * 由 effectiveBridge 注入（那边有 evalCallback，能访问 WebView）。
@@ -910,6 +920,8 @@ class WebBridge(
     /** AI 优化字幕：trackUrl + 进度/结果推送。 */
     private val onPolishSubtitle: (String, (String) -> Unit) -> Unit =
         { _, deliver -> deliver("{}") },
+    /** 检查更新。 */
+    private val onCheckUpdate: ((String) -> Unit) -> Unit = { deliver -> deliver("{}") },
     /** 设置「启动时清理旧解压副本」。同步返回 JSON。 */
     private val onSetAutoClean: (Boolean) -> String = { "{}" },
     /** 自建源列表。同步返回 JSON。 */
@@ -1247,6 +1259,21 @@ class WebBridge(
     @JavascriptInterface
     fun polishSubtitle(trackUrl: String) =
         onPolishSubtitle(trackUrl) { json -> push("__onSubtitlePolish", json) }
+
+    /** 检查更新。结果推 `window.__onUpdateCheck`。 */
+    @JavascriptInterface
+    fun checkUpdate() = onCheckUpdate { json -> push("__onUpdateCheck", json) }
+
+    /** 当前版本号（同步，页面一进来就能显示）。 */
+    @JavascriptInterface
+    fun appVersion(): String {
+        return runCatching {
+            val ctx = appContext ?: return "{}"
+            val pm = ctx.packageManager
+            val v = pm.getPackageInfo(ctx.packageName, 0).versionName ?: ""
+            org.json.JSONObject().put("version", v).toString()
+        }.getOrElse { "{}" }
+    }
 
     /** 自建源列表。 */
     @JavascriptInterface

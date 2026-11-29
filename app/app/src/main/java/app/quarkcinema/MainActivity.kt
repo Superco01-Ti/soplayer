@@ -1497,6 +1497,11 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             )
                         }
                     },
+                    onCheckUpdateRequest = { deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            deliver(webSupport.checkUpdate())
+                        }
+                    },
                     onThumbnailRequest = { fid, deliver ->
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                             deliver(webSupport.thumbnail(fid))

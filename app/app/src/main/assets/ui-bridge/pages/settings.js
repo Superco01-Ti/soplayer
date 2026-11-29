@@ -201,6 +201,121 @@
   }
 
   /*
+   * ============ 打赏作者 / 检查更新 ============
+   *
+   * 这两项跟主题/AI 那些不一样：它们不改变 App 状态，只做一次性动作，
+   * 所以不碰 data-state、不写配置，点一下给个反馈就完。
+   */
+
+  /* ---- 打赏弹层 ---- */
+  (function () {
+    var sheet = document.querySelector('[data-slot="tip-sheet"]');
+    var tipRow = document.querySelector('[data-action="tip-author"]');
+    var closeBtn = document.querySelector('[data-action="tip-close"]');
+    if (!sheet || !tipRow) return;
+
+    /* 有收款码就把占位换掉 —— 图没放的时候保留提示，不假装有 */
+    var qrBox = document.querySelector('[data-slot="tip-qr"]');
+    if (qrBox) {
+      var probe = new Image();
+      probe.onload = function () {
+        qrBox.innerHTML = '<img src="assets/tip-qr.png" alt="赞赏码">';
+      };
+      probe.src = 'assets/tip-qr.png';
+    }
+
+    function openSheet(show) {
+      sheet.hidden = !show;
+    }
+    tipRow.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      openSheet(true);
+    });
+    if (closeBtn) {
+      closeBtn.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        openSheet(false);
+      });
+    }
+    /* 点遮罩收起；点卡片内部不穿透 */
+    sheet.addEventListener('click', function (ev) {
+      if (ev.target === sheet) openSheet(false);
+    });
+  })();
+
+  /* ---- 检查更新 ---- */
+  (function () {
+    var row = document.querySelector('[data-action="check-update"]');
+    var stateEl = document.querySelector('[data-slot="update-state"]');
+    if (!row || !stateEl) return;
+
+    var busy = false;
+    row.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      if (busy) return;
+      busy = true;
+      stateEl.textContent = '检查中…';
+      try {
+        AndroidBridge.checkUpdate();
+      } catch (e) {
+        busy = false;
+        stateEl.textContent = '检查失败';
+      }
+    });
+
+    /*
+     * 进页面就把版本号填好 —— 让用户知道现在装的是哪个版本，
+     * 不用先点一次「检查更新」才看得到。
+     */
+    function fillVersion(v) {
+      document.querySelectorAll('[data-slot="app-ver"]').forEach(function (el) {
+        el.textContent = v;
+      });
+      var full = document.querySelector('[data-slot="app-ver-full"]');
+      if (full) full.textContent = 'SoPlayer ' + v;
+    }
+    try {
+      var cfg = JSON.parse(AndroidBridge.appVersion());
+      if (cfg && cfg.version) fillVersion(cfg.version);
+    } catch (e) {}
+
+    /* 原生回调 */
+    window.__onUpdateCheck = function (json) {
+      busy = false;
+      var d = null;
+      try { d = JSON.parse(json); } catch (e) { return; }
+      if (!d) return;
+
+      /* 先把版本号写进去 —— 不管检查成功与否都该显示当前版本 */
+      var ver = d.current || '—';
+      fillVersion(ver);
+
+      if (!d.ok) {
+        stateEl.textContent = d.error || '检查失败';
+        return;
+      }
+      if (!d.hasRelease) {
+        stateEl.textContent = ver + ' · 还没有发布版本';
+        return;
+      }
+      if (d.hasUpdate) {
+        /*
+         * 只显示文本，不放 <a>。
+         *
+         * 早先这里是可点链接，点一下直接跳到 GitHub App —— 设置页里
+         * 一个「检查更新」行不该把用户甩出应用。要下载的人自己按版本号去
+         * Releases 找就行，比误触强。
+         */
+        stateEl.textContent = '有新版本 ' + (d.latest || '') + ' · 已是最新 ' + ver;
+        stateEl.style.color = 'var(--primary)';
+      } else {
+        stateEl.textContent = ver + ' · 已是最新';
+        stateEl.style.color = '';
+      }
+    };
+  })();
+
+  /*
    * AI 字幕状态。
    *
    * 只报「现在能不能用」——入口在播放器的字幕菜单里，这里说清状态就够。

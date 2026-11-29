@@ -150,6 +150,87 @@ class WebSupport(
         }.getOrElse { err(it) }
     }
 
+    /**
+     * 检查更新：问 GitHub Releases 有没有比当前新的版本。
+     *
+     * ## 为什么查 Releases 而不是 commit
+     *
+     * 用户要的是「能装的包」——Releases 里挂着 APK 才算可用更新，
+     * commit 只能说明代码变了。
+     *
+     * 仓库没发过 Release 时 API 返回 404，这不是错误，是「还没有发布版本」，
+     * 要如实说出来，别让用户以为是网络挂了。
+     */
+    suspend fun checkUpdate(): String = withContext(Dispatchers.IO) {
+        runCatching {
+            val ctx = ctx()
+            val current = runCatching {
+                ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName
+            }.getOrNull().orEmpty().ifBlank { "0" }
+
+            val req = okhttp3.Request.Builder()
+                .url("https://api.github.com/repos/Superco01-Ti/quarkcinema/releases/latest")
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "SoPlayer/" + current)
+                .build()
+
+            okhttp3.OkHttpClient.Builder()
+                .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+                .newCall(req).execute().use { resp ->
+                    if (resp.code == 404) {
+                        return@use JSONObject().apply {
+                            put("ok", true)
+                            put("hasRelease", false)
+                            put("current", current)
+                            put("message", "还没有发布版本")
+                        }
+                    }
+                    if (!resp.isSuccessful) {
+                        return@use JSONObject().apply {
+                            put("ok", false)
+                            put("current", current)
+                            put("error", "检查失败（HTTP " + resp.code + "）")
+                        }
+                    }
+                    val body = resp.body?.string().orEmpty()
+                    val json = JSONObject(body)
+                    val tag = json.optString("tag_name").trim().trimStart('v', 'V')
+                    val url = json.optString("html_url")
+                    /* 版本比较只看数字段，够用且不会因为后缀差异误判 */
+                    val newer = compareVersion(tag, current) > 0
+                    android.util.Log.i(
+                        "UpdateCheck",
+                        "current=" + current + " latest=" + tag + " hasUpdate=" + newer,
+                    )
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("hasRelease", true)
+                        put("current", current)
+                        put("latest", tag)
+                        put("url", url)
+                        put("hasUpdate", newer)
+                        put("message", if (newer) "发现新版本 " + tag else "已是最新")
+                    }
+                }
+        }.getOrElse { e ->
+            err(e)
+        }.toString()
+    }
+
+    /** 逐段比版本号（`1.2.3` vs `1.2.10`）。返回 >0 表示 a 更新。 */
+    private fun compareVersion(a: String, b: String): Int {
+        val pa = a.split('.', '-', '+')
+        val pb = b.split('.', '-', '+')
+        for (i in 0 until maxOf(pa.size, pb.size)) {
+            val x = pa.getOrNull(i)?.toIntOrNull() ?: 0
+            val y = pb.getOrNull(i)?.toIntOrNull() ?: 0
+            if (x != y) return x - y
+        }
+        return 0
+    }
+
     // ============================================================ 自建源管理
 
     /**

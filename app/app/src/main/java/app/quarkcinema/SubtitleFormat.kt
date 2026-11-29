@@ -165,7 +165,7 @@ object SubtitleFormat {
 
     /** 去掉 `{\...}` 这类 ASS 覆盖标签。 */
     fun stripAssTags(text: String): String =
-        text.replace(Regex("""\{[^}]*}"""), "").trim()
+        text.replace(Regex("""\{[^}]*\}"""), "").trim()
 
     /** 字幕文件是否看起来是文本字幕（二进制字幕如 PGS 不能走 AI）。 */
     fun looksText(raw: String): Boolean {

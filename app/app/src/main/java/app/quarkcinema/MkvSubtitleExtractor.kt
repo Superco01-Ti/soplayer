@@ -653,8 +653,14 @@ object MkvSubtitleExtractor {
             }
             if (from < s.length) s = s.substring(from)
         }
-        /* 剥 {\...} 覆盖标签、换掉 ASS 的 \N */
-        s = s.replace(Regex("""\{[^}]*}"""), "")
+        /*
+         * 剥 {\...} 覆盖标签、换掉 ASS 的反斜杠 N。
+         *
+         * 正则里那个 `}` 必须转义成 `\}`：JVM 的 Pattern 容忍裸 `}`，
+         * 但 **Android 的 ICU 正则不容忍** —— 真机直接抛
+         * PatternSyntaxException 把进程带走，而单测跑在 JVM 上抓不到。
+         */
+        s = s.replace(Regex("""\{[^}]*\}"""), "")
         s = s.replace("\\N", "\n").replace("\\n", "\n")
         return s.trim()
     }

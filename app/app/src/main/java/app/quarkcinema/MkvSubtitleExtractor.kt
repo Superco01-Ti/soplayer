@@ -346,6 +346,10 @@ object MkvSubtitleExtractor {
                 }
             }
         }
+        android.util.Log.i(
+            "MkvSubtitle",
+            "整段读完成：读 " + sorted.size + " 个位置，取到 " + lines.size + " 条字幕",
+        )
         if (lines.isEmpty()) {
             /*
              * 空结果要说清楚为什么，别只留一句「没读到」。
@@ -432,10 +436,23 @@ object MkvSubtitleExtractor {
             indexes.forEach { idx ->
                 launch(kotlinx.coroutines.Dispatchers.IO) {
                     gate.withPermit {
-                        val clusterAt = segment.bodyStart + idx.clusterPos
-                        /* Block 就在 relPos 附近，前后各留一点余量 */
-                        val from = (clusterAt + idx.relPos - 64).coerceAtLeast(0)
-                        val to = from + 4096
+                            val clusterAt = segment.bodyStart + idx.clusterPos
+                        /*
+                         * **必须从 Cluster 起点开始读。**
+                         *
+                         * 早先图省事，从 `clusterAt + relPos - 64` 开始读 ——
+                         * 结果拿到的是一段没有 Cluster 头的碎片，而
+                         * collectCues 是按「Cluster 元素 → 进 body → 找 Block」
+                         * 解析的，于是一条都认不出来。
+                         *
+                         * 真机表现：日志显示「精确索引 716 条 -> 精准读」，
+                         * 但提取结果只有 2 条字幕。
+                         *
+                         * 正确做法：从 Cluster 起点读到 relPos 之后一点，
+                         * 让 collectCues 正常走它那套遍历。
+                         */
+                        val from = clusterAt
+                        val to = clusterAt + idx.relPos + 4096
                         val buf = runCatching { reader.read(from, to) }.getOrNull()
                         if (buf != null) {
                             collectCues(buf, target.number) { s0, e0, t0 ->
@@ -447,6 +464,10 @@ object MkvSubtitleExtractor {
                 }
             }
         }
+        android.util.Log.i(
+            "MkvSubtitle",
+            "精准读完成：索引 " + indexes.size + " 个，取到 " + lines.size + " 条字幕",
+        )
         if (lines.isEmpty()) {
             return Outcome(ok = false, track = target, error = "精准索引读不到字幕内容")
         }

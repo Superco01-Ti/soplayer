@@ -434,6 +434,32 @@
   .ai-models-note.show { display: block; }
 
   /*
+   * 主题配色这个 fold 是**嵌在 .set-group 里面**的。
+   *
+   * .set-group 自己已经有白底 + 圆角 + 边框 + 内边距，里面的 .fold 再画一层，
+   * 就成了「框中框」，而且左右内边距叠成双倍（8+14）。所以这里把它自己那层
+   * 外壳去掉，只保留内容 —— 视觉上跟「播放缓存」「开发者模式」那些行一致。
+   *
+   * 用 :has(#fd-theme) 精确定位：AI 功能 / TMDB 凭证那些 fold 是独立卡片，
+   * 有自己的边框，不能被这条规则带到。
+   */
+  .set-group > .fold:has(#fd-theme) {
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    margin-bottom: 0;
+  }
+  .set-group > .fold:has(#fd-theme) > .fold-sum {
+    padding-left: 0;
+    padding-right: 0;
+  }
+  .set-group > .fold:has(#fd-theme) > .fold-body {
+    padding-left: 0;
+    padding-right: 0;
+  }
+
+  /*
    * 收起态的「当前配色三圈」。
    * .th-cur 全隐藏，命中当前选中主题的那一组才显示 ——
    * 只多三个小圆点，不靠文字读当前配色。

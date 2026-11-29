@@ -112,6 +112,9 @@ fun WebUiHost(
         { _, deliver -> deliver("{}") },
     /** 检查更新：结果推页面 __onUpdateCheck。 */
     onCheckUpdateRequest: ((String) -> Unit) -> Unit = { deliver -> deliver("{}") },
+    /** 下载并安装新版本：进度推 __onUpdateProgress，结果推 __onUpdateResult。 */
+    onUpdateDownloadRequest: (String, (String) -> Unit, (String) -> Unit) -> Unit =
+        { _, _, _ -> },
     /** 缩略图：结果交给 deliver（页面 __onThumb）。 */
     onThumbnailRequest: (fid: String, deliver: (String) -> Unit) -> Unit = { _, deliver -> deliver("{}") },
 
@@ -569,6 +572,9 @@ fun WebUiHost(
                 onPolishSubtitleRequest(url) { json -> deliver(json) }
             },
             onCheckUpdate = { deliver -> onCheckUpdateRequest { json -> deliver(json) } },
+            onUpdateDownload = { url, onProgress, onResult ->
+                onUpdateDownloadRequest(url, onProgress, onResult)
+            },
             onSetAutoClean = { enabled -> data?.saveAutoClean(enabled) ?: "{}" },
             onExternalSources = { support?.externalSources() ?: "{}" },
             onSetSourceEnabled = { id, en -> support?.setSourceEnabled(id, en) ?: "{}" },
@@ -922,6 +928,9 @@ class WebBridge(
         { _, deliver -> deliver("{}") },
     /** 检查更新。 */
     private val onCheckUpdate: ((String) -> Unit) -> Unit = { deliver -> deliver("{}") },
+    /** 下载并安装更新：(apkUrl, 进度回调, 结果回调)。 */
+    private val onUpdateDownload: (String, (String) -> Unit, (String) -> Unit) -> Unit =
+        { _, _, _ -> },
     /** 设置「启动时清理旧解压副本」。同步返回 JSON。 */
     private val onSetAutoClean: (Boolean) -> String = { "{}" },
     /** 自建源列表。同步返回 JSON。 */
@@ -1263,6 +1272,14 @@ class WebBridge(
     /** 检查更新。结果推 `window.__onUpdateCheck`。 */
     @JavascriptInterface
     fun checkUpdate() = onCheckUpdate { json -> push("__onUpdateCheck", json) }
+
+    /** 下载并安装新版本。进度推 `__onUpdateProgress`，结果推 `__onUpdateResult`。 */
+    @JavascriptInterface
+    fun downloadAndInstall(apkUrl: String) = onUpdateDownload(
+        apkUrl,
+        { json -> push("__onUpdateProgress", json) },
+        { json -> push("__onUpdateResult", json) },
+    )
 
     /** 当前版本号（同步，页面一进来就能显示）。 */
     @JavascriptInterface

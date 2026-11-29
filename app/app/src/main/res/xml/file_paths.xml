@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    FileProvider 的可共享路径白名单。
+
+    只开更新包所在的缓存子目录，不要用 root-path 把整个存储暴露出去。
+-->
+<paths>
+    <cache-path name="updates" path="updates/" />
+</paths>

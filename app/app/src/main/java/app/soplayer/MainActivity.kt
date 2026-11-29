@@ -1497,6 +1497,30 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             )
                         }
                     },
+                    onUpdateDownloadRequest = { url, onProgress, onResult ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            webSupport.updateTo(
+                                apkUrl = url,
+                                onProgress = { done, total ->
+                                    onProgress(
+                                        org.json.JSONObject()
+                                            .put("done", done)
+                                            .put("total", total)
+                                            .toString(),
+                                    )
+                                },
+                            ).onSuccess {
+                                onResult(org.json.JSONObject().put("ok", true).toString())
+                            }.onFailure { e ->
+                                onResult(
+                                    org.json.JSONObject()
+                                        .put("ok", false)
+                                        .put("error", e.message ?: "下载失败")
+                                        .toString(),
+                                )
+                            }
+                        }
+                    },
                     onCheckUpdateRequest = { deliver ->
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                             deliver(webSupport.checkUpdate())

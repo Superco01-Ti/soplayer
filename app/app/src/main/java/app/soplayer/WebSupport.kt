@@ -198,6 +198,23 @@ class WebSupport(
                     val json = JSONObject(body)
                     val tag = json.optString("tag_name").trim().trimStart('v', 'V')
                     val url = json.optString("html_url")
+                    /*
+                     * 找出 APK 附件。应用内更新要的就是这个直链，
+                     * release 页面地址只能让用户自己点，体验差一截。
+                     */
+                    var apkUrl = ""
+                    var apkName = ""
+                    json.optJSONArray("assets")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            val a = arr.optJSONObject(i) ?: continue
+                            val nm = a.optString("name")
+                            if (nm.endsWith(".apk", ignoreCase = true)) {
+                                apkUrl = a.optString("browser_download_url")
+                                apkName = nm
+                                break
+                            }
+                        }
+                    }
                     /* 版本比较只看数字段，够用且不会因为后缀差异误判 */
                     val newer = compareVersion(tag, current) > 0
                     android.util.Log.i(
@@ -210,6 +227,8 @@ class WebSupport(
                         put("current", current)
                         put("latest", tag)
                         put("url", url)
+                        put("apkUrl", apkUrl)
+                        put("apkName", apkName)
                         put("hasUpdate", newer)
                         put("message", if (newer) "发现新版本 " + tag else "已是最新")
                     }
@@ -217,6 +236,104 @@ class WebSupport(
         }.getOrElse { e ->
             err(e)
         }.toString()
+    }
+
+    /**
+     * 下载新版本 APK。
+     *
+     * 落 `cacheDir/updates/`，与 FileProvider 的 `file_paths.xml` 白名单对应 ——
+     * 只有这个目录下的文件能被交给系统安装器。
+     *
+     * 进度通过 [onProgress] 回调（已下载字节 / 总字节，总长未知时总数为 0）。
+     */
+    suspend fun downloadUpdate(
+        url: String,
+        onProgress: ((Long, Long) -> Unit)? = null,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val ctx = ctx()
+            val dir = java.io.File(ctx.cacheDir, "updates").apply { mkdirs() }
+            /* 只留一个，避免旧包堆着占空间 */
+            dir.listFiles()?.forEach { it.delete() }
+
+            val req = okhttp3.Request.Builder()
+                .url(url)
+                .header("User-Agent", "SoPlayer-updater")
+                .build()
+
+            val client = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+
+            val out = java.io.File(dir, "update.apk")
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("HTTP " + resp.code)
+                val body = resp.body ?: throw IllegalStateException("空响应")
+                val total = body.contentLength()
+                var done = 0L
+                body.byteStream().use { input ->
+                    out.outputStream().use { fos ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            fos.write(buf, 0, n)
+                            done += n
+                            onProgress?.invoke(done, if (total > 0) total else 0)
+                        }
+                    }
+                }
+            }
+            if (out.length() < 1024 * 1024) {
+                throw IllegalStateException("下载的包太小，可能不是 APK")
+            }
+            out.absolutePath
+        }
+    }
+
+    /**
+     * 拉起系统安装器。
+     *
+     * 走 FileProvider 的 content:// URI —— file:// 在 Android 7+ 会直接抛
+     * FileUriExposedException。还要 `FLAG_GRANT_READ_URI_PERMISSION`，
+     * 否则安装器读不到文件。
+     *
+     * 注意 `REQUEST_INSTALL_PACKAGES` 是**安装未知来源**的前提，
+     * 用户第一次装会被系统拦一次、要求手动允许，这是平台行为，不绕。
+     */
+    fun installApk(path: String) {
+        val ctx = ctx()
+        val file = java.io.File(path)
+        if (!file.isFile) throw IllegalStateException("安装包不存在")
+        val uri = androidx.core.content.FileProvider.getUriForFile(
+            ctx,
+            ctx.packageName + ".fileprovider",
+            file,
+        )
+        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(intent)
+    }
+
+    /**
+     * 下载 + 安装一条龙，进度推给页面。
+     *
+     * 分两步是为了让页面能看到进度条，而不是一点就等几十秒没反馈。
+     */
+    suspend fun updateTo(
+        apkUrl: String,
+        onProgress: ((Long, Long) -> Unit)? = null,
+        onReady: ((String) -> Unit)? = null,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val r = downloadUpdate(apkUrl, onProgress)
+        r.mapCatching { path ->
+            onReady?.invoke(path)
+            withContext(Dispatchers.Main) { installApk(path) }
+        }
     }
 
     /** 逐段比版本号（`1.2.3` vs `1.2.10`）。返回 >0 表示 a 更新。 */

@@ -250,6 +250,7 @@
     if (!row || !stateEl) return;
 
     var busy = false;
+    var updating = false;
     row.addEventListener('click', function (ev) {
       ev.preventDefault();
       if (busy) return;
@@ -279,6 +280,29 @@
       if (cfg && cfg.version) fillVersion(cfg.version);
     } catch (e) {}
 
+    /* 下载进度 */
+    window.__onUpdateProgress = function (json) {
+      var d = null;
+      try { d = JSON.parse(json); } catch (e) { return; }
+      if (!d) return;
+      var pct = d.total > 0 ? Math.round(d.done / d.total * 100) : 0;
+      stateEl.textContent = pct > 0
+        ? '下载中 ' + pct + '%'
+        : '下载中 ' + Math.round((d.done || 0) / 1048576) + 'MB';
+    };
+
+    /* 下载结果：成功时系统安装器已经拉起 */
+    window.__onUpdateResult = function (json) {
+      var d = null;
+      try { d = JSON.parse(json); } catch (e) { return; }
+      updating = false;
+      if (d && d.ok) {
+        stateEl.textContent = '已开始安装，按系统提示完成';
+      } else {
+        stateEl.textContent = (d && d.error) ? d.error : '下载失败';
+      }
+    };
+
     /* 原生回调 */
     window.__onUpdateCheck = function (json) {
       busy = false;
@@ -299,15 +323,32 @@
         return;
       }
       if (d.hasUpdate) {
-        /*
-         * 只显示文本，不放 <a>。
-         *
-         * 早先这里是可点链接，点一下直接跳到 GitHub App —— 设置页里
-         * 一个「检查更新」行不该把用户甩出应用。要下载的人自己按版本号去
-         * Releases 找就行，比误触强。
-         */
-        stateEl.textContent = '有新版本 ' + (d.latest || '') + ' · 已是最新 ' + ver;
         stateEl.style.color = 'var(--primary)';
+        if (d.apkUrl) {
+          /*
+           * 有 APK 附件时给「立即更新」—— 应用内下载安装，
+           * 不用把用户甩到浏览器或 GitHub App。
+           */
+          stateEl.innerHTML = '有新版本 ' + (d.latest || '') + ' ';
+          var btn = document.createElement('span');
+          btn.textContent = '立即更新';
+          btn.style.cssText = 'text-decoration:underline;cursor:pointer;margin-left:2px';
+          btn.addEventListener('click', function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (updating) return;
+            updating = true;
+            stateEl.textContent = '下载中 0%';
+            try { AndroidBridge.downloadAndInstall(d.apkUrl); } catch (e) {
+              updating = false;
+              stateEl.textContent = '下载失败';
+            }
+          });
+          stateEl.appendChild(btn);
+        } else {
+          /* 没附件就只报版本号，别给一个点了没用的按钮 */
+          stateEl.textContent = '有新版本 ' + (d.latest || '') + ' · 去 Releases 下载';
+        }
       } else {
         stateEl.textContent = ver + ' · 已是最新';
         stateEl.style.color = '';

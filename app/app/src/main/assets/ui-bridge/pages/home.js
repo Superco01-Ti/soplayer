@@ -809,8 +809,36 @@
     err.classList.add('show');
   }
 
+  /*
+   * 纠错搜索的忙碌态。
+   *
+   * 搜 TMDB 要跨境往返，一两秒是常态。早先点完什么都不显示，
+   * 用户只看到界面没动，会以为按钮坏了或者网络不通。
+   * 这里换掉按钮文字并禁用，给一个明确的「在跑」信号，
+   * 同时避免连点堆请求。
+   */
+  function correctBusy(on, text) {
+    var btn = B.q('[data-action="correct-search"]');
+    if (!btn) return;
+    if (on) {
+      if (!btn.getAttribute('data-idle-text')) {
+        btn.setAttribute('data-idle-text', btn.textContent || '搜索');
+      }
+      btn.textContent = text || '搜索中…';
+      btn.setAttribute('disabled', 'disabled');
+      btn.style.opacity = '.6';
+    } else {
+      var back = btn.getAttribute('data-idle-text');
+      if (back) btn.textContent = back;
+      btn.removeAttribute('disabled');
+      btn.style.opacity = '';
+    }
+  }
+
   /* 原生回调：TMDB 候选 */
   window.__onCorrectSearch = function (json) {
+    /* 无论成功失败都要解除忙碌，否则按钮会永久卡在「搜索中」 */
+    correctBusy(false);
     var d;
     try { d = JSON.parse(json); } catch (e) { return; }
     var res = B.q('[data-slot="correct-results"]');

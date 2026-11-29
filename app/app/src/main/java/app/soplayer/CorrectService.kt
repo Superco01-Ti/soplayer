@@ -63,9 +63,24 @@ class CorrectService(
             val client = components.tmdb
                 ?: return@runCatching fail("TMDB 没配置")
             if (keyword.isBlank()) return@runCatching fail("输入片名")
-            val tv = client.searchBothLanguages(keyword, true, null)
-            val movie = client.searchBothLanguages(keyword, false, null)
+            /*
+             * 剧集和电影**并行**搜。
+             *
+             * 早先是串行两次 await，前面的返回值到手才发后一个 ——
+             * 在 TMDB 这种要跨境访问的服务上，一次 300~800ms，
+             * 串起来用户就要多等一轮。两个查询互不依赖，没理由排队。
+             */
+            val t0 = System.currentTimeMillis()
+            val (tv, movie) = coroutineScope {
+                val a = async { client.searchBothLanguages(keyword, true, null) }
+                val b = async { client.searchBothLanguages(keyword, false, null) }
+                a.await() to b.await()
+            }
             val results = (tv + movie).distinctBy { it.id }
+            android.util.Log.i(
+                "CorrectSearch",
+                "搜索 $keyword -> ${results.size} 条，耗时 ${System.currentTimeMillis() - t0}ms",
+            )
 
             /*
              * 海报零成本：搜索响应自带 poster_path，Candidate 已存。
@@ -351,7 +366,7 @@ class CorrectService(
         private const val DIRECTOR_LOOKUP_LIMIT = 8
 
         /** 查导演的并发度：TMDB 免费额度对突发请求不友好。 */
-        private const val DIRECTOR_LOOKUP_CONCURRENCY = 4
+        private const val DIRECTOR_LOOKUP_CONCURRENCY = 8
 
         internal suspend fun claimFromOther(
             item: OtherMediaStore.Item,

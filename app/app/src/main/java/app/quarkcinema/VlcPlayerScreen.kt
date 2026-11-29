@@ -426,6 +426,24 @@ fun VlcPlayerScreen(
     var subtitleIndex by remember(session.mediaUrl) { mutableStateOf(-1) }
 
     /*
+     * AI 优化字幕。
+     *
+     * ## 为什么直接在播放器里做，不走 WebView 的 bridge
+     *
+     * 播放器是 Compose 原生界面，bridge 的 push 只能到 WebView 的 window。
+     * 在这里直接调 Kotlin 服务，状态就活在 Compose 里，进度能实时刷。
+     *
+     * ## 产物挂成一个额外的可选轨
+     *
+     * 不替换原字幕：用户要能对照「原文 vs 优化后」。所以单独一份
+     * `aiSub`，选中它时用它的文件路径去解析。
+     */
+    var aiPolishing by remember(session.mediaUrl) { mutableStateOf(false) }
+    var aiProgressText by remember(session.mediaUrl) { mutableStateOf("") }
+    var aiSubPath by remember(session.mediaUrl) { mutableStateOf<String?>(null) }
+    var aiError by remember(session.mediaUrl) { mutableStateOf<String?>(null) }
+
+    /*
      * 内嵌字幕轨（容器里的字幕，不是同目录的 .srt/.ass）。
      *
      * ## 为什么需要单独一套
@@ -1502,6 +1520,77 @@ fun VlcPlayerScreen(
         )
     }
 
+    /**
+     * 可选字幕全集：原有外挂轨 + AI 优化产物（有才加）。
+     *
+     * 用派生状态而不是把 aiSub 塞进 session —— session 是 remember 的
+     * 不可变数据，改它得重建播放会话，代价太大。
+     */
+    val allSubs = remember(session.mediaUrl, aiSubPath) {
+        val base = session.subtitles
+        val ai = aiSubPath
+        if (ai.isNullOrBlank()) base
+        else base + SubtitleTrack(
+            name = "AI 优化后",
+            url = "file://$ai",
+            mimeType = "text/vtt",
+            language = "zh",
+        )
+    }
+
+    /**
+     * 启动 AI 优化。
+     *
+     * 源永远取**原文**（第一条外挂字幕），不取已优化的那份 ——
+     * 反复点应该基于原文，否则改两轮会越改越偏。
+     */
+    val aiScope = rememberCoroutineScope()
+    fun startAiPolish() {
+        if (aiPolishing) return
+        val src = session.subtitles.firstOrNull() ?: run {
+            aiError = "这一集没有外挂字幕，没法优化"
+            return
+        }
+        val ai = AiConfig(context)
+        if (!ai.isReady) {
+            aiError = "先在设置页配好 AI（地址、Key、模型）"
+            return
+        }
+        aiPolishing = true
+        aiError = null
+        aiProgressText = "准备中…"
+        aiScope.launch {
+            val outcome = SubtitlePolishService.polish(
+                context = context,
+                rawPath = src.url,
+                ai = ai,
+                cacheDir = java.io.File(context.cacheDir, "ai-subs"),
+                onProgress = { done, total ->
+                    aiProgressText = "优化中 $done/$total 条"
+                },
+                onBatch = { info ->
+                    val bits = mutableListOf("第 ${info.index}/${info.total} 批")
+                    if (info.changed > 0) bits.add("改 ${info.changed}")
+                    if (info.skipped > 0) bits.add("删 ${info.skipped}")
+                    if (info.failed > 0) bits.add("失败 ${info.failed}")
+                    aiProgressText = bits.joinToString(" · ")
+                },
+            )
+            aiPolishing = false
+            if (outcome.ok) {
+                aiSubPath = outcome.vttPath
+                aiProgressText = ""
+                /*
+                 * 自动切到优化后的轨：用户刚点完就是想看效果。
+                 * 原轨仍然在列表里，可以随时切回去对照。
+                 */
+                subtitleIndex = allSubs.lastIndex
+            } else {
+                aiError = outcome.error.ifBlank { "优化失败" }
+            }
+        }
+    }
+
     /*
      * 加载字幕内容。
      *
@@ -1510,13 +1599,13 @@ fun VlcPlayerScreen(
      *
      * 进页面时默认选第一条有内容的字幕。
      */
-    LaunchedEffect(session.mediaUrl, subtitleIndex) {
-        if (subtitleIndex < 0 || subtitleIndex >= session.subtitles.size) {
+    LaunchedEffect(session.mediaUrl, subtitleIndex, aiSubPath) {
+        if (subtitleIndex < 0 || subtitleIndex >= allSubs.size) {
             cues = emptyList()
             cueText = null
             return@LaunchedEffect
         }
-        val track = session.subtitles[subtitleIndex]
+        val track = allSubs[subtitleIndex]
         cues = withContext(Dispatchers.IO) { SubtitleCues.load(track.url) }
         android.util.Log.i(
             "VlcPlayer",
@@ -1886,7 +1975,8 @@ fun VlcPlayerScreen(
                          * -1 留给「关闭」，所以内嵌从 -2 起。
                          */
                         tracks = buildList {
-                            session.subtitles.forEachIndexed { i, t ->
+                            /* 用 allSubs：AI 优化产物也在这份列表里 */
+                            allSubs.forEachIndexed { i, t ->
                                 add((i + 1) to t.name)
                             }
                             embeddedSubs.forEachIndexed { i, e ->
@@ -1901,6 +1991,11 @@ fun VlcPlayerScreen(
                             }
                             else -> -1
                         },
+                        aiPolishing = aiPolishing,
+                        aiStatus = aiProgressText,
+                        aiError = aiError,
+                        hasAiSub = !aiSubPath.isNullOrBlank(),
+                        onAiPolish = { startAiPolish() },
                         scaleStep = subtitleStep,
                         onScale = { step ->
                             subtitleStep = step
@@ -3368,6 +3463,17 @@ private fun VlcSubtitleMenu(
     fullscreen: Boolean,
     onPick: (Int) -> Unit,
     onDelay: (Long) -> Unit,
+    /* ---- AI 优化字幕 ---- */
+    /** 是否正在优化（按钮转成进度状态） */
+    aiPolishing: Boolean = false,
+    /** 进度/批次文案，如「第 3/12 批 · 改 8 删 2」 */
+    aiStatus: String = "",
+    /** 失败原因（非空时红字显示） */
+    aiError: String? = null,
+    /** 是否已有优化产物可切 */
+    hasAiSub: Boolean = false,
+    /** 点击「AI 优化字幕」 */
+    onAiPolish: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     Box(
@@ -3482,6 +3588,43 @@ private fun VlcSubtitleMenu(
                         .fillMaxWidth()
                         .clickable { onPick(id) }
                         .padding(vertical = 8.dp),
+                )
+            }
+
+            /*
+             * AI 优化字幕。
+             *
+             * 放在字幕列表紧下方 —— 用户的动线是「发现这集字幕很机翻 →
+             * 就在这儿点优化」，不该跳出去找设置。
+             *
+             * 三种状态共用一行位置：可点 / 优化中 / 失败原因，
+             * 避免面板高度跳来跳去。
+             */
+            Box(Modifier.padding(top = 10.dp))
+            val canPolish = tracks.isNotEmpty() && !aiPolishing
+            Text(
+                text = when {
+                    aiPolishing -> "✦  $aiStatus"
+                    hasAiSub -> "✦  AI 优化后已就绪（在上方列表里）"
+                    else -> "✦  AI 优化字幕"
+                },
+                color = when {
+                    aiPolishing -> overlayAccent()
+                    canPolish -> Color(0xFFE8EDF7)
+                    else -> Color(0xFF4A4F5C)
+                },
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = canPolish) { onAiPolish() }
+                    .padding(vertical = 8.dp),
+            )
+            if (!aiError.isNullOrBlank()) {
+                Text(
+                    text = aiError,
+                    color = Color(0xFFFF8A80),
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(bottom = 6.dp),
                 )
             }
 

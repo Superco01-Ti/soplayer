@@ -1421,6 +1421,78 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             deliver(webSupport.listAiModels(provider, baseUrl, apiKey, model))
                         }
                     },
+                    /*
+                     * AI 优化字幕：跑起来后进度一条条推给页面。
+                     *
+                     * 优化一集要几十批，全程静默等于「点了没反应」——
+                     * 所以每批都把概况推上去，页面据此刷进度条和改动样本。
+                     */
+                    onPolishSubtitleRequest = { trackUrl, deliver ->
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val ai = AiConfig(context)
+                            if (!ai.isReady) {
+                                deliver(
+                                    org.json.JSONObject().apply {
+                                        put("event", "error")
+                                        put("error", "先在设置页配好 AI（地址、Key、模型）")
+                                    }.toString(),
+                                )
+                                return@launch
+                            }
+                            val outcome = SubtitlePolishService.polish(
+                                context = context,
+                                rawPath = trackUrl,
+                                ai = ai,
+                                cacheDir = java.io.File(context.cacheDir, "ai-subs"),
+                                onProgress = { done, total ->
+                                    deliver(
+                                        org.json.JSONObject().apply {
+                                            put("event", "progress")
+                                            put("done", done)
+                                            put("total", total)
+                                        }.toString(),
+                                    )
+                                },
+                                onBatch = { info ->
+                                    deliver(
+                                        org.json.JSONObject().apply {
+                                            put("event", "batch")
+                                            put("index", info.index)
+                                            put("total", info.total)
+                                            put("changed", info.changed)
+                                            put("skipped", info.skipped)
+                                            put("failed", info.failed)
+                                            put("samples", org.json.JSONArray().also { arr ->
+                                                info.samples.forEach { s ->
+                                                    arr.put(
+                                                        org.json.JSONObject().apply {
+                                                            put("before", s.before)
+                                                            put("after", s.after)
+                                                            put("removed", s.removed)
+                                                        },
+                                                    )
+                                                }
+                                            })
+                                        }.toString(),
+                                    )
+                                },
+                            )
+                            deliver(
+                                org.json.JSONObject().apply {
+                                    put("event", if (outcome.ok) "done" else "error")
+                                    if (outcome.ok) {
+                                        put("vttPath", outcome.vttPath)
+                                        put("total", outcome.total)
+                                        put("changed", outcome.changed)
+                                        put("skipped", outcome.skipped)
+                                        put("failedBatches", outcome.failedBatches)
+                                    } else {
+                                        put("error", outcome.error)
+                                    }
+                                }.toString(),
+                            )
+                        }
+                    },
                     onThumbnailRequest = { fid, deliver ->
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                             deliver(webSupport.thumbnail(fid))

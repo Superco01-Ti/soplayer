@@ -107,6 +107,9 @@ fun WebUiHost(
     /** 拉取模型列表：结果交给 deliver（页面 __onAiModels）。 */
     onAiModelsRequest: (String, String, String, String, (String) -> Unit) -> Unit =
         { _, _, _, _, deliver -> deliver("{}") },
+    /** AI 优化字幕：源字幕路径 + 进度/结果推送（页面 __onSubtitlePolish）。 */
+    onPolishSubtitleRequest: (String, (String) -> Unit) -> Unit =
+        { _, deliver -> deliver("{}") },
     /** 缩略图：结果交给 deliver（页面 __onThumb）。 */
     onThumbnailRequest: (fid: String, deliver: (String) -> Unit) -> Unit = { _, deliver -> deliver("{}") },
 
@@ -559,6 +562,9 @@ fun WebUiHost(
             onAiModels = { p, u, k, m, deliver ->
                 onAiModelsRequest(p, u, k, m) { json -> deliver(json) }
             },
+            onPolishSubtitle = { url, deliver ->
+                onPolishSubtitleRequest(url) { json -> deliver(json) }
+            },
             onSetAutoClean = { enabled -> data?.saveAutoClean(enabled) ?: "{}" },
             onExternalSources = { support?.externalSources() ?: "{}" },
             onSetSourceEnabled = { id, en -> support?.setSourceEnabled(id, en) ?: "{}" },
@@ -901,6 +907,9 @@ class WebBridge(
     /** 拉取模型列表：异步，结果推给 window.__onAiModels。 */
     private val onAiModels: (String, String, String, String, (String) -> Unit) -> Unit =
         { _, _, _, _, deliver -> deliver("{}") },
+    /** AI 优化字幕：trackUrl + 进度/结果推送。 */
+    private val onPolishSubtitle: (String, (String) -> Unit) -> Unit =
+        { _, deliver -> deliver("{}") },
     /** 设置「启动时清理旧解压副本」。同步返回 JSON。 */
     private val onSetAutoClean: (Boolean) -> String = { "{}" },
     /** 自建源列表。同步返回 JSON。 */
@@ -1225,6 +1234,19 @@ class WebBridge(
     @JavascriptInterface
     fun listAiModels(provider: String, baseUrl: String, apiKey: String, model: String) =
         onAiModels(provider, baseUrl, apiKey, model) { json -> push("__onAiModels", json) }
+
+    /**
+     * AI 优化字幕。
+     *
+     * 异步跑，过程与结果都推 `window.__onSubtitlePolish`：
+     *   {event:"progress", done, total}        进度
+     *   {event:"batch", index, total, ...}     每批概况（含改动样本）
+     *   {event:"done", vttPath, stats}         完成，给出新字幕路径
+     *   {event:"error", error}                 失败
+     */
+    @JavascriptInterface
+    fun polishSubtitle(trackUrl: String) =
+        onPolishSubtitle(trackUrl) { json -> push("__onSubtitlePolish", json) }
 
     /** 自建源列表。 */
     @JavascriptInterface

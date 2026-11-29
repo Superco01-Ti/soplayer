@@ -97,6 +97,31 @@ class SubtitlePolishTest {
         assertNull(SubtitlePolish.parseReply("1. 甲\n2. 乙\n3. 丙", 2))
     }
 
+    @Test
+    fun `台词以注意开头时不能被当成解释句删掉`() {
+        /*
+         * 真机 bug 回归：优化报「全部批次失败」。
+         *
+         * 早先 parseReply 逐行过滤以「以下是 / 注意 / 输出 / 示例」开头的行，
+         * 可这些本来就是常见台词开头 —— 一删就少一行，行数对不上，
+         * 整批回退，用户看到的就是「全部批次失败」。
+         *
+         * 现在只在行数**超出**时才丢首行解释句。
+         */
+        val reply = "注意！他来了\n输出功率不足\n示例代码"
+        val lines = SubtitlePolish.parseReply(reply, 3)
+        assertNotNull("三行台词不应被当成解释句删掉", lines)
+        assertEquals(listOf("注意！他来了", "输出功率不足", "示例代码"), lines)
+    }
+
+    @Test
+    fun `行数超出时才丢掉首行解释句`() {
+        val reply = "以下是校对结果\n注意！他来了\n输出功率不足"
+        val lines = SubtitlePolish.parseReply(reply, 2)
+        assertNotNull(lines)
+        assertEquals(listOf("注意！他来了", "输出功率不足"), lines)
+    }
+
     // ---------------------------------------------------------- 主流程
 
     private fun cues(vararg texts: String): List<SubtitleFormat.Cue> =

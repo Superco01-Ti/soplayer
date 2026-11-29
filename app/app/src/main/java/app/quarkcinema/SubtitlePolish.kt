@@ -137,6 +137,16 @@ object SubtitlePolish {
             if (lines == null) {
                 /* 行数对不上：整批保留原文，绝不错行 */
                 failedBatches++
+                /*
+                 * 这条路径早先把原因丢了 —— 用户只看到「全部批次失败」，
+                 * 完全不知道是模型截断了、漏行了、还是答复里塞了解释。
+                 * 把实际拿到的行数和回复开头一起记下来。
+                 */
+                if (firstError.isEmpty()) {
+                    val got = reply.lines().count { it.isNotBlank() }
+                    firstError = "第 $batchIndex 批：期望 ${batch.size} 行，实际 $got 行" +
+                        "（回复开头：${reply.trim().take(60).replace("\n", " ")}）"
+                }
                 if (onBatch != null) {
                     onBatch(BatchInfo(batchIndex, totalBatches, batch.size, 0, 0, 1, emptyList()))
                 }
@@ -209,7 +219,15 @@ object SubtitlePolish {
     }
 
     /** 按字数估个输出上限，别让模型被 maxTokens 截断。 */
-    private fun estimateTokens(count: Int): Int = (count * 60).coerceIn(600, 8000)
+    private fun estimateTokens(count: Int): Int {
+        /*
+         * 按「每条最多 100 token」给，上限 16000。
+         *
+         * 早先是 60，对双语 / 长台词明显不够 —— 模型输出被截断，
+         * 行数对不上，整批回退，用户看到的就是「全部批次失败」。
+         */
+        return (count * 100).coerceIn(800, 16_000)
+    }
 
     /**
      * 组一批的提示词。
@@ -259,9 +277,23 @@ object SubtitlePolish {
         }
         lines = lines.filter { it.isNotEmpty() }
         lines = lines.map { it.replace(Regex("""^\d+\s*[.、)]\s*"""), "") }
-        lines = lines.filter { line ->
-            val bad = listOf("以下是", "校对后", "输出", "注意", "示例")
-            bad.none { line.startsWith(it) }
+        /*
+         * 只在「行数多出来」时，才把开头的解释句丢掉。
+         *
+         * ## 早先的写法会误杀台词
+         *
+         * 原来是**逐行**过滤以「以下是 / 校对后 / 输出 / 注意 / 示例」开头的行。
+         * 可这些词本身就是常见台词开头（「注意！」「输出功率不足」），
+         * 一删就少一行 → 行数对不上 → 整批回退 → 用户看到「全部批次失败」。
+         *
+         * 解释句只会出现在回复**最前面**，所以只检查首行，且只在行数超了时。
+         */
+        if (lines.size > expected && lines.isNotEmpty()) {
+            val head = lines.first()
+            val looksLikeNote = listOf("以下是", "校对后", "输出结果", "注意：", "示例").any {
+                head.startsWith(it)
+            }
+            if (looksLikeNote) lines = lines.drop(1)
         }
         if (lines.size != expected) return null
         return lines

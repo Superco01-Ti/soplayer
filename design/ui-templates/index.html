@@ -31,6 +31,13 @@
     display: flex;
     flex-direction: column;
     align-items: center;
+    /*
+     * 品牌区与搜索框整体在屏幕中间。
+     *
+     * 早先是顶部对齐 + .brand 上写死 124px 下推，等于用固定偏移
+     * 假装居中 —— 换个屏高就偏了。改成真居中，块内间距交给 gap/margin。
+     */
+    justify-content: center;
     min-height: 0;
     padding: 0 var(--gutter);
   }
@@ -39,7 +46,8 @@
   .brand {
     display: flex;
     align-items: center;
-    margin-top: 124px;
+    /* 居中由 .stage 的 justify-content 负责，这里不再写死偏移 */
+    margin-top: 0;
     margin-bottom: var(--sp-5);
   }
   .brand-text {

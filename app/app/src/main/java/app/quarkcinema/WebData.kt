@@ -883,19 +883,58 @@ class WebData(
         }.toString()
     }.getOrElse { err(it) }
 
+    /**
+     * 取作品的**完整**集列表。
+     *
+     * `playback-manifest` 会把集列表截断（实测：204 集的剧只给 100 条，
+     * 同时带 `episodes_truncated=true` 与 `episode_total`）。截断时改用
+     * `episodes` 分页接口按首条线路拉全 —— 两边的 key/index/name 语义一致
+     * （实测 index 都是 0 基、key 都是 1 基字符串），合并后可直接用于播放。
+     *
+     * 三处调用（选集面板 / 播放器内切集 / 详情页集名）必须共用这一份，
+     * 各写一遍必然有地方忘了补全。
+     */
+    private suspend fun fullEpisodes(workId: String, m: JSONObject): List<JSONObject> {
+        val eps = m.optJSONArray("episodes")
+        val epList = mutableListOf<JSONObject>()
+        if (eps != null) for (i in 0 until eps.length()) epList.add(eps.getJSONObject(i))
+        val total = m.optInt("episode_total", epList.size)
+        val lines = m.optJSONArray("lines")
+        if (total <= epList.size || lines == null || lines.length() == 0) return epList
+        val lineKey = lines.optJSONObject(0)?.optString("key").orEmpty()
+        if (lineKey.isBlank()) return epList
+        val pageSize = 200
+        val full = mutableListOf<JSONObject>()
+        var page = 1
+        /* 安全闸门：单作品最多拉 20 页（约 4000 集），防异常响应导致死循环 */
+        while (page <= 20) {
+            val batch = jianPian.episodes(workId, lineKey, page, pageSize)
+            if (batch.isEmpty()) break
+            batch.forEach { e ->
+                full.add(JSONObject().apply {
+                    put("key", e.key)
+                    put("index", e.index)
+                    put("name", e.name)
+                })
+            }
+            if (full.size >= total || batch.size < pageSize) break
+            page += 1
+        }
+        return if (full.size > epList.size) full else epList
+    }
+
     /** 在线源作品详情：剧集列表 + 线路列表（电影集数为 1）。 */
     suspend fun onlineManifest(workId: String): String = runCatching {
         val m = jianPian.manifest(workId)
         val lines = m.optJSONArray("lines")
         val lineList = mutableListOf<JSONObject>()
         if (lines != null) for (i in 0 until lines.length()) lineList.add(lines.getJSONObject(i))
-        val eps = m.optJSONArray("episodes")
-        val epList = mutableListOf<JSONObject>()
-        if (eps != null) for (i in 0 until eps.length()) epList.add(eps.getJSONObject(i))
+        val epList = fullEpisodes(workId, m)
+        val total = m.optInt("episode_total", epList.size)
         JSONObject().apply {
             put("ok", true)
             put("workId", workId)
-            put("episodeTotal", m.optInt("episode_total", epList.size))
+            put("episodeTotal", if (total > 0) total else epList.size)
             put("lines", JSONArray().also { arr -> lineList.forEach { arr.put(it) } })
             put("episodes", JSONArray().also { arr -> epList.forEach { arr.put(it) } })
         }.toString()
@@ -981,10 +1020,9 @@ class WebData(
         val m = jianPian.manifest(workId)
         val line = m.optJSONArray("lines")?.optJSONObject(0)?.optString("key").orEmpty()
             .ifBlank { "default" }
-        val eps = m.optJSONArray("episodes")
+        /* 用补全后的集列表：manifest 会截断，切集后面板否则又只剩前 100 集 */
         val arr = org.json.JSONArray()
-        if (eps != null) for (i in 0 until eps.length()) {
-            val e = eps.optJSONObject(i) ?: continue
+        fullEpisodes(workId, m).forEach { e ->
             arr.put(org.json.JSONObject().apply {
                 put("index", e.optInt("index"))
                 put("name", e.optString("name"))
@@ -1117,13 +1155,11 @@ class WebData(
             year = detail?.year?.takeIf { it > 0 } ?: w.optInt("year"),
             kind = detail?.kind?.ifBlank { null } ?: w.optString("kind"),
         )
-        /* 集名从上游取；取不到就退化成「第 N 集」，不影响进度展示 */
+        /* 集名从上游取（含被截断的长剧）；取不到就退化成「第 N 集」，不影响进度展示 */
         val names = runCatching {
             val m = jianPian.manifest(workId)
-            val arr = m.optJSONArray("episodes")
-            (0 until (arr?.length() ?: 0)).associate { i ->
-                val e = arr!!.getJSONObject(i)
-                (e.optInt("index", i)) to e.optString("name", "第${i + 1}集")
+            fullEpisodes(workId, m).associate { e ->
+                e.optInt("index") to e.optString("name").ifBlank { "第${e.optInt("index") + 1}集" }
             }
         }.getOrDefault(emptyMap())
 

@@ -32,11 +32,16 @@ import android.content.Context
  *   if (decoder == UNKNOWN && forceHwAll) decoder = ALL
  *
  *   if (decoder == NONE || decoder == UNKNOWN) {
- *       addOption(":codec=all")                    // 纯软解
+ *       addOption(":codec=all")                    // ← 官方这一支**并不干净**
  *   } else {
  *       addOption(":codec=mediacodec_ndk,all")     // 硬解优先，all 兜底
  *   }
  * ```
+ *
+ * **注意官方那支软解是 `:codec=all`，它不禁用 mediacodec**（`all` 是
+ * 「按默认顺序试所有模块」，硬解仍排最前）。照着抄就得到「软解按钮
+ * 点了没用」。我们改成 `:codec=avcodec` + `:avcodec-hw=none`，见下方
+ * `DecoderOptions.forMode`。
  *
  * `getMediaCodecModule()`：Android 5+ 用 `mediacodec_ndk`，否则 `mediacodec_jni`。
  */
@@ -202,11 +207,20 @@ object DecoderOptions {
             DecoderMode.HARDWARE -> listOf(":codec=$mediaCodecModule,all")
 
             /*
-             * 软解：纯软件。
+             * 软解：纯 CPU。
              *
-             * 对应官方 setHWDecoderEnabled(false, false) 的 `:codec=all`。
+             * ## 早先写 `:codec=all` 是错的（Master 报「软解按钮不起作用」）
+             *
+             * VLC 的 `--codec` 是**模块优先级列表**，`all` 的语义是
+             * 「按默认顺序尝试所有模块」—— mediacodec 仍排在前面，
+             * 所以照样走硬解，切档位等于没切。
+             *
+             * 正确做法是两条一起给：
+             * · `:codec=avcodec`  —— 只用 libavcodec 模块，屏蔽 mediacodec
+             * · `:avcodec-hw=none` —— 再关掉 ffmpeg 自己的硬解后端
+             * 单给后者在部分版本会被 codec 列表绕过，双保险最稳。
              */
-            DecoderMode.SOFTWARE -> listOf(":codec=all")
+            DecoderMode.SOFTWARE -> listOf(":codec=avcodec", ":avcodec-hw=none")
         }
     }
 }

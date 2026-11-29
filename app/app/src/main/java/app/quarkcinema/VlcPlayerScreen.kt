@@ -494,6 +494,15 @@ fun VlcPlayerScreen(
     /** 自动降级的说明（非空时在画质抽屉里提示）。 */
     var decoderNotice by remember { mutableStateOf<String?>(null) }
 
+    /**
+     * 片源是不是杜比视界。
+     *
+     * 提升成外层状态是为了让画质抽屉能拦住「切软解」——杜比视界没有
+     * 软解实现（IPTPQc2 没有对应的色彩还原路径），切过去画面必然偏色。
+     * 探测在 LaunchedEffect 里，局部变量面板访问不到。
+     */
+    var isDoviSource by remember(session.mediaUrl) { mutableStateOf(false) }
+
     /*
      * 用户切换解码模式后重建播放器。
      *
@@ -666,6 +675,8 @@ fun VlcPlayerScreen(
         } else {
             DisplayCapabilities.canHardwareDecode(caps, codec)
         }
+        /* 供画质抽屉拦截「切软解」用 */
+        isDoviSource = isDovi
         val resolved = if (isDovi && canHardware) {
             DecoderPreference.Resolution(
                 mode = DecoderMode.HARDWARE,
@@ -1773,6 +1784,7 @@ fun VlcPlayerScreen(
                         decoderMode = decoderMode,
                         decoderNotice = decoderNotice,
                         hardwareAvailable = hardwareAvailable,
+                        doviBlocksSoftware = isDoviSource,
                         audioTracks = audioTracks,
                         currentAudio = currentAudio,
                         onDecoder = { mode ->
@@ -1782,8 +1794,18 @@ fun VlcPlayerScreen(
                              * VLC 的解码模块是 Media 的选项，只在打开媒体时
                              * 读一次，没法热切。这里记住用户选择 + 递增 epoch，
                              * `DisposableEffect` 的 key 变化就会重建。
+                             *
+                             * ## 杜比视界不许切软解
+                             *
+                             * 这里必须拦一道：上面「DV 强制硬解」只发生在
+                             * 进页面时算一次，用户从抽屉里直接改档位会绕过它 ——
+                             * 结果是画面一片偏色（Profile 5 尤其明显）。
+                             * 拒绝并把原因说清楚，别让用户以为是播放器的锅。
                              */
-                            if (mode != decoderMode) {
+                            if (isDoviSource && mode == DecoderMode.SOFTWARE) {
+                                decoderNotice =
+                                    "杜比视界没有软解实现（色彩空间靠硬件还原），已保持硬解"
+                            } else if (mode != decoderMode) {
                                 DecoderPreference.save(context, mode)
                                 decoderMode = mode
                                 decoderNotice = null
@@ -4176,6 +4198,14 @@ private fun QualityDrawer(
     decoderMode: DecoderMode,
     decoderNotice: String?,
     hardwareAvailable: Boolean,
+    /**
+     * 片源是杜比视界时置 true：软解档位置灰不可选。
+     *
+     * 杜比视界的像素是 IPTPQc2，软解路径（avcodec + swscale）没有任何
+     * 一层认识它 —— 切过去不是「画质差」而是整屏偏色（Profile 5 尤其离谱）。
+     * 与其让用户点出一个坏画面，不如直接关掉这个选项。
+     */
+    doviBlocksSoftware: Boolean = false,
     audioTracks: List<Pair<Int, String>>,
     currentAudio: Int,
     onDecoder: (DecoderMode) -> Unit,
@@ -4349,12 +4379,18 @@ private fun QualityDrawer(
             Row(modifier = Modifier.padding(top = 4.dp)) {
                 DecoderMode.entries.forEach { mode ->
                     /*
-                     * 硬解档位在设备不支持时置灰。
+                     * 两处置灰：
+                     * · 硬解档位在设备不支持时（走不了硬解）
+                     * · 软解档位在片源是杜比视界时（软解必偏色，见参数注释）
                      *
                      * 不是"点了没反应"，而是真的视觉上灰掉、点不动 ——
-                     * 用户一眼就知道这台机器走不了硬解。
+                     * 用户一眼就知道这个选择在这里不存在。
                      */
-                    val enabled = !(mode.isHardware && !hardwareAvailable)
+                    val enabled = when {
+                        mode.isHardware && !hardwareAvailable -> false
+                        mode == DecoderMode.SOFTWARE && doviBlocksSoftware -> false
+                        else -> true
+                    }
                     Text(
                         text = mode.label,
                         color = when {

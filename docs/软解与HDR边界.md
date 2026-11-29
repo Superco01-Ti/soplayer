@@ -49,8 +49,11 @@ VLC 的 DV 支持靠**自编译补丁 + mediacodec opaque 直通**：
 软解路径是 `avcodec` 解 → `swscale` 转，**没有任何一层认识 IPTPQc2**，
 所以 DV 一旦软解，像素会被当 YCbCr 解释 → 偏色。
 
-因此代码里对 DV **强制硬解**（优先级高于用户选择），见
-`VlcPlayerScreen` 里 `isDovi && canHardware` 那段，并在 UI 给出原因。
+因此代码里对 DV **强制硬解**（优先级高于用户选择），并且在画质抽屉里把
+**软解档位置灰、点不动**（`QualityDrawer(doviBlocksSoftware = isDoviSource)`）。
+
+两处都要：进页面算一次 `resolved` 只管首帧，用户从抽屉里改档位会绕过它——
+所以面板本身必须拦，不能只靠"算一次"。
 
 ### 设备不支持 DV 硬解时怎么办
 

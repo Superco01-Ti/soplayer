@@ -494,6 +494,22 @@ fun VlcPlayerScreen(
      */
     val caps = remember { DisplayCapabilities.detect(context) }
 
+    /**
+     * 在 `VLCVideoLayout` 里找到那块视频 SurfaceView。
+     *
+     * libVLC 的布局里视频层是 SurfaceView（字幕层是另一块），
+     * 深度优先找第一个即可 —— 判断「Surface 还有没有效」不需要区分层级。
+     */
+    fun findSurfaceView(root: android.view.View): android.view.SurfaceView? {
+        if (root is android.view.SurfaceView) return root
+        if (root is android.view.ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findSurfaceView(root.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
     /*
      * ============ 回到前台重新绑定视频 Surface ============
      *
@@ -508,11 +524,16 @@ fun VlcPlayerScreen(
      * 我们此前**完全没有监听前后台**（全文件没有 ON_PAUSE / ON_RESUME），
      * 所以这个错误绑定一直没人纠正。
      *
-     * ## 为什么是 detach + attach
+     * ## 只在 Surface 真的失效时才重绑
      *
-     * libVLC 的 vout 不允许重复 attach（会抛 "already attached"），
-     * 唯一合法的重绑路径是先 detachViews 再 attachViews。
-     * 全程 runCatching：重绑失败也不能让播放器崩掉，大不了用户暂停再播。
+     * 无条件 detach+attach 也能修黑屏，但每次都重建 vout —— 那就是
+     * 「切回来短暂黑一下」的来源。多数场景 Surface 还活着，根本不用动它。
+     *
+     * ## 已知且接受的行为
+     *
+     * 系统真的回收了 Surface 时，重建 vout 期间必然有一段无画面 ——
+     * 这一步躲不掉（VLC 的 vout 不允许重复 attach，只能先 detachViews）。
+     * 不做截图遮罩：多一层状态去盖几百毫秒，收益不值得那份复杂度。
      */
     val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, player, videoLayout) {
@@ -520,10 +541,20 @@ fun VlcPlayerScreen(
             if (event != androidx.lifecycle.Lifecycle.Event.ON_RESUME) return@LifecycleEventObserver
             val mp = player ?: return@LifecycleEventObserver
             val lv = videoLayout ?: return@LifecycleEventObserver
+
+            val surfaceAlive = runCatching {
+                findSurfaceView(lv)?.holder?.surface?.isValid == true
+            }.getOrDefault(false)
+
+            if (surfaceAlive) {
+                android.util.Log.i("VlcPlayer", "回到前台：Surface 仍有效，不重绑")
+                return@LifecycleEventObserver
+            }
+
             runCatching {
                 mp.vlcVout.detachViews()
                 mp.attachViews(lv, null, true, false)
-                android.util.Log.i("VlcPlayer", "回到前台：视频 Surface 已重新绑定")
+                android.util.Log.i("VlcPlayer", "回到前台：Surface 已失效，重新绑定")
             }.onFailure {
                 android.util.Log.w("VlcPlayer", "回到前台重绑 Surface 失败：${it.message}")
             }

@@ -210,4 +210,401 @@ object MkvSubtitleExtractor {
         }
         return v
     }
+
+    /* ------------------------------------------------------------ 文本提取 */
+
+    /** 提取结果。 */
+    data class Outcome(
+        val ok: Boolean,
+        val vtt: String = "",
+        val track: Track? = null,
+        val cueCount: Int = 0,
+        val error: String = "",
+    )
+
+    /**
+     * 从 MKV 里抽出某条**文本**字幕轨，转成 VTT。
+     *
+     * ## 为什么要靠 Cues 跳读
+     *
+     * 6GB 的 4K 片源不可能整份读下来（流量和时间都不允许）。
+     * MKV 的 Cues 表给出每个 Cluster（一段 1~5 秒的数据块）在文件里的位置，
+     * 逐个跳过去只读那几 MB，就能把整集的字幕捞全 —— 字幕本身总共才几十 KB。
+     *
+     * Cues 表通常在文件**末尾**，所以先读尾部找它。
+     *
+     * @param wantTrackNumber 目标轨号（[Track.number]）；0 = 自动挑第一条文本轨
+     */
+    suspend fun extract(
+        reader: Reader,
+        wantTrackNumber: Int = 0,
+        headBytes: Int = 8 * 1024 * 1024,
+        tailBytes: Int = 8 * 1024 * 1024,
+        fileSizeHint: Long = 0,
+    ): Outcome {
+        /* ---- 1. 头部：EBML 头 + Tracks + Segment 起点 ---- */
+        val head = runCatching { reader.read(0, headBytes.toLong() - 1) }.getOrElse {
+            return Outcome(ok = false, error = "读取文件头失败：${it.message ?: "网络错误"}")
+        }
+        val segment = findSegment(head) ?: return Outcome(ok = false, error = "找不到 MKV 的 Segment")
+        val tracks = mutableListOf<Track>()
+        findTracks(head, segment.bodyStart, head.size, tracks)
+        if (tracks.isEmpty()) {
+            return Outcome(ok = false, error = "读不到 Tracks（文件头可能太大）")
+        }
+        val textTracks = tracks.filter { it.isText }
+        if (textTracks.isEmpty()) {
+            val kinds = tracks.joinToString("、") { "${it.language.ifBlank { "?" }}(${it.kindLabel})" }
+            return Outcome(
+                ok = false,
+                error = "字幕轨都是图形字幕（$kinds），提取不出文字",
+            )
+        }
+        val target = textTracks.firstOrNull { it.number == wantTrackNumber } ?: textTracks.first()
+
+        /* ---- 2. 尾部找 Cues（给出各 Cluster 的文件位置）---- */
+        val clusterPositions = readCues(reader, segment, tailBytes, fileSizeHint, head)
+        if (clusterPositions.isEmpty()) {
+            return Outcome(
+                ok = false,
+                track = target,
+                error = "这个 MKV 没有 Cues 索引，无法定位字幕块",
+            )
+        }
+
+        /* ---- 3. 逐个 Cluster 捞这条轨的字幕 Block ---- */
+        val lines = mutableListOf<Triple<Long, Long, String>>()   // (startMs, endMs, text)
+        val sorted = clusterPositions.sorted()
+        for (i in sorted.indices) {
+            val from = sorted[i]
+            val next = sorted.getOrNull(i + 1)
+            /* 只读到下一个 Cluster 之前，最多一段 8MB */
+            val span = if (next != null) (next - from).coerceIn(1, 8L * 1024 * 1024) else 4L * 1024 * 1024
+            val block = runCatching { reader.read(from, from + span - 1) }.getOrElse { continue }
+            collectCues(block, target.number) { startMs, endMs, text ->
+                lines.add(Triple(startMs, endMs, text))
+            }
+        }
+        if (lines.isEmpty()) {
+            return Outcome(ok = false, track = target, error = "没读到这条轨的字幕内容")
+        }
+
+        /* ---- 4. 拼 VTT（时间轴按顺序排）---- */
+        val sb = StringBuilder("WEBVTT\n\n")
+        lines.sortedBy { it.first }.forEach { (start, end, text) ->
+            sb.append(msToVtt(start)).append(" --> ").append(msToVtt(end))
+                .append('\n').append(text).append("\n\n")
+        }
+        return Outcome(ok = true, vtt = sb.toString(), track = target, cueCount = lines.size)
+    }
+
+    /** Segment 元素：body 起点（CueClusterPosition 就是相对它的偏移）。 */
+    private data class Segment(val bodyStart: Int)
+
+    private fun findSegment(buf: ByteArray): Segment? {
+        var at = 0
+        while (at < buf.size) {
+            val (id, idLen) = readElementId(buf, at) ?: return null
+            val (size, sizeLen) = readVint(buf, at + idLen) ?: return null
+            val bodyAt = at + idLen + sizeLen
+            if (id == ID_SEGMENT) return Segment(bodyStart = bodyAt)
+            if (size < 0) {
+                at = bodyAt
+                continue
+            }
+            at = (bodyAt + size).coerceAtMost(buf.size.toLong()).toInt()
+            if (at <= 0) return null
+        }
+        return null
+    }
+
+    /**
+     * 找 Cues，返回各 Cluster 的绝对文件偏移。
+     *
+     * ## 为什么必须先走 SeekHead
+     *
+     * 最初的实现是「读文件尾部 8MB 找 Cues」，结果真机报「没有 Cues 索引」。
+     * 原因是 EBML 是**嵌套**结构：从尾部任意偏移开始遍历，读到的其实是
+     * 某个 Cluster 的内部数据，根本不是顶层元素 —— 永远碰不到 Cues。
+     *
+     * 正确路径是 Segment 开头的 SeekHead：它明确写着 Cues 相对 Segment
+     * 起点的偏移（SeekPosition）。头部 8MB 一定覆盖得到。
+     */
+    private suspend fun readCues(
+        reader: Reader,
+        segment: Segment,
+        tailBytes: Int,
+        fileSizeHint: Long,
+        head: ByteArray,
+    ): List<Long> {
+        val out = mutableListOf<Long>()
+
+        /* ---- 路线 1：SeekHead（正路） ---- */
+        val cuesRel = findCuesViaSeekHead(head, segment.bodyStart)
+        if (cuesRel != null) {
+            val at = segment.bodyStart + cuesRel
+            val buf = runCatching { reader.read(at.toLong(), at + 4L * 1024 * 1024) }.getOrElse { ByteArray(0) }
+            if (buf.isNotEmpty()) {
+                parseWholeElement(buf, ID_CUES) { body, end ->
+                    parseCues(buf, body, end) { rel -> out.add(segment.bodyStart + rel) }
+                }
+            }
+            if (out.isNotEmpty()) return out
+        }
+
+        /* ---- 路线 2：尾部兜底（只在能对齐到顶层元素时有效） ---- */
+        if (fileSizeHint <= 0) return out
+        val tailFrom = (fileSizeHint - tailBytes).coerceAtLeast(0)
+        val tail = runCatching { reader.read(tailFrom, fileSizeHint - 1) }.getOrElse { return out }
+        parseWholeElement(tail, ID_CUES) { body, end ->
+            parseCues(tail, body, end) { rel -> out.add(segment.bodyStart + rel) }
+        }
+        return out
+    }
+
+    /** 在缓冲区里逐个顶层元素找指定 ID，命中就回调它的 (bodyStart, bodyEnd)。 */
+    private inline fun parseWholeElement(
+        buf: ByteArray,
+        wantId: Long,
+        onFound: (bodyStart: Int, bodyEnd: Int) -> Unit,
+    ) {
+        var at = 0
+        while (at < buf.size) {
+            val (id, idLen) = readElementId(buf, at) ?: return
+            val (len, lenLen) = readVint(buf, at + idLen) ?: return
+            val bodyAt = at + idLen + lenLen
+            val bodyEnd = if (len < 0) buf.size else (bodyAt + len).coerceAtMost(buf.size.toLong()).toInt()
+            if (id == wantId) onFound(bodyAt, bodyEnd)
+            if (bodyEnd <= at) return
+            at = bodyEnd
+        }
+    }
+
+    /**
+     * 在 SeekHead 里找 Cues 的相对位置。
+     *
+     * 结构：SeekHead › Seek(0x4DBB) › { SeekID(0x53AB), SeekPosition(0x53AC) }
+     */
+    private fun findCuesViaSeekHead(buf: ByteArray, from: Int): Long? {
+        var result: Long? = null
+        var at = from
+        while (at < buf.size) {
+            val (id, idLen) = readElementId(buf, at) ?: return result
+            val (len, lenLen) = readVint(buf, at + idLen) ?: return result
+            val bodyAt = at + idLen + lenLen
+            val bodyEnd = if (len < 0) return result else (bodyAt + len).coerceAtMost(buf.size.toLong()).toInt()
+            if (id == ID_SEEK_HEAD) {
+                /* 遍历里面的 Seek 条目 */
+                var inner = bodyAt
+                while (inner < bodyEnd) {
+                    val (sid, sidLen) = readElementId(buf, inner) ?: break
+                    val (slen, slenLen) = readVint(buf, inner + sidLen) ?: break
+                    val sBodyAt = inner + sidLen + slenLen
+                    val sBodyEnd = if (slen < 0) bodyEnd else (sBodyAt + slen).coerceAtMost(bodyEnd.toLong()).toInt()
+                    if (sid == ID_SEEK) {
+                        var seekId: Long = -1
+                        var seekPos: Long = -1
+                        var deep = sBodyAt
+                        while (deep < sBodyEnd) {
+                            val (did, didLen) = readElementId(buf, deep) ?: break
+                            val (dlen, dlenLen) = readVint(buf, deep + didLen) ?: break
+                            val dBodyAt = deep + didLen + dlenLen
+                            val dBodyEnd = if (dlen < 0) sBodyEnd else (dBodyAt + dlen).coerceAtMost(sBodyEnd.toLong()).toInt()
+                            when (did) {
+                                ID_SEEK_ID -> {
+                                    var v = 0L
+                                    for (k in dBodyAt until dBodyEnd) {
+                                        if (k >= buf.size) break
+                                        v = (v shl 8) or (buf[k].toLong() and 0xFF)
+                                    }
+                                    seekId = v
+                                }
+                                ID_SEEK_POSITION -> seekPos = readUnsigned(buf, dBodyAt, dBodyEnd)
+                            }
+                            if (dBodyEnd <= deep) break
+                            deep = dBodyEnd
+                        }
+                        if (seekId == ID_CUES && seekPos >= 0) result = seekPos
+                    }
+                    if (sBodyEnd <= inner) break
+                    inner = sBodyEnd
+                }
+                if (result != null) return result
+            }
+            if (bodyEnd <= at) return result
+            at = bodyEnd
+        }
+        return result
+    }
+
+    private const val ID_CUES = 0x1C53BB6BL
+    private const val ID_SEEK_HEAD = 0x114D9B74L
+    private const val ID_SEEK = 0x4DBBL
+    private const val ID_SEEK_ID = 0x53ABL
+    private const val ID_SEEK_POSITION = 0x53ACL
+    private const val ID_CUE_POINT = 0xBBL
+    private const val ID_CUE_TRACK_POSITIONS = 0xB7L
+    private const val ID_CUE_CLUSTER_POSITION = 0xF1L
+    private const val ID_CLUSTER = 0x1F43B675L
+    private const val ID_TIMECODE = 0xE7L
+    private const val ID_SIMPLE_BLOCK = 0xA3L
+    private const val ID_BLOCK_GROUP = 0xA0L
+    private const val ID_BLOCK = 0xA1L
+
+    /** Cues → 每个 CuePoint 的 cluster 相对位置。 */
+    private fun parseCues(buf: ByteArray, from: Int, to: Int, onClusterPos: (Long) -> Unit) {
+        var at = from
+        while (at < to) {
+            val (id, idLen) = readElementId(buf, at) ?: return
+            val (len, lenLen) = readVint(buf, at + idLen) ?: return
+            val bodyAt = at + idLen + lenLen
+            val bodyEnd = if (len < 0) to else (bodyAt + len).coerceAtMost(to.toLong()).toInt()
+            if (id == ID_CUE_POINT) {
+                var inner = bodyAt
+                while (inner < bodyEnd) {
+                    val (iid, iidLen) = readElementId(buf, inner) ?: break
+                    val (ilen, ilenLen) = readVint(buf, inner + iidLen) ?: break
+                    val ibodyAt = inner + iidLen + ilenLen
+                    val ibodyEnd = if (ilen < 0) bodyEnd else (ibodyAt + ilen).coerceAtMost(bodyEnd.toLong()).toInt()
+                    if (iid == ID_CUE_TRACK_POSITIONS) {
+                        var deep = ibodyAt
+                        while (deep < ibodyEnd) {
+                            val (did, didLen) = readElementId(buf, deep) ?: break
+                            val (dlen, dlenLen) = readVint(buf, deep + didLen) ?: break
+                            val dbodyAt = deep + didLen + dlenLen
+                            val dbodyEnd = if (dlen < 0) ibodyEnd else (dbodyAt + dlen).coerceAtMost(ibodyEnd.toLong()).toInt()
+                            if (did == ID_CUE_CLUSTER_POSITION) {
+                                var v = 0L
+                                for (k in dbodyAt until dbodyEnd) {
+                                    if (k >= buf.size) break
+                                    v = (v shl 8) or (buf[k].toLong() and 0xFF)
+                                }
+                                onClusterPos(v)
+                            }
+                            if (dbodyEnd <= deep) break
+                            deep = dbodyEnd
+                        }
+                    }
+                    if (ibodyEnd <= inner) break
+                    inner = ibodyEnd
+                }
+            }
+            if (bodyEnd <= at) return
+            at = bodyEnd
+        }
+    }
+
+    /**
+     * 从一个 Cluster 的字节里捞出目标轨的字幕。
+     *
+     * Block 的时间 = Cluster 的 Timecode + Block 自带的相对 timecode（毫秒）。
+     */
+    private fun collectCues(
+        buf: ByteArray,
+        trackNumber: Int,
+        onCue: (startMs: Long, endMs: Long, text: String) -> Unit,
+    ) {
+        var clusterTime = 0L
+        var pending = mutableListOf<Triple<Long, String, String?>>()  // (startMs, text, styleHint)
+        var at = 0
+        while (at < buf.size) {
+            val (id, idLen) = readElementId(buf, at) ?: return
+            val (len, lenLen) = readVint(buf, at + idLen) ?: return
+            val bodyAt = at + idLen + lenLen
+            val bodyEnd = if (len < 0) buf.size else (bodyAt + len).coerceAtMost(buf.size.toLong()).toInt()
+            when (id) {
+                ID_TIMECODE -> clusterTime = readUnsigned(buf, bodyAt, bodyEnd)
+                ID_SIMPLE_BLOCK, ID_BLOCK -> {
+                    readBlock(buf, bodyAt, bodyEnd, trackNumber, clusterTime, onCue)
+                }
+                ID_BLOCK_GROUP -> {
+                    /* BlockGroup 里嵌 Block；再往里找 */
+                    var inner = bodyAt
+                    while (inner < bodyEnd) {
+                        val (iid, iidLen) = readElementId(buf, inner) ?: break
+                        val (ilen, ilenLen) = readVint(buf, inner + iidLen) ?: break
+                        val ibodyAt = inner + iidLen + ilenLen
+                        val ibodyEnd = if (ilen < 0) bodyEnd else (ibodyAt + ilen).coerceAtMost(bodyEnd.toLong()).toInt()
+                        if (iid == ID_BLOCK) {
+                            readBlock(buf, ibodyAt, ibodyEnd, trackNumber, clusterTime, onCue)
+                        }
+                        if (ibodyEnd <= inner) break
+                        inner = ibodyEnd
+                    }
+                }
+            }
+            if (bodyEnd <= at) return
+            at = bodyEnd
+        }
+    }
+
+    /** 解析一个 Block：轨号(VINT) + 相对时间(int16) + flags + 正文。 */
+    private fun readBlock(
+        buf: ByteArray,
+        from: Int,
+        to: Int,
+        trackNumber: Int,
+        clusterTime: Long,
+        onCue: (Long, Long, String) -> Unit,
+    ) {
+        val (track, trackLen) = readVint(buf, from) ?: return
+        if (track != trackNumber.toLong()) return
+        val timeAt = from + trackLen
+        if (timeAt + 2 > to) return
+        val rel = (((buf[timeAt].toInt() and 0xFF) shl 8) or (buf[timeAt + 1].toInt() and 0xFF)).toShort()
+        val textAt = timeAt + 3   // 跳过 2 字节时间 + 1 字节 flags
+        if (textAt >= to) return
+        val raw = String(buf, textAt, to - textAt, Charsets.UTF_8)
+        val text = cleanSubtitleText(raw)
+        if (text.isBlank()) return
+        val startMs = clusterTime + rel
+        /* Block 不含时长：给一个短显示窗口，字幕衔接靠下一条的开头 */
+        onCue(startMs, startMs + DEFAULT_CUE_MS, text)
+    }
+
+    /** 默认显示时长（Block 不带 duration）。 */
+    private const val DEFAULT_CUE_MS = 2000L
+
+    /**
+     * 清洗字幕文本。
+     *
+     * MKV 的文本字幕有两类payload：
+     *   · `S_TEXT/UTF8` —— 纯文本，可能带 `{\an8}` 这类残留标签
+     *   · `S_TEXT/ASS`  —— `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`
+     *     前 8 个字段是样式，第 9 段才是正文（正文里可能有逗号）
+     */
+    private fun cleanSubtitleText(raw: String): String {
+        var s = raw.trimEnd('\u0000', '\n', '\r')
+        /* ASS 行：前面 8 个逗号字段 */
+        if (s.count { it == ',' } >= 8 && s.substringBefore(',').trim().toIntOrNull() != null) {
+            var from = 0
+            for (i in 0 until 8) {
+                val next = s.indexOf(',', from)
+                if (next < 0) break
+                from = next + 1
+            }
+            if (from < s.length) s = s.substring(from)
+        }
+        /* 剥 {\...} 覆盖标签、换掉 ASS 的 \N */
+        s = s.replace(Regex("""\{[^}]*}"""), "")
+        s = s.replace("\\N", "\n").replace("\\n", "\n")
+        return s.trim()
+    }
+
+    private fun readUnsigned(buf: ByteArray, from: Int, to: Int): Long {
+        var v = 0L
+        for (i in from until to) {
+            if (i >= buf.size) break
+            v = (v shl 8) or (buf[i].toLong() and 0xFF)
+        }
+        return v
+    }
+
+    private fun msToVtt(ms: Long): String {
+        val t = ms.coerceAtLeast(0)
+        return String.format(
+            "%02d:%02d:%02d.%03d",
+            t / 3_600_000, (t % 3_600_000) / 60_000, (t % 60_000) / 1000, t % 1000,
+        )
+    }
 }

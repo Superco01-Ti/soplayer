@@ -81,28 +81,26 @@ object SubtitlePolishService {
             (magic[3].toInt() and 0xFF) == 0xA3
 
         if (isEbml) {
-            /* MKV：先探测字幕轨类型。位图字幕（PGS）提不出文本，直接说清楚 */
-            val probe = MkvSubtitleExtractor.probe(
-                MkvSubtitleExtractor.Reader { start, end -> reader.read(start, end) },
+            /* MKV：走 Cues 跳读，逐个 Cluster 捞这条轨的字幕 Block */
+            val mkvReader = MkvSubtitleExtractor.Reader { start, end -> reader.read(start, end) }
+            val outcome = MkvSubtitleExtractor.extract(
+                reader = mkvReader,
+                wantTrackNumber = wantIndex,
+                fileSizeHint = session.totalBytes,
             )
-            if (!probe.ok) {
-                return@withContext Result.failure(IllegalStateException(probe.error))
+            if (!outcome.ok) {
+                return@withContext Result.failure(IllegalStateException(outcome.error))
             }
-            val textTracks = probe.textTracks
-            if (textTracks.isEmpty()) {
-                val kinds = probe.tracks.joinToString("、") { "${it.language.ifBlank { "?" }}(${it.kindLabel})" }
-                return@withContext Result.failure(
-                    IllegalStateException(
-                        "这是 MKV，字幕轨都是图形字幕（$kinds），提取不出文字 —— " +
-                            "AI 优化只支持文本字幕",
-                    ),
-                )
+            cacheDir.mkdirs()
+            val out = File(cacheDir, "embedded-${session.fid.ifBlank { "video" }}.vtt")
+            runCatching { out.writeText(outcome.vtt) }.getOrElse {
+                return@withContext Result.failure(IllegalStateException("写不了提取结果"))
             }
-            return@withContext Result.failure(
-                IllegalStateException(
-                    "这是 MKV，找到 ${textTracks.size} 条文本字幕轨" +
-                        "（${textTracks.joinToString("、") { it.language.ifBlank { "?" } }}），" +
-                        "MKV 文本提取还在开发中",
+            /* 复用 MP4 的结果结构，上层不用区分容器 */
+            return@withContext Result.success(
+                out.absolutePath to Mp4SubtitleExtractor.Outcome(
+                    ok = true,
+                    cueCount = outcome.cueCount,
                 ),
             )
         }

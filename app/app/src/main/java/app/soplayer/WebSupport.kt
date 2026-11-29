@@ -234,8 +234,35 @@ class WebSupport(
                     }
                 }
         }.getOrElse { e ->
-            err(e)
+            /*
+             * 网络异常原样抛给页面会很难看：`UnknownHostException:
+             * Unable to resolve host "api.github.com"` 一整行糊进「检查更新」
+             * 那一行，能把布局撑烂，用户也读不懂。
+             *
+             * 翻成人话，并给可操作的下一步 —— 国内最常见的就是
+             * 代理/DNS 没有兜住 api.github.com。
+             */
+            JSONObject().apply {
+                put("ok", false)
+                put("current", "")
+                put("error", friendlyNetError(e))
+            }.toString()
         }.toString()
+    }
+
+    /** 网络异常 → 用户能读懂的一句话（附带该查什么）。 */
+    private fun friendlyNetError(e: Throwable): String {
+        val name = e.javaClass.simpleName
+        val msg = e.message.orEmpty()
+        return when {
+            name.contains("UnknownHost") || msg.contains("Unable to resolve host") ->
+                "解析不到 api.github.com，检查网络或代理"
+            name.contains("SocketTimeout") || msg.contains("timed out") ->
+                "连接超时，网络可能不通"
+            name.contains("SSL") || name.contains("Cert") ->
+                "HTTPS 证书校验失败"
+            else -> "检查失败：" + msg.take(40).ifBlank { name }
+        }
     }
 
     /**

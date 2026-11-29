@@ -315,7 +315,13 @@
       fillVersion(ver);
 
       if (!d.ok) {
-        stateEl.textContent = d.error || '检查失败';
+        /*
+         * 文案已由原生翻成人话；这里再保一层：原文挂 title，
+         * 想深究可以长按看，但布局只占一行。
+         */
+        var msg = d.error || '检查失败';
+        stateEl.textContent = msg;
+        stateEl.setAttribute('title', msg);
         return;
       }
       if (!d.hasRelease) {

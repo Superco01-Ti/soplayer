@@ -435,6 +435,23 @@
 
   /* ---------- 打赏 / 检查更新 ---------- */
   .row-tap { cursor: pointer; }
+
+  /*
+   * 右侧状态值必须能收缩 + 省略。
+   *
+   * 踩过：检查更新把 `UnknownHostException: Unable to resolve host ...`
+   * 整行塞进 .value，而它既不换行也不省略，直接把左侧「检查更新」
+   * 挤成一个字一行（Master 截图里那个竖排）。
+   * 这里限死宽度、单行省略，异常再长也只占一行。
+   */
+  .row-tap .value {
+    min-width: 0;
+    max-width: 58%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: right;
+  }
   .row-tap:active { background: var(--surface-2, rgba(0,0,0,.03)); }
 
   .tip-sheet {

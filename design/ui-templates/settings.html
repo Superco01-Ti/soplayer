@@ -433,6 +433,46 @@
   }
   .ai-models-note.show { display: block; }
 
+  /* AI 字幕说明卡：交代能力与当前状态，入口本身在播放器里 */
+  .ai-sub-grp { padding-top: var(--sp-2); }
+  .ai-sub-card {
+    margin-top: 6px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    border: 1px solid var(--divider);
+  }
+  .ai-sub-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+  }
+  .ai-sub-name {
+    font-size: var(--fs-label);
+    font-weight: 600;
+    color: var(--text);
+  }
+  .ai-sub-state {
+    flex-shrink: 0;
+    font-size: var(--fs-caption);
+    color: var(--text-dim);
+  }
+  .ai-sub-state.on { color: var(--success); }
+  .ai-sub-desc {
+    margin: 8px 0 0;
+    font-size: var(--fs-caption);
+    line-height: var(--lh-normal);
+    color: var(--text-dim);
+  }
+  .ai-sub-note {
+    margin: 6px 0 0;
+    font-size: var(--fs-caption);
+    line-height: var(--lh-normal);
+    color: var(--text-dim);
+    opacity: 0.85;
+  }
+
   /* Reasoning effort 双模式切换 */
   .seg-row {
     display: grid;
@@ -818,6 +858,29 @@
         <div class="hint-box">测试会发一条极小请求，仅消耗少量 token</div>
         <div class="fb-banner fb-ai-save">AI 配置已保存，识别与字幕任务将使用新配置。</div>
         <div class="fb-banner fb-ai-test">测试通过 · HTTP 200 · 模型 deepseek-chat 响应耗时 412 ms</div>
+
+        <!--
+          AI 字幕：能力说明 + 当前可用状态。
+          入口本体在播放器的字幕菜单里（看剧时发现字幕机翻，就在那儿点），
+          这里只负责让用户知道有这个能力、以及现在能不能用。
+        -->
+        <div class="field-grp ai-sub-grp">
+          <div class="field-lbl">AI 字幕</div>
+          <div class="ai-sub-card">
+            <div class="ai-sub-head">
+              <span class="ai-sub-name">字幕优化</span>
+              <span class="ai-sub-state" data-slot="ai-sub-state">待配置</span>
+            </div>
+            <p class="ai-sub-desc">
+              在播放器的字幕菜单里点「AI 优化字幕」，逐条改写已有字幕：
+              去掉机翻腔、删掉非人声的音效行、人物译名前后统一，
+              按片子基调决定该雅还是该俗。原文保留，可随时切回对照。
+            </p>
+            <p class="ai-sub-note">
+              只处理外挂字幕（同目录的 .srt / .ass）。时间轴不动，只改文字。
+            </p>
+          </div>
+        </div>
       </div>
     </div>
 

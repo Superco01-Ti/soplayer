@@ -200,6 +200,25 @@
     }
   }
 
+  /*
+   * AI 字幕状态。
+   *
+   * 只报「现在能不能用」——入口在播放器的字幕菜单里，这里说清状态就够。
+   * 三种说法要能区分开，否则用户不知道该补哪一项：
+   *   待配置   → 连地址/Key 都没有
+   *   待选模型 → Key 有了但没选模型（补全请求发不出去）
+   *   可用     → 三项齐了
+   */
+  (function () {
+    var el = document.querySelector('[data-slot="ai-sub-state"]');
+    if (!el) return;
+    var ok = !!(aiCfg && aiCfg.ok);
+    var ready = ok && aiCfg.isReady;
+    var hasKey = ok && aiCfg.hasKey;
+    el.textContent = ready ? '可用' : (hasKey ? '待选模型' : '待配置');
+    el.classList.toggle('on', !!ready);
+  })();
+
   /* 「保存」 */
   var aiSaveBtn = B.q('.cfg-sub-btn[for="ai-save"]');
   if (aiSaveBtn) {

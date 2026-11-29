@@ -17,12 +17,22 @@
 
   var root = document.documentElement;
 
+  /*
+   * 本页承担两条完全不同的流程：
+   *   · 连夸克网盘（state 缺省 / connect / testing）
+   *   · 添加存储源 WebDAV / SMB（state=webdav / smb）
+   * 后者是「加一个新的源」，跟「有没有登录过夸克」无关 ——
+   * 已经登录过夸克时若照样弹「连接成功」，用户点添加就永远进不了表单。
+   */
+  var pageState = (B.query().get('state') || '').toLowerCase();
+  var isAddSource = pageState === 'webdav' || pageState === 'smb';
+
   function account() {
     try { return JSON.parse(AndroidBridge.account()); } catch (e) { return null; }
   }
 
-  /* 已有登录态时不该停在「连接」页，直接表明已连接 */
-  var acc = account();
+  /* 已有登录态时不该停在「连接」页，直接表明已连接（仅限连夸克那条流程） */
+  var acc = isAddSource ? null : account();
   if (acc && acc.ok && acc.loggedIn) {
     var doneView = B.q('.view-done');
     var who = B.q('.view-done .s');
@@ -84,13 +94,15 @@
    * 立刻推一份账号快照，这里收到就切「连接成功」。
    */
   window.__onLoginResult = function (json) {
+    if (isAddSource) return;
     var a;
     try { a = JSON.parse(json); } catch (e) { return; }
     if (a && a.ok && a.loggedIn) showDone(a);
   };
 
-  /* 兜底：进页面时若已是登录态，直接显示成功 */
+  /* 兜底：进页面时若已是登录态，直接显示成功（添加存储源不适用，见文件头） */
   (function () {
+    if (isAddSource) return;
     var a = account();
     if (a && a.ok && a.loggedIn) showDone(a);
   })();

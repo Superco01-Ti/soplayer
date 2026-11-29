@@ -2198,8 +2198,14 @@ fun VlcPlayerScreen(
                             if (id >= 1) {
                                 // 外挂
                                 val idx = id - 1
-                                subtitleIndex =
-                                    if (idx in session.subtitles.indices) idx else -1
+                                /*
+                                 * 边界要用 **allSubs**，不能用 session.subtitles。
+                                 *
+                                 * AI 优化产物的下标正好等于 session.subtitles.size，
+                                 * 拿旧边界判断会判定越界、把它设成 -1（= 关闭）——
+                                 * 表现就是「AI 优化后」在列表里点不动。
+                                 */
+                                subtitleIndex = if (idx in allSubs.indices) idx else -1
                                 // 关掉内嵌，避免重影
                                 if (embeddedSubId >= 0) {
                                     player?.setSpuTrack(-1)

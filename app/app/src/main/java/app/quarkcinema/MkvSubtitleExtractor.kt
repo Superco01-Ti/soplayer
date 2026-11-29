@@ -270,15 +270,32 @@ object MkvSubtitleExtractor {
         val target = textTracks.firstOrNull { it.number == wantTrackNumber } ?: textTracks.first()
         onStage?.invoke("定位字幕轨 " + target.language.ifBlank { "?" } + " …")
 
-        /* ---- 2. 尾部找 Cues（给出各 Cluster 的文件位置）---- */
-        val clusterPositions = readCues(reader, segment, tailBytes, fileSizeHint, head)
-        if (clusterPositions.isEmpty()) {
+        /* ---- 2. Cues：给出各 Cluster 的位置，可能还带 Block 的相对偏移 ---- */
+        val cueIndexes = readCues(reader, segment, tailBytes, fileSizeHint, head)
+        if (cueIndexes.isEmpty()) {
             return Outcome(
                 ok = false,
                 track = target,
                 error = "这个 MKV 没有 Cues 索引，无法定位字幕块",
             )
         }
+        /*
+         * 有 CueRelativePosition 的索引指向**具体的 Block**，只读那一小段就够 ——
+         * 这是唯一能把「为了字幕读完整部片」变成「只读几十 KB」的机会。
+         * 没有就退回整段读（Cues 只索引视频关键帧时是常态）。
+         */
+        val precise = cueIndexes.filter { it.track == target.number && it.relPos >= 0 }
+        android.util.Log.i(
+            "MkvSubtitle",
+            "Cues 索引 " + cueIndexes.size + " 条，字幕轨 " + target.number +
+                " 精确索引 " + precise.size + " 条 -> " +
+                (if (precise.isNotEmpty()) "精准读" else "整段读"),
+        )
+        if (precise.isNotEmpty()) {
+            return extractByRelativePositions(reader, segment, precise, target)
+        }
+
+        val clusterPositions = cueIndexes.map { segment.bodyStart + it.clusterPos }
 
         /* ---- 3. 并发捞各 Cluster 里这条轨的字幕 Block ---- */
         /*
@@ -393,6 +410,53 @@ object MkvSubtitleExtractor {
         return out
     }
 
+    /**
+     * 按 `CueRelativePosition` 精准取字幕 —— 只读每条字幕所在的几十字节。
+     *
+     * 这是最快的路径：不用把 Cluster 整段拖下来。范围给了一定的前后余量，
+     * 因为 Block 的确切起点依赖于 Cluster 头的长度，读宽一点再让
+     * [collectCues] 自己扫，比算死一个偏移稳。
+     */
+    private suspend fun extractByRelativePositions(
+        reader: Reader,
+        segment: Segment,
+        indexes: List<CueIndex>,
+        target: Track,
+    ): Outcome {
+        val lines = java.util.Collections.synchronizedList(
+            mutableListOf<Triple<Long, Long, String>>(),
+        )
+        val gate = kotlinx.coroutines.sync.Semaphore(8)
+        val done = java.util.concurrent.atomic.AtomicInteger(0)
+        kotlinx.coroutines.coroutineScope {
+            indexes.forEach { idx ->
+                launch(kotlinx.coroutines.Dispatchers.IO) {
+                    gate.withPermit {
+                        val clusterAt = segment.bodyStart + idx.clusterPos
+                        /* Block 就在 relPos 附近，前后各留一点余量 */
+                        val from = (clusterAt + idx.relPos - 64).coerceAtLeast(0)
+                        val to = from + 4096
+                        val buf = runCatching { reader.read(from, to) }.getOrNull()
+                        if (buf != null) {
+                            collectCues(buf, target.number) { s0, e0, t0 ->
+                                lines.add(Triple(s0, e0, t0))
+                            }
+                        }
+                        done.incrementAndGet()
+                    }
+                }
+            }
+        }
+        if (lines.isEmpty()) {
+            return Outcome(ok = false, track = target, error = "精准索引读不到字幕内容")
+        }
+        val sb = StringBuilder("WEBVTT\n\n")
+        lines.sortedBy { it.first }.forEach { (s0, e0, t0) ->
+            sb.append(msToVtt(s0)).append(" --> ").append(msToVtt(e0)).append('\n').append(t0).append("\n\n")
+        }
+        return Outcome(ok = true, vtt = sb.toString(), track = target, cueCount = lines.size)
+    }
+
     /** Segment 元素：body 起点（CueClusterPosition 就是相对它的偏移）。 */
     private data class Segment(val bodyStart: Int)
 
@@ -431,30 +495,26 @@ object MkvSubtitleExtractor {
         tailBytes: Int,
         fileSizeHint: Long,
         head: ByteArray,
-    ): List<Long> {
-        val out = mutableListOf<Long>()
-
+    ): List<CueIndex> {
         /* ---- 路线 1：SeekHead（正路） ---- */
         val cuesRel = findCuesViaSeekHead(head, segment.bodyStart)
         if (cuesRel != null) {
             val at = segment.bodyStart + cuesRel
             val buf = runCatching { reader.read(at.toLong(), at + 4L * 1024 * 1024) }.getOrElse { ByteArray(0) }
             if (buf.isNotEmpty()) {
-                parseWholeElement(buf, ID_CUES) { body, end ->
-                    parseCues(buf, body, end) { rel -> out.add(segment.bodyStart + rel) }
-                }
+                val found = mutableListOf<CueIndex>()
+                parseWholeElement(buf, ID_CUES) { body, end -> found.addAll(parseCues(buf, body, end)) }
+                if (found.isNotEmpty()) return found
             }
-            if (out.isNotEmpty()) return out
         }
 
         /* ---- 路线 2：尾部兜底（只在能对齐到顶层元素时有效） ---- */
-        if (fileSizeHint <= 0) return out
+        if (fileSizeHint <= 0) return emptyList()
         val tailFrom = (fileSizeHint - tailBytes).coerceAtLeast(0)
-        val tail = runCatching { reader.read(tailFrom, fileSizeHint - 1) }.getOrElse { return out }
-        parseWholeElement(tail, ID_CUES) { body, end ->
-            parseCues(tail, body, end) { rel -> out.add(segment.bodyStart + rel) }
-        }
-        return out
+        val tail = runCatching { reader.read(tailFrom, fileSizeHint - 1) }.getOrElse { return emptyList() }
+        val tailFound = mutableListOf<CueIndex>()
+        parseWholeElement(tail, ID_CUES) { body, end -> tailFound.addAll(parseCues(tail, body, end)) }
+        return tailFound
     }
 
     /** 在缓冲区里逐个顶层元素找指定 ID，命中就回调它的 (bodyStart, bodyEnd)。 */
@@ -546,12 +606,27 @@ object MkvSubtitleExtractor {
     private const val ID_BLOCK_GROUP = 0xA0L
     private const val ID_BLOCK = 0xA1L
 
-    /** Cues → 每个 CuePoint 的 cluster 相对位置。 */
-    private fun parseCues(buf: ByteArray, from: Int, to: Int, onClusterPos: (Long) -> Unit) {
+    /**
+     * Cues 里的一条索引点。
+     *
+     * @param track CueTrack（轨号）；0 = 没写
+     * @param clusterPos CueClusterPosition（相对 Segment body）
+     * @param relPos CueRelativePosition —— **Block 在 Cluster 内的偏移**。
+     *        有它就能只读那几十字节，不用把整个 Cluster 拖下来。
+     */
+    private data class CueIndex(
+        val track: Int,
+        val clusterPos: Long,
+        val relPos: Long,
+    )
+
+    /** Cues → 索引点列表。 */
+    private fun parseCues(buf: ByteArray, from: Int, to: Int): List<CueIndex> {
+        val out = mutableListOf<CueIndex>()
         var at = from
         while (at < to) {
-            val (id, idLen) = readElementId(buf, at) ?: return
-            val (len, lenLen) = readVint(buf, at + idLen) ?: return
+            val (id, idLen) = readElementId(buf, at) ?: return out
+            val (len, lenLen) = readVint(buf, at + idLen) ?: return out
             val bodyAt = at + idLen + lenLen
             val bodyEnd = if (len < 0) to else (bodyAt + len).coerceAtMost(to.toLong()).toInt()
             if (id == ID_CUE_POINT) {
@@ -562,32 +637,37 @@ object MkvSubtitleExtractor {
                     val ibodyAt = inner + iidLen + ilenLen
                     val ibodyEnd = if (ilen < 0) bodyEnd else (ibodyAt + ilen).coerceAtMost(bodyEnd.toLong()).toInt()
                     if (iid == ID_CUE_TRACK_POSITIONS) {
+                        var track = 0
+                        var clusterPos = -1L
+                        var relPos = -1L
                         var deep = ibodyAt
                         while (deep < ibodyEnd) {
                             val (did, didLen) = readElementId(buf, deep) ?: break
                             val (dlen, dlenLen) = readVint(buf, deep + didLen) ?: break
                             val dbodyAt = deep + didLen + dlenLen
                             val dbodyEnd = if (dlen < 0) ibodyEnd else (dbodyAt + dlen).coerceAtMost(ibodyEnd.toLong()).toInt()
-                            if (did == ID_CUE_CLUSTER_POSITION) {
-                                var v = 0L
-                                for (k in dbodyAt until dbodyEnd) {
-                                    if (k >= buf.size) break
-                                    v = (v shl 8) or (buf[k].toLong() and 0xFF)
-                                }
-                                onClusterPos(v)
+                            when (did) {
+                                ID_CUE_CLUSTER_POSITION -> clusterPos = readUnsigned(buf, dbodyAt, dbodyEnd)
+                                ID_CUE_TRACK -> track = readUnsigned(buf, dbodyAt, dbodyEnd).toInt()
+                                ID_CUE_RELATIVE_POSITION -> relPos = readUnsigned(buf, dbodyAt, dbodyEnd)
                             }
                             if (dbodyEnd <= deep) break
                             deep = dbodyEnd
                         }
+                        if (clusterPos >= 0) out.add(CueIndex(track, clusterPos, relPos))
                     }
                     if (ibodyEnd <= inner) break
                     inner = ibodyEnd
                 }
             }
-            if (bodyEnd <= at) return
+            if (bodyEnd <= at) return out
             at = bodyEnd
         }
+        return out
     }
+
+    private const val ID_CUE_TRACK = 0xF7L
+    private const val ID_CUE_RELATIVE_POSITION = 0xF0L
 
     /**
      * 从一个 Cluster 的字节里捞出目标轨的字幕。

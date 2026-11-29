@@ -154,6 +154,58 @@ class MkvSubtitleExtractorTest {
         /* 这条测试保证：SeekHead 路径不会抛异常，且文本轨能识别出来 */
     }
 
+
+    /* ---------------------------------------------------------- Cluster 遍历 */
+
+    @Test
+    fun `Cluster 内部的 Block 能被读到`() {
+        /*
+         * 真机 bug 回归：Cues 找到了、Cluster 也读回来了，但一条字幕都没捞到。
+         *
+         * 原因是从 Cluster **起点**开始遍历元素时，第一个元素就是 Cluster 本身，
+         * 循环把 at 直接跳到 Cluster 末尾 —— 里面的 Timecode 和 Block
+         * 一个都遍历不到。这里用「Cluster 头 + Timecode + SimpleBlock」
+         * 构造一个最小块，断言能取出文本。
+         */
+        val clusterTime = 1000L
+        val timecode = elem(id(0xE7), byteArrayOf(0x03, 0xE8.toByte()))   // 1000ms
+        /* SimpleBlock: 轨号(1 字节 vint=0x82 → 2) + 相对时间(0) + flags(0) + 文本 */
+        val payload = "你好".toByteArray(Charsets.UTF_8)
+        val blockBody = cat(
+            byteArrayOf(0x82.toByte()),          // 轨号 2
+            byteArrayOf(0x00, 0x01.toByte(), 0x00), // 相对时间 1ms + flags
+            payload,
+        )
+        val simpleBlock = elem(id(0xA3), blockBody)
+        val clusterBody = cat(timecode, simpleBlock)
+        val cluster = elem(id(0x1F, 0x43, 0xB6, 0x75), clusterBody)
+
+        val out = mutableListOf<Triple<Long, Long, String>>()
+        MkvSubtitleExtractor.collectCues(cluster, 2) { start, end, text ->
+            out.add(Triple(start, end, text))
+        }
+
+        assertEquals("应该取出 1 条字幕", 1, out.size)
+        assertEquals("你好", out[0].third)
+        /* 时间 = Cluster Timecode + Block 相对时间 */
+        assertEquals(clusterTime + 1, out[0].first)
+    }
+
+    @Test
+    fun `别的轨号不会被误收`() {
+        val timecode = elem(id(0xE7), byteArrayOf(0x00, 0x00))
+        val blockBody = cat(
+            byteArrayOf(0x83.toByte()),          // 轨号 3
+            byteArrayOf(0x00, 0x00, 0x00),
+            "不该被收".toByteArray(Charsets.UTF_8),
+        )
+        val cluster = elem(id(0x1F, 0x43, 0xB6, 0x75), cat(timecode, elem(id(0xA3), blockBody)))
+
+        val out = mutableListOf<Triple<Long, Long, String>>()
+        MkvSubtitleExtractor.collectCues(cluster, 2) { s0, e0, t0 -> out.add(Triple(s0, e0, t0)) }
+        assertEquals(0, out.size)
+    }
+
     /* ---------------------------------------------------------- 文本清洗 */
 
     @Test

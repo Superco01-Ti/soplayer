@@ -322,7 +322,21 @@ object MkvSubtitleExtractor {
             }
         }
         if (lines.isEmpty()) {
-            return Outcome(ok = false, track = target, error = "没读到这条轨的字幕内容")
+            /*
+             * 空结果要说清楚为什么，别只留一句「没读到」。
+             *
+             * 常见原因：这条「字幕轨」其实是图形字幕（PGS）被误判成文本、
+             * 或 Block 的轨号与 Tracks 里声明的不一致、或字幕数据被
+             * ContentEncoding 压缩过。把已知信息都带上，用户一看就知道往哪查。
+             */
+            val sample = sorted.take(3).joinToString(",") { it.toString() }
+            return Outcome(
+                ok = false,
+                track = target,
+                error = "没读到这条轨的字幕内容（轨号=${target.number}，" +
+                    "编码=${target.codecId}，扫了 ${sorted.size} 个块，" +
+                    "前几个位置=$sample）",
+            )
         }
         onStage?.invoke("提取完成，共 " + lines.size + " 条")
 
@@ -536,14 +550,31 @@ object MkvSubtitleExtractor {
      *
      * Block 的时间 = Cluster 的 Timecode + Block 自带的相对 timecode（毫秒）。
      */
-    private fun collectCues(
+    internal fun collectCues(
         buf: ByteArray,
         trackNumber: Int,
+        /** 顺手记录这次扫到的所有轨号 —— 提取为空时用来诊断 */
+        seenTracks: MutableSet<Int>? = null,
         onCue: (startMs: Long, endMs: Long, text: String) -> Unit,
     ) {
         var clusterTime = 0L
-        var pending = mutableListOf<Triple<Long, String, String?>>()  // (startMs, text, styleHint)
+        /*
+         * ## 必须先剥掉 Cluster 的头
+         *
+         * 传进来的块是从 **Cluster 元素起点** 开始的（CueClusterPosition 就是
+         * 指向 Cluster 的 ID）。如果从 0 开始遍历，第一个元素就是 Cluster 本身，
+         * 循环会把 `at` 直接跳到 Cluster 的**末尾** —— 里面的 Timecode 和
+         * Block 一个都遍历不到，结果就是「没读到这条轨的字幕内容」。
+         *
+         * 真机上就是这么栽的：Cues 找到了、块也读回来了，就是捞不出字。
+         */
         var at = 0
+        run {
+            val (firstId, firstIdLen) = readElementId(buf, 0) ?: return
+            if (firstId != ID_CLUSTER) return
+            val (len, lenLen) = readVint(buf, firstIdLen) ?: return
+            at = firstIdLen + lenLen
+        }
         while (at < buf.size) {
             val (id, idLen) = readElementId(buf, at) ?: return
             val (len, lenLen) = readVint(buf, at + idLen) ?: return

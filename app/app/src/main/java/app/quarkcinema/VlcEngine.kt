@@ -237,6 +237,14 @@ object VlcEngine {
 data class VlcPlayRequest(
     /** 媒体直链。 */
     val url: String,
+    /**
+     * 已打开的文件描述符（本机 media 的 content:// 用）。
+     *
+     * 非空时优先用它建 Media —— LibVLC 对 content URI 无能为力，
+     * 而 `/proc/self/fd/N` 路径实测也打不开，只有 fd 构造能读到。
+     * 调用方负责在播放期间保持它打开。
+     */
+    val fileDescriptor: java.io.FileDescriptor? = null,
     /** 要带的 HTTP 头（cookie / UA / referer）。 */
     val headers: Map<String, String>,
     /** 外挂字幕（本地 file:// 路径 + 显示名）。 */
@@ -319,7 +327,14 @@ object VlcMediaFactory {
         libVlc: LibVLC,
         request: VlcPlayRequest,
     ): Media {
-        val media = Media(libVlc, Uri.parse(request.url))
+        /*
+         * 有 FileDescriptor 就走 fd 构造：LibVLC 自己处理描述符，
+         * 不需要 /proc/self/fd 路径（实测那条路在本机 media 上打不开）。
+         * 本机音视频（MediaStore 的 content://）走的就是这条。
+         */
+        val media = request.fileDescriptor?.let { fd ->
+            Media(libVlc, fd)
+        } ?: Media(libVlc, Uri.parse(request.url))
 
         // ---------------------------------------------------------- 基本参数
         media.addOption(":network-caching=$NETWORK_CACHING_MS")

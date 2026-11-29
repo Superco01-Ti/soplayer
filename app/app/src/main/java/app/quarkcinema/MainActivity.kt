@@ -332,6 +332,21 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
     var transientError by remember { mutableStateOf<String?>(null) }
 
     /*
+     * 本机音视频的读媒体权限。
+     *
+     * 授权结果要能传回页面（页面据此重拉列表），所以用版本号驱动
+     * WebUiHost 里的 LaunchedEffect 推 window.__onLocalMediaPermission。
+     */
+    var localMediaVersion by remember { mutableIntStateOf(0) }
+    var localMediaGranted by remember { mutableStateOf(false) }
+    val localMediaPermLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        localMediaGranted = grants.values.any { it }
+        localMediaVersion += 1
+    }
+
+    /*
      * 播放缓存占用。
      *
      * 进入首页时量一次、清理后再量一次。不做定时刷新 ——
@@ -1180,6 +1195,12 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     },
                     onOnlineHistory = { webData.onlineHistory() },
                     onOpenOnlineDetail = { workId -> viewModel.goOnlineDetail(workId) },
+                    onRequestLocalMediaPermission = {
+                        localMediaPermLauncher.launch(LocalMedia.requiredPermissions())
+                    },
+                    onPlayLocal = { uri, name -> viewModel.requestExternalPlay(uri, name) },
+                    localMediaVersion = localMediaVersion,
+                    localMediaGranted = localMediaGranted,
                     onOnlineWorkDetail = { workId, deliver ->
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                             try { deliver(webData.onlineWorkDetail(workId)) }

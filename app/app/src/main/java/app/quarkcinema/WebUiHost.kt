@@ -68,6 +68,14 @@ fun WebUiHost(
     onOnlineWorkDetail: (String, (String) -> Unit) -> Unit = { _, deliver -> deliver("{}") },
     /** 从历史页进入在线作品详情（同步原生 screen，返回语义正确）。 */
     onOpenOnlineDetail: (String) -> Unit = {},
+    /** 请求系统读媒体权限（必须由 Activity 层发起，拿得到 launcher）。 */
+    onRequestLocalMediaPermission: () -> Unit = {},
+    /** 播放本机某条媒体：uri + 显示名。 */
+    onPlayLocal: (String, String) -> Unit = { _, _ -> },
+    /** 读媒体权限结果序号：变化即通知页面重拉本机列表。 */
+    localMediaVersion: Int = 0,
+    /** 该次请求是否已授权。 */
+    localMediaGranted: Boolean = false,
     onSaveFolders: (fid: String, deliver: (String) -> Unit) -> Unit =
         { _, deliver -> deliver("{}") },
     onLoadSeason: (tmdbId: Int, season: Int, deliver: (String) -> Unit) -> Unit =
@@ -320,6 +328,20 @@ fun WebUiHost(
         }
     }
 
+    /* 读媒体权限结果回来 → 通知页面（只在「本机媒体」页重拉自己，不重载） */
+    LaunchedEffect(localMediaVersion) {
+        if (localMediaVersion <= 0) return@LaunchedEffect
+        mainHandler.post {
+            val arg = if (localMediaGranted) "true" else "false"
+            allViews().forEach { view ->
+                view.evaluateJavascript(
+                    "window.__onLocalMediaPermission && window.__onLocalMediaPermission($arg);",
+                    null,
+                )
+            }
+        }
+    }
+
     /*
      * 每个 WebView 一个 bridge 实例：闭包捕获自己的 wv，
      * 异步 push 结果只回推给发起它的那页，不会串台到别的 tab。
@@ -512,6 +534,9 @@ fun WebUiHost(
                 onClaimOtherRequest(fid, id, title, mt) { json -> deliver(json) }
             },
             onOtherMedia = { data?.otherMedia() ?: "{}" },
+            onLocalMedia = { data?.localMedia() ?: "{}" },
+            onRequestLocalMediaPermission = onRequestLocalMediaPermission,
+            onPlayLocal = { uri, name -> onPlayLocal(uri, name) },
         )
     }
 
@@ -671,6 +696,7 @@ private object BridgeAssets {
         "share-files.html" to "pages/share-files.js",
         "online-history.html" to "pages/online-history.js",
         "online-detail.html" to "pages/online-detail.js",
+        "local-media.html" to "pages/local-media.js",
     )
 
     /**
@@ -855,6 +881,12 @@ class WebBridge(
         { _, _, _, _, deliver -> deliver("{}") },
     /** 「其他视频」列表：同步返回 JSON。 */
     private val onOtherMedia: () -> String = { "{}" },
+    /** 本机音视频列表：同步返回 JSON（未授权时带 needPermission）。 */
+    private val onLocalMedia: () -> String = { "{}" },
+    /** 请求系统读媒体权限（弹系统授权框）。 */
+    private val onRequestLocalMediaPermission: () -> Unit = {},
+    /** 播放本机某条媒体（uri, 显示名）。 */
+    private val onPlayLocal: (String, String) -> Unit = { _, _ -> },
 ) {
     @Volatile
     var depth: Int = 0
@@ -966,6 +998,17 @@ class WebBridge(
 
     @JavascriptInterface
     fun openOnlineDetail(workId: String) = onOpenOnlineDetail(workId)
+
+    /* ============ 本机音视频 ============ */
+
+    @JavascriptInterface
+    fun localMedia(): String = onLocalMedia()
+
+    @JavascriptInterface
+    fun requestLocalMediaPermission() = onRequestLocalMediaPermission()
+
+    @JavascriptInterface
+    fun playLocal(uri: String, name: String) = onPlayLocal(uri, name)
 
     /**
      * 页面重建后取回当前搜索状态（不重发请求）。

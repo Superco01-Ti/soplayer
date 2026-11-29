@@ -165,6 +165,41 @@ fun VlcPlayerScreen(
      */
     val proxyHeaders = if (session.directPlay) emptyMap() else buildVlcHeaders(session)
 
+    /*
+     * content:// → FileDescriptor。
+     *
+     * LibVLC 读不了 Android 的 content URI —— 本机媒体（MediaStore）给的
+     * 正是 content://，直接传会「起播即出错」（实测日志：起播后 4 秒
+     * `播放出错`）。
+     *
+     * 两条路试过：`/proc/self/fd/N` 路径**打不开**；libVLC 的
+     * `Media(libVLC, FileDescriptor)` 构造可以 —— 交给它自己处理描述符。
+     *
+     * fd 必须在本页存活期间一直开着，所以挂在 remember 上、
+     * 由 DisposableEffect 在离开时关闭。
+     */
+    val contentFd = remember(session.mediaUrl) {
+        if (session.mediaUrl.startsWith("content://")) {
+            runCatching {
+                context.contentResolver.openFileDescriptor(
+                    android.net.Uri.parse(session.mediaUrl), "r",
+                )
+            }.getOrNull()
+        } else {
+            null
+        }
+    }
+    DisposableEffect(contentFd) {
+        onDispose { runCatching { contentFd?.close() } }
+    }
+    /**
+     * 兜底地址：真正生效的是 [contentFd]（见 VlcPlayRequest.fileDescriptor），
+     * 这里只在拿不到 fd 时留一个可读的标识，别再传回 content:// 让 VLC 干瞪眼。
+     */
+    val playableUrl = contentFd?.let {
+        "/proc/self/fd/${it.fd}"
+    } ?: session.mediaUrl
+
     val proxy: MediaProxy? = remember(session.mediaUrl) {
         if (session.isHls && session.mediaUrl.contains(".m3u8", true)) {
             /*
@@ -1385,7 +1420,8 @@ fun VlcPlayerScreen(
              * 夸克走本地代理，cookie 由代理补上 —— 绕开 VLC 3.x
              * 传不出长 header 的限制。
              */
-            url = proxy?.localUrl ?: session.mediaUrl,
+            url = proxy?.localUrl ?: playableUrl,
+            fileDescriptor = contentFd?.fileDescriptor,
             headers = session.directHeaders,   // 直连源自带的 header（如 WebDAV Basic Auth）
             /*
              * **不把字幕交给 VLC。**
@@ -1450,6 +1486,7 @@ fun VlcPlayerScreen(
         android.util.Log.i(
             "VlcPlayer",
             "已起播 直连=${session.directPlay} 代理=${proxy?.localUrl ?: "无"} " +
+                "实传=${(proxy?.localUrl ?: playableUrl).take(80)} " +
                 "上游=${session.mediaUrl.replace(Regex("//[^/@]+@"), "//***@").take(80)}",
         )
     }

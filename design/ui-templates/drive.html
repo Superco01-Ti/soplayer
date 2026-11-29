@@ -189,6 +189,11 @@
   [data-theme="warm"] .mark.quark,
   [data-theme="violet"] .mark.quark { color: #2C5CC4; }
   .mark.nas { background: var(--surface-high); color: var(--accent); }
+  /* 本机媒体：用成功色区分「就在这台设备上」，与网盘/自建源拉开 */
+  .mark.phone {
+    background: color-mix(in srgb, var(--success) 14%, var(--surface));
+    color: var(--success);
+  }
   .source .body { flex: 1; min-width: 0; }
   .source .name {
     font-size: var(--fs-label);
@@ -570,6 +575,20 @@
             <div class="addr">SMB · 10.0.0.22/media</div>
           </div>
           <span class="state off"><span class="dot"></span>未连接</span>
+          <svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+        </a>
+
+        <!-- 本机音视频：设备自带的媒体库，不占网盘配额 -->
+        <a class="source" href="local-media.html">
+          <div class="mark phone">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10.5 18.5h3"/>
+            </svg>
+          </div>
+          <div class="body">
+            <div class="name">本机媒体</div>
+            <div class="addr">手机里的视频与音乐</div>
+          </div>
           <svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
         </a>
 

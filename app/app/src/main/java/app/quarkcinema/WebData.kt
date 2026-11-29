@@ -225,6 +225,40 @@ class WebData(
     }.getOrElse { err(it) }
 
     /**
+     * 本机音视频列表（MediaStore）。
+     *
+     * 未授权时返回 `needPermission: true` —— 页面据此显示「授权后才能列出」
+     * 并调 `AndroidBridge.requestLocalMediaPermission()` 弹系统授权框。
+     */
+    fun localMedia(): String = runCatching {
+        val ctx: android.content.Context = viewModel.getApplication()
+        if (!LocalMedia.hasPermission(ctx)) {
+            return@runCatching JSONObject().apply {
+                put("ok", true)
+                put("needPermission", true)
+                put("items", JSONArray())
+            }.toString()
+        }
+        val items = LocalMedia.list(ctx)
+        JSONObject().apply {
+            put("ok", true)
+            put("needPermission", false)
+            put("items", JSONArray().also { arr ->
+                items.forEach { m ->
+                    arr.put(JSONObject().apply {
+                        put("uri", m.uri)
+                        put("name", m.name)
+                        put("durationMs", m.durationMs)
+                        put("sizeBytes", m.sizeBytes)
+                        put("mime", m.mime)
+                        put("isVideo", m.isVideo)
+                    })
+                }
+            })
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
      * 「其他视频」里被用户降级过来的条目（[OtherMediaStore]）。
      *
      * 和 [others] 的区别：
@@ -233,8 +267,7 @@ class WebData(
      *
      * 用户能在「其他视频」里长按某条 → 认领成影视（见 CorrectService.claimFromOther）。
      */
-    fun otherMedia(): String = runCatching {
-        val scrape = viewModel.scrape
+    fun otherMedia(): String = runCatching {        val scrape = viewModel.scrape
         val store = scrape.otherMedia
         if (!store.hasPersistedFile() && !scrape.driveIndex.isEmpty()) {
             LibraryScanner.rebuildOtherFromIndex(

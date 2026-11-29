@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="indigo">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="dsh-design" content="app">
+<title>本机媒体 · SoPlayer</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+  /*
+   * 本机音视频列表。
+   *
+   * 首次进入没有读媒体权限 → 显示授权引导（一个明确的「授权访问」按钮），
+   * 授权回来由原生推 window.__onLocalMediaPermission(true) 再重拉列表。
+   * 不做「静默扫描后空列表」——那会让用户以为手机里没视频。
+   */
+  .page-head { position: relative; padding-top: 48px; min-height: 106px; }
+  .page-head h1 { font-size: var(--fs-title-s); padding-left: 52px; }
+  /*
+   * 返回键：tokens 的 .hero-back 是给沉浸式海报页设计的（黑底白箭头），
+   * 放在浅底列表页上会成一个灰圆、对比度也差。本页换成 surface 底 + 主题字色。
+   */
+  .page-head .hero-back {
+    top: calc(env(safe-area-inset-top, 28px) + 8px) !important;
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .chips {
+    display: flex; gap: var(--sp-2); overflow-x: auto;
+    padding: 0 var(--gutter) var(--sp-3); flex-shrink: 0;
+  }
+  .chips::-webkit-scrollbar { display: none; }
+  .chip {
+    flex: 0 0 auto; padding: 8px 16px; border-radius: 999px;
+    border: 1px solid var(--divider); background: var(--surface);
+    color: var(--text-dim); font-size: var(--fs-caption);
+    font-weight: var(--fw-medium); text-decoration: none; white-space: nowrap;
+  }
+  .chip.on { background: var(--accent-solid); border-color: var(--accent-solid); color: #fff; }
+
+  .lm-list { padding: 0 var(--gutter) 120px; display: flex; flex-direction: column; gap: var(--sp-2); }
+
+  .lm-item {
+    display: flex; align-items: center; gap: var(--sp-3);
+    padding: var(--sp-3); border-radius: var(--radius-md);
+    background: var(--surface); box-shadow: var(--shadow-sm);
+    text-decoration: none; color: inherit;
+  }
+  .lm-item .ico {
+    flex: 0 0 40px; height: 40px; border-radius: var(--radius-sm);
+    display: flex; align-items: center; justify-content: center;
+    background: var(--surface-high); color: var(--accent);
+  }
+  .lm-item .ico.audio { color: var(--success); }
+  .lm-item .body { flex: 1; min-width: 0; }
+  .lm-item .nm {
+    font-size: var(--fs-label); font-weight: var(--fw-medium);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .lm-item .meta { font-size: var(--fs-caption); color: var(--text-dim); margin-top: 2px; }
+  .lm-item .play { flex-shrink: 0; color: var(--text-dim); }
+
+  /* 授权引导 */
+  .lm-perm {
+    margin: 0 var(--gutter); padding: var(--sp-6) var(--sp-4);
+    border-radius: var(--radius-md); background: var(--surface);
+    box-shadow: var(--shadow-sm); text-align: center;
+  }
+  .lm-perm .p-ico {
+    width: 64px; height: 64px; margin: 0 auto var(--sp-4);
+    border-radius: 50%; display: flex; align-items: center; justify-content: center;
+    background: var(--accent-soft); color: var(--accent);
+  }
+  .lm-perm .p-t { font-size: var(--fs-body); font-weight: var(--fw-semibold); margin-bottom: var(--sp-2); }
+  .lm-perm .p-d {
+    font-size: var(--fs-caption); color: var(--text-dim);
+    line-height: 1.7; margin-bottom: var(--sp-4); max-width: 280px; margin-inline: auto;
+  }
+  .lm-perm .p-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-height: 44px; padding: 0 24px; border-radius: 999px;
+    background: var(--accent-solid); color: #fff;
+    font-size: var(--fs-label); font-weight: var(--fw-semibold); text-decoration: none;
+    border: 0; cursor: pointer;
+  }
+  .lm-perm .p-note { margin-top: var(--sp-3); font-size: 10px; color: var(--text-dim); line-height: 1.6; }
+
+  /* 空态 */
+  .lm-empty { padding: 72px var(--gutter); text-align: center; color: var(--text-dim); }
+  .lm-empty .e-t { font-size: var(--fs-label); color: var(--text); margin-bottom: 6px; }
+  .lm-empty .e-d { font-size: var(--fs-caption); }
+
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="screen">
+
+  <div class="page-head">
+    <a class="hero-back" data-back href="drive.html" aria-label="返回存储源">
+      <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+    </a>
+    <h1>本机媒体</h1>
+  </div>
+
+  <div class="chips" data-slot="lm-chips" hidden>
+    <a class="chip on" href="#" data-kind="all">全部</a>
+    <a class="chip" href="#" data-kind="video">视频</a>
+    <a class="chip" href="#" data-kind="audio">音频</a>
+  </div>
+
+  <div class="scroll">
+    <!-- 首次使用：没权限，先引导授权 -->
+    <div class="lm-perm" data-slot="lm-perm">
+      <div class="p-ico">
+        <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m10 9 5 3-5 3z"/>
+        </svg>
+      </div>
+      <div class="p-t">允许访问本机音视频</div>
+      <div class="p-d">授权后即可在这里看到手机里的视频和音乐，点一下直接播放。文件不离开本机。</div>
+      <button class="p-btn" type="button" data-slot="lm-auth">授权访问</button>
+      <div class="p-note">只读取媒体文件列表，不修改、不上传。</div>
+    </div>
+
+    <div class="lm-list" data-slot="lm-list" hidden></div>
+
+    <div class="lm-empty" data-slot="lm-empty" hidden>
+      <div class="e-t">没找到音视频文件</div>
+      <div class="e-d">手机相册/音乐里还没有可播放的媒体</div>
+    </div>
+  </div>
+
+  <nav class="tabbar">
+    <a class="tab" href="index.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <span>搜索</span>
+    </a>
+    <a class="tab" href="home.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/>
+        <rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>
+      </svg>
+      <span>媒体库</span>
+    </a>
+    <a class="tab on" href="drive.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M6.5 18a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17 9.5a3.5 3.5 0 0 1 .5 6.96"/>
+      </svg>
+      <span>网盘</span>
+    </a>
+    <a class="tab" href="settings.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="3"/>
+        <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6 1.7 1.7 0 0 0 10 3.04V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09a1.7 1.7 0 0 0 1.56 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/>
+      </svg>
+      <span>设置</span>
+    </a>
+  </nav>
+</div>
+</body>
+</html>

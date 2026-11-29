@@ -243,7 +243,10 @@
         banner.textContent = '测试中…';
         banner.style.display = 'block';
       }
-      try { AndroidBridge.testAi(); } catch (e) {}
+      try {
+        var v = aiFormValues();
+        AndroidBridge.testAi(v[0], v[1], v[2], v[3]);
+      } catch (e) {}
     });
   }
 
@@ -306,6 +309,20 @@
     aiModelsNote.classList.toggle('show', !!text);
   }
 
+  /* 把表单当前值取出来：拉列表 / 测连通都吃它，不要求先保存 */
+  function aiFormValues() {
+    var prov = document.getElementById('ai-provider');
+    var url = document.getElementById('ai-url');
+    var key = document.getElementById('ai-key');
+    var mdl = document.getElementById('ai-model');
+    return [
+      prov ? prov.value : '',
+      url ? url.value.trim() : '',
+      key ? key.value.trim() : '',
+      mdl ? mdl.value.trim() : ''
+    ];
+  }
+
   /* 「拉取列表」按钮 */
   var aiFetchBtn = B.q('[data-action="ai-fetch-models"]');
   if (aiFetchBtn) {
@@ -314,8 +331,9 @@
       var old = aiFetchBtn.textContent;
       aiFetchBtn.textContent = '拉取中…';
       aiModelsNoteText('');
+      var v = aiFormValues();
       try {
-        AndroidBridge.listAiModels();
+        AndroidBridge.listAiModels(v[0], v[1], v[2], v[3]);
       } catch (e) {
         aiFetchBtn.textContent = old;
       }

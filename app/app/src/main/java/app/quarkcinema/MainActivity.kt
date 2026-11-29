@@ -1411,14 +1411,14 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                         }
                     },
                     /* ---- 全量适配：杂项能力 ---- */
-                    onTestAiRequest = { deliver ->
+                    onTestAiRequest = { provider, baseUrl, apiKey, model, deliver ->
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                            deliver(webSupport.testAiConfig())
+                            deliver(webSupport.testAiConfig(provider, baseUrl, apiKey, model))
                         }
                     },
-                    onAiModelsRequest = { deliver ->
+                    onAiModelsRequest = { provider, baseUrl, apiKey, model, deliver ->
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                            deliver(webSupport.listAiModels())
+                            deliver(webSupport.listAiModels(provider, baseUrl, apiKey, model))
                         }
                     },
                     onThumbnailRequest = { fid, deliver ->

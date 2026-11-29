@@ -102,9 +102,11 @@ fun WebUiHost(
 
     /* ---- 全量适配：杂项能力 ---- */
     /** 测试 AI 连通性：结果交给 deliver（页面 __onAiTest）。 */
-    onTestAiRequest: (deliver: (String) -> Unit) -> Unit = { deliver -> deliver("{}") },
+    onTestAiRequest: (String, String, String, String, (String) -> Unit) -> Unit =
+        { _, _, _, _, deliver -> deliver("{}") },
     /** 拉取模型列表：结果交给 deliver（页面 __onAiModels）。 */
-    onAiModelsRequest: (deliver: (String) -> Unit) -> Unit = { deliver -> deliver("{}") },
+    onAiModelsRequest: (String, String, String, String, (String) -> Unit) -> Unit =
+        { _, _, _, _, deliver -> deliver("{}") },
     /** 缩略图：结果交给 deliver（页面 __onThumb）。 */
     onThumbnailRequest: (fid: String, deliver: (String) -> Unit) -> Unit = { _, deliver -> deliver("{}") },
 
@@ -551,8 +553,12 @@ fun WebUiHost(
             /* ---- 全量适配：杂项能力 ---- */
             onAiConfig = { support?.aiConfig() ?: "{}" },
             onSaveAiConfig = { p, b, k, m -> support?.saveAiConfig(p, b, k, m) ?: "{}" },
-            onTestAi = { deliver -> onTestAiRequest { json -> deliver(json) } },
-            onAiModels = { deliver -> onAiModelsRequest { json -> deliver(json) } },
+            onTestAi = { p, u, k, m, deliver ->
+                onTestAiRequest(p, u, k, m) { json -> deliver(json) }
+            },
+            onAiModels = { p, u, k, m, deliver ->
+                onAiModelsRequest(p, u, k, m) { json -> deliver(json) }
+            },
             onSetAutoClean = { enabled -> data?.saveAutoClean(enabled) ?: "{}" },
             onExternalSources = { support?.externalSources() ?: "{}" },
             onSetSourceEnabled = { id, en -> support?.setSourceEnabled(id, en) ?: "{}" },
@@ -890,9 +896,11 @@ class WebBridge(
     /** 保存 AI 配置。同步返回 JSON。 */
     private val onSaveAiConfig: (String, String, String, String) -> String = { _, _, _, _ -> "{}" },
     /** 测试 AI 连通性：异步，结果推给 window.__onAiTest。 */
-    private val onTestAi: (deliver: (String) -> Unit) -> Unit = { deliver -> deliver("{}") },
+    private val onTestAi: (String, String, String, String, (String) -> Unit) -> Unit =
+        { _, _, _, _, deliver -> deliver("{}") },
     /** 拉取模型列表：异步，结果推给 window.__onAiModels。 */
-    private val onAiModels: (deliver: (String) -> Unit) -> Unit = { deliver -> deliver("{}") },
+    private val onAiModels: (String, String, String, String, (String) -> Unit) -> Unit =
+        { _, _, _, _, deliver -> deliver("{}") },
     /** 设置「启动时清理旧解压副本」。同步返回 JSON。 */
     private val onSetAutoClean: (Boolean) -> String = { "{}" },
     /** 自建源列表。同步返回 JSON。 */
@@ -1202,13 +1210,21 @@ class WebBridge(
     fun saveAiConfig(provider: String, baseUrl: String, apiKey: String, model: String): String =
         onSaveAiConfig(provider, baseUrl, apiKey, model)
 
-    /** 测试 AI 连通性。结果推 `window.__onAiTest`。 */
+    /**
+     * 测试 AI 连通性。结果推 `window.__onAiTest`。
+     *
+     * 带上表单当前值：用户填完 Key 不点保存，直接测也要能用。
+     * 参数顺序必须与 settings.js 的调用完全一致 —— WebView 的
+     * @JavascriptInterface 参数对不上会报 Method not found。
+     */
     @JavascriptInterface
-    fun testAi() = onTestAi { json -> push("__onAiTest", json) }
+    fun testAi(provider: String, baseUrl: String, apiKey: String, model: String) =
+        onTestAi(provider, baseUrl, apiKey, model) { json -> push("__onAiTest", json) }
 
-    /** 拉取可用模型列表。结果推 `window.__onAiModels`。 */
+    /** 拉取可用模型列表（同样吃表单当前值）。结果推 `window.__onAiModels`。 */
     @JavascriptInterface
-    fun listAiModels() = onAiModels { json -> push("__onAiModels", json) }
+    fun listAiModels(provider: String, baseUrl: String, apiKey: String, model: String) =
+        onAiModels(provider, baseUrl, apiKey, model) { json -> push("__onAiModels", json) }
 
     /** 自建源列表。 */
     @JavascriptInterface

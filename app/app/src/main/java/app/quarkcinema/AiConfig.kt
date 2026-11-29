@@ -25,7 +25,28 @@ import androidx.core.content.edit
  * 都提供 OpenAI 兼容端点。支持这两种等于覆盖了绝大多数模型，
  * 不需要为每家写一套适配。
  */
-class AiConfig(context: Context) {
+class AiConfig(
+    context: Context,
+    /**
+     * 表单草稿：非空时优先于已保存的配置。
+     *
+     * ## 为什么需要它
+     *
+     * 用户在设置页填了 Key、还没点「保存」就点「拉取列表」或「测试连通」，
+     * 这时读已保存配置必然是空的 —— 表现就是「我明明填了，却说要我先填」。
+     *
+     * 带草稿构造出来的实例只用于**这一次**请求：读值优先走草稿，
+     * 不写盘，所以不会把没保存的半成品落进配置。
+     */
+    private val draft: Draft? = null,
+) {
+    /** 设置页表单的当前值（都可能是空串，空表示这一项沿用已保存值）。 */
+    data class Draft(
+        val providerId: String = "",
+        val baseUrl: String = "",
+        val apiKey: String = "",
+        val model: String = "",
+    )
 
     private val prefs = context.getSharedPreferences("ai_config", Context.MODE_PRIVATE)
 
@@ -53,6 +74,10 @@ class AiConfig(context: Context) {
      */
     var currentProvider: Provider
         get() {
+            /* 表单里选中的服务商优先（草稿只在本次请求内有效） */
+            draft?.providerId?.takeIf { it.isNotBlank() }?.let { id ->
+                Provider.entries.firstOrNull { it.name == id }?.let { return it }
+            }
             val saved = prefs.getString(KEY_CURRENT_PROVIDER, "").orEmpty()
             if (saved.isNotBlank()) {
                 Provider.entries.firstOrNull { it.name == saved }?.let { return it }
@@ -113,6 +138,8 @@ class AiConfig(context: Context) {
      */
     var baseUrl: String
         get() {
+            /* 表单填了地址就用它（没保存也要能测） */
+            draft?.baseUrl?.takeIf { it.isNotBlank() }?.let { return it.trim().trimEnd('/') }
             val saved = readIsolated("base_url", KEY_BASE_URL)
             if (saved.isBlank()) {
                 // 没有自己的值 → 用预设（CUSTOM 时为空，让用户自己填）
@@ -135,7 +162,11 @@ class AiConfig(context: Context) {
      * 切走再切回，原来的 key 变成空串）。
      */
     var apiKey: String
-        get() = readIsolated("api_key", KEY_API_KEY)
+        get() {
+            /* 刚填进输入框、还没保存的 Key 也要能直接用 */
+            draft?.apiKey?.takeIf { it.isNotBlank() }?.let { return it.trim() }
+            return readIsolated("api_key", KEY_API_KEY)
+        }
         set(v) = writeIsolated("api_key", v.trim())
 
     /**
@@ -148,7 +179,10 @@ class AiConfig(context: Context) {
      * Kimi 填 `moonshot-v1-8k`，各自独立。
      */
     var model: String
-        get() = readIsolated("model", KEY_MODEL)
+        get() {
+            draft?.model?.takeIf { it.isNotBlank() }?.let { return it.trim() }
+            return readIsolated("model", KEY_MODEL)
+        }
         set(v) = writeIsolated("model", v.trim())
 
     /** 是否已配置到可以用的程度。 */

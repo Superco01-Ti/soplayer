@@ -128,7 +128,7 @@ class AiClient(
      * 用户看到 `HTTP 401: {"error":{"message":"Incorrect API key provided..."}}`
      * 不知道该改哪里。翻译成「Key 不对」他立刻知道。
      */
-    private fun explain(e: Exception): String {
+    fun explain(e: Exception): String {
         val msg = e.message.orEmpty()
         return when {
             msg.contains("401") -> "Key 不对或已失效（HTTP 401）"

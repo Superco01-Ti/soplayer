@@ -92,14 +92,44 @@ class WebSupport(
      *
      * 成功 → 带上服务端回显的耗时；失败 → 把原因说清楚。
      */
-    suspend fun testAiConfig(): String = withContext(Dispatchers.IO) {
+    suspend fun testAiConfig(
+        providerId: String = "",
+        baseUrl: String = "",
+        apiKey: String = "",
+        model: String = "",
+    ): String = withContext(Dispatchers.IO) {
         runCatching {
-            val cfg = AiConfig(ctx())
-            if (!cfg.isReady) {
-                return@runCatching err("先填齐服务商、Key 和模型")
+            val cfg = AiConfig(ctx(), AiConfig.Draft(providerId, baseUrl, apiKey, model))
+            /* 端点 + Key 是底线；模型名允许为空（见下方退化） */
+            if (cfg.baseUrl.isBlank() || cfg.apiKey.isBlank()) {
+                return@runCatching err("先填接口地址和 API Key")
             }
             val client = AiClient(cfg)
-            val r = client.test()
+            /*
+             * 没填模型名时不做补全测试。
+             *
+             * 补全请求必须带 model，硬发只会得到 400/404，看起来像
+             * 「配置错了」其实只是还没选模型。这里退化成拉一次 /models：
+             * 同样能验证「网络通 + Key 对」，而且不消耗 token。
+             */
+            val r = if (cfg.model.isBlank()) {
+                runCatching {
+                    val models = client.listModels()
+                    AiClient.TestResult(
+                        ok = true,
+                        message = "认证正常（拉到 ${models.size} 个模型）· 选好模型名后可再测完整连通",
+                        echo = null,
+                    )
+                }.getOrElse { e ->
+                    /* getOrElse 的 lambda 收 Throwable，explain 要 Exception */
+                    AiClient.TestResult(
+                        ok = false,
+                        message = if (e is Exception) client.explain(e) else (e.message ?: "未知错误"),
+                    )
+                }
+            } else {
+                client.test()
+            }
             /*
              * 把结果记进配置。
              *
@@ -242,11 +272,32 @@ class WebSupport(
      * 所以前端要区分「拉失败」和「这家不支持」：
      * 前者给提示，后者静默提示手填。
      */
-    suspend fun listAiModels(): String = withContext(Dispatchers.IO) {
+    suspend fun listAiModels(
+        providerId: String = "",
+        baseUrl: String = "",
+        apiKey: String = "",
+        model: String = "",
+    ): String = withContext(Dispatchers.IO) {
         runCatching {
-            val cfg = AiConfig(ctx())
-            if (!cfg.isReady) {
-                return@runCatching err("先填齐服务商、Key 和模型")
+            /*
+             * 用「已保存配置 + 表单草稿」构造：用户填完 Key 不点保存，
+             * 直接点拉列表也要能拉到。草稿不落盘。
+             */
+            val cfg = AiConfig(ctx(), AiConfig.Draft(providerId, baseUrl, apiKey, model))
+            /*
+             * 这里**不能**用 cfg.isReady 当门槛。
+             *
+             * isReady 要求 model 也非空，而用户点「拉取列表」正是为了
+             * 拿到模型名 —— 用 isReady 判断就成死锁：填了 Key 也永远
+             * 提示「先填齐服务商、Key 和模型」，模型名却没处可填。
+             *
+             * /models 只需要端点 + Key。
+             */
+            if (cfg.baseUrl.isBlank()) {
+                return@runCatching err("先填接口地址（Base URL）")
+            }
+            if (cfg.apiKey.isBlank()) {
+                return@runCatching err("先填 API Key")
             }
             val client = AiClient(cfg)
             val models = client.listModels()

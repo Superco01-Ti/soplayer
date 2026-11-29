@@ -33,3 +33,6 @@ backup/
 
 # 发布签名：keystore 与密码绝不入库
 keystore/
+
+# 个人网盘的文件 ID 与路径，不公开
+docs/验证片源清单.md

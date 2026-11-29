@@ -1567,7 +1567,7 @@ class QuarkApi(
          *   `/file/download` + 这个客户端 UA
          *     → 直接返回 `dl-*.pds.quark.cn` 直链，无大小限制
          *
-         * 挡住网页端是商业策略（逼装客户端），不是技术限制。
+         * 网页端受限是上游的既定行为，与本地实现无关。
          * 用一个声明自己是客户端 Electron 外壳的 UA 就绕过了。
          *
          * OpenList / AList 用的就是这串（见其 quark 驱动 meta.go），

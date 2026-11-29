@@ -495,6 +495,44 @@ fun VlcPlayerScreen(
     val caps = remember { DisplayCapabilities.detect(context) }
 
     /*
+     * ============ 回到前台重新绑定视频 Surface ============
+     *
+     * ## 真机 bug（Master 报）：暂停 → 切后台 → 返回 → 点播放 → 黑屏有声音
+     *
+     * 根因是 Surface 的生命周期和播放器脱钩了：
+     *
+     *   · 切后台时系统会**销毁 SurfaceView 的 Surface**
+     *   · 回到前台 Surface 会重建（新的一块），但 VLC 的 vout 还指向
+     *     旧的那块 —— 音频走音频线程，与 Surface 无关，所以「有声无画」
+     *
+     * 我们此前**完全没有监听前后台**（全文件没有 ON_PAUSE / ON_RESUME），
+     * 所以这个错误绑定一直没人纠正。
+     *
+     * ## 为什么是 detach + attach
+     *
+     * libVLC 的 vout 不允许重复 attach（会抛 "already attached"），
+     * 唯一合法的重绑路径是先 detachViews 再 attachViews。
+     * 全程 runCatching：重绑失败也不能让播放器崩掉，大不了用户暂停再播。
+     */
+    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, player, videoLayout) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event != androidx.lifecycle.Lifecycle.Event.ON_RESUME) return@LifecycleEventObserver
+            val mp = player ?: return@LifecycleEventObserver
+            val lv = videoLayout ?: return@LifecycleEventObserver
+            runCatching {
+                mp.vlcVout.detachViews()
+                mp.attachViews(lv, null, true, false)
+                android.util.Log.i("VlcPlayer", "回到前台：视频 Surface 已重新绑定")
+            }.onFailure {
+                android.util.Log.w("VlcPlayer", "回到前台重绑 Surface 失败：${it.message}")
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    /*
      * 当前解码模式。
      *
      * 初值先按「设备能力 + 片源编码」自动决定，等 mp4Info 探测完

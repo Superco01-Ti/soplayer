@@ -297,25 +297,33 @@ object MkvSubtitleExtractor {
         val finished = java.util.concurrent.atomic.AtomicInteger(0)
         val gate = Semaphore(6)
         kotlinx.coroutines.coroutineScope {
-            sorted.forEachIndexed { i, from ->
+            /*
+             * 先把相邻 Cluster 合并成「一段读取」，再并发去取。
+             *
+             * ## 为什么要合并
+             *
+             * 4K 片源的 Cluster 密到每 0.5 秒一个，一集近 5000 个 ——
+             * 一个 Cluster 一次 Range，就是近 5000 次请求。合并成
+             * 每段约 MERGE_BYTES 之后，请求数降到几百次，
+             * 总传输量不变（本来也是整段读），但往返开销大降。
+             *
+             * collectCues 已经支持一段里有多个连续 Cluster。
+             */
+            val batches = groupRanges(sorted, MERGE_BYTES, fileSizeHint)
+            batches.forEachIndexed { i, batch ->
                 launch(kotlinx.coroutines.Dispatchers.IO) {
                     gate.withPermit {
-                        val next = sorted.getOrNull(i + 1)
-                        /* 只读到下一个 Cluster 之前，最多一段 8MB */
-                        val span = if (next != null) {
-                            (next - from).coerceIn(1, 8L * 1024 * 1024)
-                        } else {
-                            4L * 1024 * 1024
-                        }
-                        val block = runCatching { reader.read(from, from + span - 1) }.getOrNull()
+                        val from = batch.first
+                        val to = minOf(batch.second, from + MAX_SPAN - 1)
+                        val block = runCatching { reader.read(from, to) }.getOrNull()
                         if (block != null) {
                             collectCues(block, target.number) { startMs, endMs, text ->
                                 lines.add(Triple(startMs, endMs, text))
                             }
                         }
                         val n = finished.incrementAndGet()
-                        if (n % 50 == 0 || n == sorted.size) {
-                            onStage?.invoke("提取字幕块 " + n + "/" + sorted.size)
+                        if (n % 20 == 0 || n == batches.size) {
+                            onStage?.invoke("提取数据段 " + n + "/" + batches.size)
                         }
                     }
                 }
@@ -347,6 +355,42 @@ object MkvSubtitleExtractor {
                 .append('\n').append(text).append("\n\n")
         }
         return Outcome(ok = true, vtt = sb.toString(), track = target, cueCount = lines.size)
+    }
+
+    /** 合并读取的目标段大小。 */
+    private const val MERGE_BYTES = 4L * 1024 * 1024L
+
+    /** 单次读取上限（防止一段过大把内存顶爆）。 */
+    private const val MAX_SPAN = 12L * 1024 * 1024L
+
+    /**
+     * 把连续的 Cluster 位置合并成若干 (from, toInclusive) 段。
+     *
+     * 目标：每段接近 [MERGE_BYTES]，但不超过 [MAX_SPAN]。
+     * 返回的是闭区间终点，直接喂给 Reader。
+     */
+    private fun groupRanges(sorted: List<Long>, targetBytes: Long, fileSize: Long = 0): List<Pair<Long, Long>> {
+        if (sorted.isEmpty()) return emptyList()
+        val out = mutableListOf<Pair<Long, Long>>()
+        var start = sorted[0]
+        var lastEnd = start
+        for (i in 1 until sorted.size) {
+            val pos = sorted[i]
+            /* 下一段起点就是下一个 Cluster；段长按「到该 Cluster 之前」算 */
+            if (pos - start >= targetBytes) {
+                out.add(start to (pos - 1))
+                start = pos
+            }
+            lastEnd = pos
+        }
+        /* 最后一段：Cues 可能不含最后一个 Cluster，往后多读一点，但不越过文件尾 */
+        val tailEnd = if (fileSize > 0) {
+            (fileSize - 1).coerceAtLeast(lastEnd)
+        } else {
+            lastEnd + MAX_SPAN - 1
+        }
+        out.add(start to tailEnd)
+        return out
     }
 
     /** Segment 元素：body 起点（CueClusterPosition 就是相对它的偏移）。 */
@@ -559,28 +603,27 @@ object MkvSubtitleExtractor {
     ) {
         var clusterTime = 0L
         /*
-         * ## 必须先剥掉 Cluster 的头
+         * ## 一个块里可能有**多个**连续 Cluster
          *
-         * 传进来的块是从 **Cluster 元素起点** 开始的（CueClusterPosition 就是
-         * 指向 Cluster 的 ID）。如果从 0 开始遍历，第一个元素就是 Cluster 本身，
-         * 循环会把 `at` 直接跳到 Cluster 的**末尾** —— 里面的 Timecode 和
-         * Block 一个都遍历不到，结果就是「没读到这条轨的字幕内容」。
+         * 传进来的块从 Cluster 元素起点开始。如果循环把 `at` 直接跳到
+         * Cluster 末尾，里面的 Timecode 和 Block 一个都遍历不到 ——
+         * 真机就是这么报「没读到这条轨的字幕内容」的。
          *
-         * 真机上就是这么栽的：Cues 找到了、块也读回来了，就是捞不出字。
+         * 所以遇到 ID_CLUSTER 时**进入它的 body** 继续遍历，而不是跳过。
+         * 这样既处理单 Cluster，也处理合并读取后的多个连续 Cluster。
          */
         var at = 0
-        run {
-            val (firstId, firstIdLen) = readElementId(buf, 0) ?: return
-            if (firstId != ID_CLUSTER) return
-            val (len, lenLen) = readVint(buf, firstIdLen) ?: return
-            at = firstIdLen + lenLen
-        }
         while (at < buf.size) {
             val (id, idLen) = readElementId(buf, at) ?: return
             val (len, lenLen) = readVint(buf, at + idLen) ?: return
             val bodyAt = at + idLen + lenLen
             val bodyEnd = if (len < 0) buf.size else (bodyAt + len).coerceAtMost(buf.size.toLong()).toInt()
             when (id) {
+                ID_CLUSTER -> {
+                    /* 进到 Cluster 内部继续找 Timecode / Block */
+                    at = bodyAt
+                    continue
+                }
                 ID_TIMECODE -> clusterTime = readUnsigned(buf, bodyAt, bodyEnd)
                 ID_SIMPLE_BLOCK, ID_BLOCK -> {
                     readBlock(buf, bodyAt, bodyEnd, trackNumber, clusterTime, onCue)

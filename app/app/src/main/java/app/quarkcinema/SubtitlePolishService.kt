@@ -67,7 +67,9 @@ object SubtitlePolishService {
         session: PlaySession,
         cacheDir: File,
         wantIndex: Int = 0,
+        onStage: ((String) -> Unit)? = null,
     ): Result<Pair<String, Mp4SubtitleExtractor.Outcome>> = withContext(Dispatchers.IO) {
+        onStage?.invoke("读取文件头…")
         val reader = rangeReader(session)
         val magic = runCatching { reader.read(0, 3) }.getOrElse {
             return@withContext Result.failure(
@@ -87,6 +89,7 @@ object SubtitlePolishService {
                 reader = mkvReader,
                 wantTrackNumber = wantIndex,
                 fileSizeHint = session.totalBytes,
+                onStage = onStage,
             )
             if (!outcome.ok) {
                 return@withContext Result.failure(IllegalStateException(outcome.error))

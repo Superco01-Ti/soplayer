@@ -443,6 +443,15 @@ fun VlcPlayerScreen(
     var aiSubPath by remember(session.mediaUrl) { mutableStateOf<String?>(null) }
     var aiError by remember(session.mediaUrl) { mutableStateOf<String?>(null) }
 
+    /**
+     * 「AI 字幕优化完毕」气泡。
+     *
+     * 优化是后台跑的，用户这会儿可能已经在看画面 —— 完成时不该弹个
+     * 抢焦点的对话框把播放打断，所以用一块小透明气泡从字幕按钮上方浮出来，
+     * 两秒多自己消失。
+     */
+    var aiDoneBubble by remember(session.mediaUrl) { mutableStateOf(false) }
+
     /*
      * 内嵌字幕轨（容器里的字幕，不是同目录的 .srt/.ass）。
      *
@@ -1635,9 +1644,12 @@ fun VlcPlayerScreen(
             /* 内嵌字幕先提取成文件，之后和外挂走同一条路 */
             var sourcePath = external?.url.orEmpty()
             if (external == null) {
-                aiProgressText = "提取内嵌字幕…"
                 val cacheDir = java.io.File(context.cacheDir, "ai-subs")
-                val extracted = SubtitlePolishService.extractEmbedded(session, cacheDir)
+                val extracted = SubtitlePolishService.extractEmbedded(
+                    session = session,
+                    cacheDir = cacheDir,
+                    onStage = { stage -> aiProgressText = stage },
+                )
                 val pair = extracted.getOrNull()
                 if (pair == null) {
                     aiPolishing = false
@@ -1668,10 +1680,15 @@ fun VlcPlayerScreen(
                 aiSubPath = outcome.vttPath
                 aiProgressText = ""
                 /*
-                 * 自动切到优化后的轨：用户刚点完就是想看效果。
-                 * 原轨仍然在列表里，可以随时切回去对照。
+                 * 不自动切轨 —— 换字幕是用户的决定，不是我们的。
+                 * 新轨已经出现在字幕面板里（「AI 优化后」），
+                 * 这里只弹一个不打断播放的气泡告诉他可以切了。
                  */
-                subtitleIndex = allSubs.lastIndex
+                aiDoneBubble = true
+                aiScope.launch {
+                    kotlinx.coroutines.delay(2600)
+                    aiDoneBubble = false
+                }
             } else {
                 aiError = outcome.error.ifBlank { "优化失败" }
             }
@@ -2017,24 +2034,51 @@ fun VlcPlayerScreen(
                      * 躺着单手点也不会点空。
                      */
                     val scale = PlayerConfig.controlBarScale
-                    IconButton(
-                        onClick = {
-                            openPanel = if (openPanel == "subtitle") null else "subtitle"
-                        },
-                        modifier = Modifier
-                            .width((48 * scale).dp)
-                            .height(44.dp),
-                    ) {
-                        Icon(
-                            Icons.Filled.ClosedCaption,
-                            "字幕",
-                            tint = if (subtitleIndex >= 0 || embeddedSubId >= 0) {
-                                overlayAccent()
-                            } else {
-                                Color.White
+                    /*
+                     * 字幕按钮外面套一层 Box：AI 优化完成时在按钮**上方**
+                     * 浮一块小气泡。
+                     *
+                     * 用 offset 而不是加进 Column —— offset 不参与测量，
+                     * 气泡出现不会把控制栏顶高，画面不跳。
+                     */
+                    Box {
+                        IconButton(
+                            onClick = {
+                                openPanel = if (openPanel == "subtitle") null else "subtitle"
                             },
-                            modifier = Modifier.size((24 * scale).dp),
-                        )
+                            modifier = Modifier
+                                .width((48 * scale).dp)
+                                .height(44.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.ClosedCaption,
+                                "字幕",
+                                tint = if (subtitleIndex >= 0 || embeddedSubId >= 0) {
+                                    overlayAccent()
+                                } else {
+                                    Color.White
+                                },
+                                modifier = Modifier.size((24 * scale).dp),
+                            )
+                        }
+                        if (aiDoneBubble) {
+                            androidx.compose.material3.Surface(
+                                color = Color(0xCC1A1D24),
+                                shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .offset(y = (-34).dp)
+                                    .widthIn(max = 190.dp),
+                            ) {
+                                Text(
+                                    text = "AI 字幕已就绪，点字幕切换",
+                                    color = Color(0xFFE8EDF7),
+                                    fontSize = 11.sp,
+                                    maxLines = 2,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
                     }
                 },
                 content = {

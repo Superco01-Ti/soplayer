@@ -241,7 +241,10 @@ object MkvSubtitleExtractor {
         headBytes: Int = 8 * 1024 * 1024,
         tailBytes: Int = 8 * 1024 * 1024,
         fileSizeHint: Long = 0,
+        /** 阶段回调：界面据此实时显示「现在在干什么」 */
+        onStage: ((String) -> Unit)? = null,
     ): Outcome {
+        onStage?.invoke("读取文件索引…")
         /* ---- 1. 头部：EBML 头 + Tracks + Segment 起点 ---- */
         val head = runCatching { reader.read(0, headBytes.toLong() - 1) }.getOrElse {
             return Outcome(ok = false, error = "读取文件头失败：${it.message ?: "网络错误"}")
@@ -261,6 +264,7 @@ object MkvSubtitleExtractor {
             )
         }
         val target = textTracks.firstOrNull { it.number == wantTrackNumber } ?: textTracks.first()
+        onStage?.invoke("定位字幕轨 " + target.language.ifBlank { "?" } + " …")
 
         /* ---- 2. 尾部找 Cues（给出各 Cluster 的文件位置）---- */
         val clusterPositions = readCues(reader, segment, tailBytes, fileSizeHint, head)
@@ -276,6 +280,7 @@ object MkvSubtitleExtractor {
         val lines = mutableListOf<Triple<Long, Long, String>>()   // (startMs, endMs, text)
         val sorted = clusterPositions.sorted()
         for (i in sorted.indices) {
+            if (i % 10 == 0) onStage?.invoke("提取字幕块 " + (i + 1) + "/" + sorted.size)
             val from = sorted[i]
             val next = sorted.getOrNull(i + 1)
             /* 只读到下一个 Cluster 之前，最多一段 8MB */
@@ -288,6 +293,7 @@ object MkvSubtitleExtractor {
         if (lines.isEmpty()) {
             return Outcome(ok = false, track = target, error = "没读到这条轨的字幕内容")
         }
+        onStage?.invoke("提取完成，共 " + lines.size + " 条")
 
         /* ---- 4. 拼 VTT（时间轴按顺序排）---- */
         val sb = StringBuilder("WEBVTT\n\n")

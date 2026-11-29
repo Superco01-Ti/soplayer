@@ -280,6 +280,52 @@
       if (cfg && cfg.version) fillVersion(cfg.version);
     } catch (e) {}
 
+    /*
+     * 更新简介弹层。
+     *
+     * 文案来自 Release 的 body，原生已去掉 Markdown 标记。
+     * 用户点「立即更新」才开始下载，点「以后再说」就关掉 ——
+     * 行内状态保留「有新版本 x.x.x」，随时可以再点。
+     */
+    var pendingApk = '';
+    function showUpdateSheet(d) {
+      var sheet = document.querySelector('[data-slot="upd-sheet"]');
+      if (!sheet) return;
+      pendingApk = d.apkUrl || '';
+      var ver = document.querySelector('[data-slot="upd-ver"]');
+      if (ver) ver.textContent = '当前 ' + (d.current || '—') + ' → ' + (d.latest || '—');
+      var body = document.querySelector('[data-slot="upd-notes"]');
+      if (body) {
+        var notes = (d.notes || '').trim();
+        body.textContent = notes || '这个版本包含一些改进与修复。';
+      }
+      sheet.hidden = false;
+    }
+
+    (function bindUpdateSheet() {
+      var sheet = document.querySelector('[data-slot="upd-sheet"]');
+      if (!sheet) return;
+      var later = document.querySelector('[data-action="upd-later"]');
+      var go = document.querySelector('[data-action="upd-go"]');
+      function close() { sheet.hidden = true; }
+
+      if (later) later.addEventListener('click', function (ev) { ev.preventDefault(); close(); });
+      if (go) go.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        close();
+        if (!pendingApk || updating) return;
+        updating = true;
+        stateEl.textContent = '下载中 0%';
+        try { AndroidBridge.downloadAndInstall(pendingApk); } catch (e) {
+          updating = false;
+          stateEl.textContent = '下载失败';
+        }
+      });
+      sheet.addEventListener('click', function (ev) {
+        if (ev.target === sheet) close();
+      });
+    })();
+
     /* 下载进度 */
     window.__onUpdateProgress = function (json) {
       var d = null;
@@ -332,25 +378,13 @@
         stateEl.style.color = 'var(--primary)';
         if (d.apkUrl) {
           /*
-           * 有 APK 附件时给「立即更新」—— 应用内下载安装，
-           * 不用把用户甩到浏览器或 GitHub App。
+           * 有 APK 时弹简介，让用户看完「这次改了什么」再决定。
+           *
+           * 早先是直接在行内塞一个「立即更新」链接，点下去就开始下载 ——
+           * 用户根本没机会知道这一版改了什么。更新该先讲清代价与收益。
            */
-          stateEl.innerHTML = '有新版本 ' + (d.latest || '') + ' ';
-          var btn = document.createElement('span');
-          btn.textContent = '立即更新';
-          btn.style.cssText = 'text-decoration:underline;cursor:pointer;margin-left:2px';
-          btn.addEventListener('click', function (ev) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            if (updating) return;
-            updating = true;
-            stateEl.textContent = '下载中 0%';
-            try { AndroidBridge.downloadAndInstall(d.apkUrl); } catch (e) {
-              updating = false;
-              stateEl.textContent = '下载失败';
-            }
-          });
-          stateEl.appendChild(btn);
+          stateEl.textContent = '有新版本 ' + (d.latest || '');
+          showUpdateSheet(d);
         } else {
           /* 没附件就只报版本号，别给一个点了没用的按钮 */
           stateEl.textContent = '有新版本 ' + (d.latest || '') + ' · 去 Releases 下载';

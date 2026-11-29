@@ -5,6 +5,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.coroutineScope
 
 /**
  * Web 页面需要、后端已有的那几项「杂项能力」。
@@ -202,6 +204,14 @@ class WebSupport(
                      * 找出 APK 附件。应用内更新要的就是这个直链，
                      * release 页面地址只能让用户自己点，体验差一截。
                      */
+                    /*
+                     * 更新说明：Release 的 body 是 Markdown，直接塞给页面
+                     * 会显示一堆 ## 和 **。这里只做「去掉标记、保留句子」，
+                     * 不做完整 Markdown 渲染 —— 简介要的是能读，不是排版。
+                     *
+                     * 截断在 600 字：太长的说明用户不读，还撑满弹层。
+                     */
+                    val notes = cleanNotes(json.optString("body"))
                     var apkUrl = ""
                     var apkName = ""
                     json.optJSONArray("assets")?.let { arr ->
@@ -228,6 +238,7 @@ class WebSupport(
                         put("latest", tag)
                         put("url", url)
                         put("apkUrl", apkUrl)
+                        put("notes", notes)
                         put("apkName", apkName)
                         put("hasUpdate", newer)
                         put("message", if (newer) "发现新版本 " + tag else "已是最新")
@@ -248,6 +259,28 @@ class WebSupport(
                 put("error", friendlyNetError(e))
             }.toString()
         }.toString()
+    }
+
+    /**
+     * Markdown → 能直接显示的中文段落。
+     *
+     * 只做四件事：去标题井号、去粗体星号、去行首列表符号、压掉多余空行。
+     * 代码块和链接不特殊处理 —— 更新说明本来就该写成普通句子，
+     * 真出现 `[text](url)` 也会作为文本显示，不会误导。
+     */
+    private fun cleanNotes(md: String): String {
+        if (md.isBlank()) return ""
+        val lines = md.lines().map { raw ->
+            raw.trim()
+                .removePrefix("## ").removePrefix("### ").removePrefix("# ")
+                .removePrefix("- ").removePrefix("* ")
+                .replace("**", "")
+                .replace("`", "")
+        }
+        return lines.joinToString("\n")
+            .replace(Regex("\n{3,}"), "\n\n")
+            .trim()
+            .take(600)
     }
 
     /** 网络异常 → 用户能读懂的一句话（附带该查什么）。 */
@@ -288,15 +321,30 @@ class WebSupport(
             val mirror = UpdatePrefs.mirrorOf(url)
 
             /*
-             * 按偏好决定尝试顺序。
+             * 选源策略。
              *
-             * AUTO 时官方优先、镜像兜底 —— 官方虽然慢，但来源最可信；
-             * 镜像只在连不上时上场，不因为「可能更快」就默认用它。
+             * AUTO 早先是「先官方、失败才切镜像」—— 但官方在国内经常是
+             * 能连上而极慢（几 KB/s），那不算失败，只会在进度条上慢慢磨，
+             * 用户看着像卡死。
+             *
+             * 改成**先测速再下载**：并发探几个源，谁先给出首包就用谁。
+             * 测速本身限时 2.5 秒、只取 64KB，用户感知不到这一步，
+             * 但能避免「选了个连得上却慢得要死的源」。
              */
             val attempts = when (pref) {
                 UpdatePrefs.Source.OFFICIAL -> listOf("官方" to url)
                 UpdatePrefs.Source.MIRROR -> listOf("镜像" to mirror)
-                UpdatePrefs.Source.AUTO -> listOf("官方" to url, "镜像" to mirror)
+                UpdatePrefs.Source.AUTO -> {
+                    val candidates = listOf("官方" to url, "镜像" to mirror)
+                    onStage?.invoke("选择最快线路…")
+                    val fastest = pickFastest(candidates)
+                    /* 把命中的排前面；全都探不通就按原顺序试，交给下载阶段报错 */
+                    if (fastest != null) {
+                        listOf(fastest) + candidates.filter { it.second != fastest.second }
+                    } else {
+                        candidates
+                    }
+                }
             }
 
             val out = java.io.File(dir, "update.apk")
@@ -364,6 +412,56 @@ class WebSupport(
             }
             out.absolutePath
         }
+    }
+
+    /**
+     * 快速测速：并发探各源的**首包耗时**，谁先回数据用谁。
+     *
+     * 几点取舍：
+     *  - 只取 64KB 就断开，不浪费流量，也足够判断快慢
+     *  - 限时 2.5 秒，超时的当作不可用；用户几乎感觉不到这一步
+     *  - 用 GET + Range 而不是 HEAD：部分镜像不实现 HEAD
+     *  - 全失败返回 null，让调用方按原顺序兜底（不要在测速里报错）
+     */
+    private suspend fun pickFastest(
+        candidates: List<Pair<String, String>>,
+    ): Pair<String, String>? = withContext(Dispatchers.IO) {
+        if (candidates.size <= 1) return@withContext candidates.firstOrNull()
+        val results = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        coroutineScope {
+            candidates.forEach { (label, target) ->
+                launch {
+                    val t0 = System.currentTimeMillis()
+                    val ok = runCatching {
+                        val client = okhttp3.OkHttpClient.Builder()
+                            .connectTimeout(2500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            .readTimeout(2500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            .build()
+                        client.newCall(
+                            okhttp3.Request.Builder()
+                                .url(target)
+                                .header("Range", "bytes=0-65535")
+                                .header("User-Agent", "SoPlayer-updater")
+                                .build(),
+                        ).execute().use { resp ->
+                            if (!resp.isSuccessful) return@use false
+                            resp.body?.byteStream()?.read(ByteArray(8192)) ?: -1
+                            true
+                        }
+                    }.getOrDefault(false)
+                    if (ok) {
+                        results[label] = System.currentTimeMillis() - t0
+                    }
+                    android.util.Log.i(
+                        "UpdateProbe",
+                        label + " ok=" + ok + " " + (System.currentTimeMillis() - t0) + "ms",
+                    )
+                }
+            }
+        }
+        val best = results.entries.minByOrNull { it.value } ?: return@withContext null
+        android.util.Log.i("UpdateProbe", "选中 " + best.key + "（" + best.value + "ms）")
+        candidates.firstOrNull { it.first == best.key }
     }
 
     /** 当前已安装包的签名摘要（SHA-256，十六进制）。 */

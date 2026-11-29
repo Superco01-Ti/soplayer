@@ -440,7 +440,19 @@ fun VlcPlayerScreen(
      */
     var aiPolishing by remember(session.mediaUrl) { mutableStateOf(false) }
     var aiProgressText by remember(session.mediaUrl) { mutableStateOf("") }
-    var aiSubPath by remember(session.mediaUrl) { mutableStateOf<String?>(null) }
+    /*
+     * AI 优化产物：**进页面先找上次的成品**。
+     *
+     * 一集优化完，下次重播不该再跑一遍（提取几十分钟 + 优化几十批）。
+     * 产物按 fid 命名，天然按片源隔离，进程重启也能命中。
+     */
+    var aiSubPath by remember(session.mediaUrl) {
+        mutableStateOf(
+            java.io.File(context.cacheDir, "ai-subs/ai-${session.fid}.ai.vtt")
+                .takeIf { it.isFile && it.length() > 32 }
+                ?.absolutePath,
+        )
+    }
     var aiError by remember(session.mediaUrl) { mutableStateOf<String?>(null) }
 
     /**
@@ -1664,6 +1676,8 @@ fun VlcPlayerScreen(
                 rawPath = sourcePath,
                 ai = ai,
                 cacheDir = java.io.File(context.cacheDir, "ai-subs"),
+                /* 按 fid 命名：重播这一集时能直接命中 */
+                outputStem = "ai-${session.fid}",
                 onProgress = { done, total ->
                     aiProgressText = "优化中 $done/$total 条"
                 },

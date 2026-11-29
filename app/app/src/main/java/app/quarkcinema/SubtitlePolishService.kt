@@ -83,6 +83,18 @@ object SubtitlePolishService {
         wantIndex: Int = 0,
         onStage: ((String) -> Unit)? = null,
     ): Result<Pair<String, Mp4SubtitleExtractor.Outcome>> = withContext(Dispatchers.IO) {
+        /*
+         * 已经有提取好的 VTT 就直接用 —— 同一集重播不该再跑一遍网络提取。
+         * 文件名里带 fid，天然按片源隔离。
+         */
+        val cached = File(cacheDir, "embedded-${session.fid.ifBlank { "video" }}.vtt")
+        if (cached.isFile && cached.length() > 16) {
+            onStage?.invoke("复用已提取的字幕")
+            return@withContext Result.success(
+                cached.absolutePath to Mp4SubtitleExtractor.Outcome(ok = true),
+            )
+        }
+
         onStage?.invoke("读取文件头…")
         val reader = rangeReader(session)
         val magic = runCatching { reader.read(0, 3) }.getOrElse {
@@ -168,6 +180,13 @@ object SubtitlePolishService {
         onProgress: ((Int, Int) -> Unit)? = null,
         onBatch: ((SubtitlePolish.BatchInfo) -> Unit)? = null,
         shouldStop: (() -> Boolean)? = null,
+        /**
+         * 产物文件名主干（不含 .ai.vtt）。
+         *
+         * 传 `ai-<fid>` 之类**跟片源绑定**的名字，下次重播同一集就能直接
+         * 找到上次的成品，不用重新提取 + 优化。
+         */
+        outputStem: String? = null,
     ): Outcome = withContext(Dispatchers.IO) {
         /* ---- 1. 读源字幕 ---- */
         val path = rawPath.removePrefix("file://")
@@ -221,7 +240,11 @@ object SubtitlePolishService {
         }
 
         cacheDir.mkdirs()
-        val outName = file.nameWithoutExtension + ".ai.vtt"
+        val outName = if (!outputStem.isNullOrBlank()) {
+            "$outputStem.ai.vtt"
+        } else {
+            file.nameWithoutExtension + ".ai.vtt"
+        }
         val out = File(cacheDir, outName)
         runCatching { out.writeText(result.toVtt()) }.getOrElse {
             return@withContext Outcome(ok = false, error = "写不了结果文件")

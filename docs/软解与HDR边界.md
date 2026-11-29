@@ -35,7 +35,7 @@ DecoderMode.SOFTWARE -> listOf(":codec=avcodec", ":avcodec-hw=none")
 不看 UI，看线程名：
 
 ```
-adb shell top -H -p $(pidof app.quarkcinema)
+adb shell top -H -p $(pidof app.soplayer)
 ```
 
 - 软解 → `av:hevc:df3` / `av:hevc:df4`（ffmpeg 解码线程），4K 60fps 时整进程 ~300% CPU

@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "app.quarkcinema"
+    namespace = "app.soplayer"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "app.quarkcinema"
+        applicationId = "app.soplayer"
         minSdk = 26
         targetSdk = 36
         versionCode = 1
@@ -32,6 +32,17 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            /*
+             * 用 debug 签名发测试包。
+             *
+             * 没有正式 keystore，未签名产物装不上；用 debug key 至少能保证
+             * 与日常调试包同签名、可覆盖安装。
+             *
+             * **这不是正式分发签名**：debug key 是公开的，任何人都能签出
+             * 同签名包。要做正式发布，请自建 keystore 并通过
+             * local.properties 注入，别把密钥写进仓库。
+             */
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 

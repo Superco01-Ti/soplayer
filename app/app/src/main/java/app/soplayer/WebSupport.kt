@@ -1,0 +1,418 @@
+package app.soplayer
+
+import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Web 页面需要、后端已有的那几项「杂项能力」。
+ *
+ * ## 为什么要单独一层
+ *
+ * 这些能力分属不同的 Store / Api（AI 配置在 [AiConfig]，缩略图在
+ * [ThumbStore] + [QuarkApi]，自建源在 [ExternalSourceStore]…），
+ * 桥接层要一个个转发的话，[WebUiHost] 会长出一堆形状各异的回调。
+ *
+ * 这里收一层：**每个方法对应一个页面动作**，输入输出都是页面要的形状，
+ * 桥接层只负责转发和回调。
+ */
+class WebSupport(
+    private val viewModel: AppViewModel,
+    private val quark: QuarkApi,
+) {
+
+    private fun ctx(): Context = viewModel.getApplication()
+
+    // ============================================================ AI 配置
+
+    /**
+     * AI 配置现状 → JSON（设置页填表单用）。
+     *
+     * 只回显配置的**状态**，不回 apiKey 明文 ——
+     * 页面上的 Key 输入框显示掩码，用户改了就填新的。
+     */
+    fun aiConfig(): String = runCatching {
+        val cfg = AiConfig(ctx())
+        JSONObject().apply {
+            put("ok", true)
+            put("provider", cfg.currentProvider.name)
+            put("protocol", cfg.protocol.id)
+            put("baseUrl", cfg.baseUrl)
+            put("model", cfg.model)
+            put("isReady", cfg.isReady)
+            put("hasKey", cfg.apiKey.isNotBlank())
+            put("lastTestOk", cfg.lastTestOk)
+            put("lastTestMessage", cfg.lastTestMessage)
+            put("lastTestAt", cfg.lastTestAt)
+            /* 预设服务商：页面的下拉框要 */
+            put("providers", JSONArray().also { arr ->
+                AiConfig.Provider.entries.forEach { p ->
+                    arr.put(JSONObject().apply {
+                        put("id", p.name)
+                        put("label", p.label)
+                        put("defaultBaseUrl", p.baseUrl)
+                        put("supportsModelList", p.supportsModelList)
+                    })
+                }
+            })
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * 保存 AI 配置。
+     *
+     * @param providerId 服务商 id（OPENAI / DEEPSEEK…）
+     * @param baseUrl 自定义端点，空 = 用预设
+     * @param apiKey 空 = 不改（保留原值）
+     * @param model 模型名
+     */
+    fun saveAiConfig(
+        providerId: String,
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+    ): String = runCatching {
+        val cfg = AiConfig(ctx())
+        val prov = AiConfig.Provider.entries.firstOrNull { it.name == providerId }
+            ?: throw IllegalArgumentException("不认识的服务商")
+        cfg.currentProvider = prov
+        if (baseUrl.isNotBlank()) cfg.baseUrl = baseUrl
+        if (apiKey.isNotBlank()) cfg.apiKey = apiKey
+        if (model.isNotBlank()) cfg.model = model
+        JSONObject().apply {
+            put("ok", true)
+            put("isReady", cfg.isReady)
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * 连通性测试（设置页「测试连通性」按钮）。
+     *
+     * 成功 → 带上服务端回显的耗时；失败 → 把原因说清楚。
+     */
+    suspend fun testAiConfig(
+        providerId: String = "",
+        baseUrl: String = "",
+        apiKey: String = "",
+        model: String = "",
+    ): String = withContext(Dispatchers.IO) {
+        runCatching {
+            val cfg = AiConfig(ctx(), AiConfig.Draft(providerId, baseUrl, apiKey, model))
+            /* 端点 + Key 是底线；模型名允许为空（见下方退化） */
+            if (cfg.baseUrl.isBlank() || cfg.apiKey.isBlank()) {
+                return@runCatching err("先填接口地址和 API Key")
+            }
+            val client = AiClient(cfg)
+            /*
+             * 没填模型名时不做补全测试。
+             *
+             * 补全请求必须带 model，硬发只会得到 400/404，看起来像
+             * 「配置错了」其实只是还没选模型。这里退化成拉一次 /models：
+             * 同样能验证「网络通 + Key 对」，而且不消耗 token。
+             */
+            val r = if (cfg.model.isBlank()) {
+                runCatching {
+                    val models = client.listModels()
+                    AiClient.TestResult(
+                        ok = true,
+                        message = "认证正常（拉到 ${models.size} 个模型）· 选好模型名后可再测完整连通",
+                        echo = null,
+                    )
+                }.getOrElse { e ->
+                    /* getOrElse 的 lambda 收 Throwable，explain 要 Exception */
+                    AiClient.TestResult(
+                        ok = false,
+                        message = if (e is Exception) client.explain(e) else (e.message ?: "未知错误"),
+                    )
+                }
+            } else {
+                client.test()
+            }
+            /*
+             * 把结果记进配置。
+             *
+             * [AiConfig.lastTestOk] / [AiConfig.lastTestMessage] /
+             * [AiConfig.lastTestAt] 三个属性早就定义好了（按供应商隔离，
+             * 切走再切回不会串），但一直没人写 —— 于是设置页的
+             * 「上次测试通过 / 未测试」永远显示初始值，刷新一下就丢。
+             */
+            cfg.lastTestOk = r.ok
+            cfg.lastTestMessage = r.message
+            cfg.lastTestAt = System.currentTimeMillis()
+            JSONObject().apply {
+                put("ok", r.ok)
+                put("message", r.message)
+                r.echo?.let { put("echo", it) }
+                put("model", cfg.model)
+            }.toString()
+        }.getOrElse { err(it) }
+    }
+
+    /**
+     * 检查更新：问 GitHub Releases 有没有比当前新的版本。
+     *
+     * ## 为什么查 Releases 而不是 commit
+     *
+     * 用户要的是「能装的包」——Releases 里挂着 APK 才算可用更新，
+     * commit 只能说明代码变了。
+     *
+     * 仓库没发过 Release 时 API 返回 404，这不是错误，是「还没有发布版本」，
+     * 要如实说出来，别让用户以为是网络挂了。
+     */
+    suspend fun checkUpdate(): String = withContext(Dispatchers.IO) {
+        runCatching {
+            val ctx = ctx()
+            val current = runCatching {
+                ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName
+            }.getOrNull().orEmpty().ifBlank { "0" }
+
+            val req = okhttp3.Request.Builder()
+                .url("https://api.github.com/repos/Superco01-Ti/soplayer/releases/latest")
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "SoPlayer/" + current)
+                .build()
+
+            okhttp3.OkHttpClient.Builder()
+                .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+                .newCall(req).execute().use { resp ->
+                    if (resp.code == 404) {
+                        return@use JSONObject().apply {
+                            put("ok", true)
+                            put("hasRelease", false)
+                            put("current", current)
+                            put("message", "还没有发布版本")
+                        }
+                    }
+                    if (!resp.isSuccessful) {
+                        return@use JSONObject().apply {
+                            put("ok", false)
+                            put("current", current)
+                            put("error", "检查失败（HTTP " + resp.code + "）")
+                        }
+                    }
+                    val body = resp.body?.string().orEmpty()
+                    val json = JSONObject(body)
+                    val tag = json.optString("tag_name").trim().trimStart('v', 'V')
+                    val url = json.optString("html_url")
+                    /* 版本比较只看数字段，够用且不会因为后缀差异误判 */
+                    val newer = compareVersion(tag, current) > 0
+                    android.util.Log.i(
+                        "UpdateCheck",
+                        "current=" + current + " latest=" + tag + " hasUpdate=" + newer,
+                    )
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("hasRelease", true)
+                        put("current", current)
+                        put("latest", tag)
+                        put("url", url)
+                        put("hasUpdate", newer)
+                        put("message", if (newer) "发现新版本 " + tag else "已是最新")
+                    }
+                }
+        }.getOrElse { e ->
+            err(e)
+        }.toString()
+    }
+
+    /** 逐段比版本号（`1.2.3` vs `1.2.10`）。返回 >0 表示 a 更新。 */
+    private fun compareVersion(a: String, b: String): Int {
+        val pa = a.split('.', '-', '+')
+        val pb = b.split('.', '-', '+')
+        for (i in 0 until maxOf(pa.size, pb.size)) {
+            val x = pa.getOrNull(i)?.toIntOrNull() ?: 0
+            val y = pb.getOrNull(i)?.toIntOrNull() ?: 0
+            if (x != y) return x - y
+        }
+        return 0
+    }
+
+    // ============================================================ 自建源管理
+
+    /**
+     * 自建源列表 → JSON（网盘页源列表用）。
+     *
+     * 夸克本身不在这里 —— 它是内置的，永远在，由 [account] 描述。
+     */
+    fun externalSources(): String = runCatching {
+        val store = ExternalSourceStore(ctx())
+        JSONObject().apply {
+            put("ok", true)
+            put("items", JSONArray().also { arr ->
+                store.all().forEach { a ->
+                    arr.put(JSONObject().apply {
+                        put("id", a.id)
+                        put("kind", a.kind.name.lowercase())
+                        put("displayName", a.displayName)
+                        put("baseUrl", a.baseUrl)
+                        put("enabled", a.enabled)
+                    })
+                }
+            })
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * 启用 / 停用一个自建源。
+     *
+     * 停用后源不出现在别的地方（媒体库也不该显示它的内容），
+     * 但配置还在 —— 随时能再启用。
+     */
+    fun setSourceEnabled(id: String, enabled: Boolean): String = runCatching {
+        val store = ExternalSourceStore(ctx())
+        val acc = store.find(id) ?: throw IllegalArgumentException("找不到这个源")
+        store.setEnabled(id, enabled)
+        JSONObject().apply {
+            put("ok", true)
+            put("id", id)
+            put("enabled", enabled)
+            put("displayName", acc.displayName)
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /**
+     * 移除一个自建源。
+     *
+     * 绑定表里的记录**保留** —— 源没了，历史绑定还在，
+     * 用户把这个源加回来时历史内容还能认回来。
+     * （真要清理是另一件事，不该在「移除源」时顺手做。）
+     */
+    fun removeSource(id: String): String = runCatching {
+        val store = ExternalSourceStore(ctx())
+        val acc = store.find(id) ?: throw IllegalArgumentException("找不到这个源")
+        store.remove(id)
+        JSONObject().apply {
+            put("ok", true)
+            put("id", id)
+            put("displayName", acc.displayName)
+        }.toString()
+    }.getOrElse { err(it) }
+
+    // ============================================================ 搜索历史
+
+    /** 清空搜索历史。 */
+    fun clearSearchHistory(): String = runCatching {
+        SearchCache.clear(ctx())
+        JSONObject().apply {
+            put("ok", true)
+        }.toString()
+    }.getOrElse { err(it) }
+
+    // ============================================================ 缩略图
+
+    /**
+     * 视频缩略图。
+     *
+     * ## 为什么返回 base64 而不是 URL
+     *
+     * 夸克的缩略图是两步跳转，CDN 地址里的 `auth_key` **约 3 小时过期**
+     * （见 [ThumbStore] 的说明）。直接把 CDN 地址发给页面，
+     * 过一会儿列表就全是裂图。
+     *
+     * 正确做法：字节下载下来存本地，页面拿到的永远是新鲜的。
+     * 但 WebView 拿不到本地文件路径（assets 是只读的），所以这里
+     * 走 base64 内联 —— 体积小（缩略图几十 KB），一次传输到位。
+     *
+     * @return `{"ok":true,"data":"<base64>"}`，没有缩略图时 ok=true 但 data 为空
+     */
+    suspend fun thumbnail(fid: String): String = withContext(Dispatchers.IO) {
+        runCatching {
+            val thumbs = ThumbStore.underFiles(ctx().filesDir)
+            /* 缓存里有就直接用，不重复请求 */
+            val cached = if (thumbs.has(fid)) thumbs.read(fid) else null
+            val bytes = cached ?: run {
+                val cookie = CookieStore(ctx()).cookie
+                if (cookie.isBlank()) return@run null
+                quark.fetchThumbnail(cookie, fid)?.also { thumbs.save(fid, it) }
+            }
+            JSONObject().apply {
+                put("ok", true)
+                put("fid", fid)
+                put("data", bytes?.let {
+                    android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)
+                }.orEmpty())
+            }.toString()
+        }.getOrElse { err(it) }
+    }
+
+    /**
+     * 拉取服务端可用的模型列表。
+     *
+     * `/models` 是元数据接口，不消耗 token。
+     *
+     * ## 返回空列表意味着什么
+     *
+     * OpenAI 兼容协议里 `/models` 是**可选**的 —— 有些代理没实现，
+     * 返回 404。这时后端返回空列表，**不能判定「配置有错」**，
+     * 用户手填模型名就行。
+     *
+     * 所以前端要区分「拉失败」和「这家不支持」：
+     * 前者给提示，后者静默提示手填。
+     */
+    suspend fun listAiModels(
+        providerId: String = "",
+        baseUrl: String = "",
+        apiKey: String = "",
+        model: String = "",
+    ): String = withContext(Dispatchers.IO) {
+        runCatching {
+            /*
+             * 用「已保存配置 + 表单草稿」构造：用户填完 Key 不点保存，
+             * 直接点拉列表也要能拉到。草稿不落盘。
+             */
+            val cfg = AiConfig(ctx(), AiConfig.Draft(providerId, baseUrl, apiKey, model))
+            /*
+             * 这里**不能**用 cfg.isReady 当门槛。
+             *
+             * isReady 要求 model 也非空，而用户点「拉取列表」正是为了
+             * 拿到模型名 —— 用 isReady 判断就成死锁：填了 Key 也永远
+             * 提示「先填齐服务商、Key 和模型」，模型名却没处可填。
+             *
+             * /models 只需要端点 + Key。
+             */
+            if (cfg.baseUrl.isBlank()) {
+                return@runCatching err("先填接口地址（Base URL）")
+            }
+            if (cfg.apiKey.isBlank()) {
+                return@runCatching err("先填 API Key")
+            }
+            val client = AiClient(cfg)
+            val models = client.listModels()
+            JSONObject().apply {
+                put("ok", true)
+                put("models", JSONArray().also { arr -> models.forEach { arr.put(it) } })
+                put("count", models.size)
+                /*
+                 * 空列表只有一种含义：**这家没实现 /models**。
+                 * Key 错了会抛异常（见 AiClient.listModels），
+                 * 不会走到这里。
+                 */
+                put("hint", if (models.isEmpty()) "这家没提供模型列表，手填模型名即可" else "")
+            }.toString()
+        }.getOrElse { err(it) }
+    }
+
+    private fun err(e: Throwable): String = err(e.message ?: "操作失败")
+
+    /**
+     * 失败响应（给定原因，不是异常）。
+     *
+     * ## 为什么同时给 `error` 和 `message`（真机 bug）
+     *
+     * 页面读的字段名不统一：有的读 `error`，有的读 `message`。
+     * 早先这里只给 `error`，于是「测试连通性」这类读 `message` 的地方
+     * 拿不到文案，兜底显示成「未知错误」—— 真实原因（没填齐 / Key 不对 /
+     * 网络不通）全被吞掉，用户完全没法排查。
+     *
+     * 两个字段给同一句话，两种读法都能拿到。
+     */
+    private fun err(message: String): String = JSONObject().apply {
+        put("ok", false)
+        put("error", message)
+        put("message", message)
+    }.toString()
+}

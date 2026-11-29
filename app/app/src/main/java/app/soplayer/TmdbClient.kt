@@ -1,0 +1,1078 @@
+package app.soplayer
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+/**
+ * TMDB 客户端。
+ *
+ * ## 法律边界（别随手改）
+ *
+ * 《TMDB API Terms of Use》的要求，逐条对应到实现：
+ *
+ * | 条款 | 落地 |
+ * |---|---|
+ * | 必须署名 + 声明未获认可 | UI 层放声明，见 [ATTRIBUTION] |
+ * | 缓存不得超 6 个月 | 调用方的缓存层负责，本类不缓存 |
+ * | 禁止用于 AI/ML 训练 | 不喂给它任何训练用途 |
+ * | 商业用途需单独协议 | 内部商业 key 的事，与本类无关 |
+ *
+ * ## 语言感知：最容易踩的坑
+ *
+ * TMDB 的 `language` 参数**只影响返回的显示字段，不影响搜索匹配**。
+ *
+ * 具体表现：用 `language=zh-CN` 搜 `VisionQuest`，返回的 `name`
+ * 是中文译名「幻影任务」—— 和文件名对不上。如果比对只看 `name`，
+ * 会误判成「没搜到」，然后再去试别的语言，白跑一轮。
+ *
+ * 所以比对必须用 `original_title` / `original_name`（原文名）。
+ * 本地化名只用于展示。
+ *
+ * ## 搜索策略：两轮，最多 2 次请求
+ *
+ * ```
+ * 1. language=zh-CN   → 中文剧走这条
+ * 2. language=en-US   → 英文剧、中文搜不到的走这条
+ * ```
+ *
+ * 两轮都拿到结果时，按 `original_title` 与文件名的接近程度选。
+ *
+ * ## 两种凭证，一个入口（自动识别）
+ *
+ * TMDB 给两样东西，都能用来认证**同一个账号**，功能等价：
+ *
+ * | 名字 | 形态 | 认证方式 |
+ * |---|---|---|
+ * | API Key (v3 auth) | 32 位十六进制 | `?api_key=xxx` 查询参数 |
+ * | API Read Access Token (v4) | `eyJ` 开头的 JWT | `Authorization: Bearer xxx` 头 |
+ *
+ * **不设两个输入框。** 两个框会让用户以为「两个都要填」，
+ * 而实际上它们是二选一。用户手里通常只有其中一个 ——
+ * TMDB 页面上 v4 token 更显眼，很多人复制的是它。
+ *
+ * 所以按前缀自动判断，用户粘哪个都行。
+ *
+ * 这两种方式都实测验证过（2026-11，同一个账号）：
+ * v3 走查询参数、v4 走 Bearer 头，返回结果完全一致。
+ */
+class TmdbClient(
+    /** v3 的 32 位十六进制 key，或 v4 的 `eyJ` 开头 token。两种都接受。 */
+    credential: String,
+    private val client: OkHttpClient = defaultClient(),
+    /**
+     * API 主机列表，按优先级排列。
+     *
+     * ## 为什么要多个（真机实测 2026-11）
+     *
+     * TMDB 有**两个官方域名**，国内可达性完全不同：
+     *
+     * | 域名 | 无代理实测 |
+     * |---|---|
+     * | `api.tmdb.org` | ✅ 200，1.1 秒 |
+     * | `api.themoviedb.org` | ❌ 超时 15 秒 |
+     *
+     * 早先硬编码 `api.themoviedb.org` —— 关掉代理后整个刮削不可用。
+     *
+     * ## 降级策略
+     *
+     * 按顺序试，第一个成功的就用它，并**记住**（后续请求直接走它，
+     * 不用每次都等超时）。失败的会被跳过，但不会永久拉黑 ——
+     * 网络环境会变（开关代理），下次会话重新试。
+     */
+    hosts: List<String> = DEFAULT_HOSTS,
+) {
+
+    private val apiKey: String = credential.trim()
+
+    /**
+     * 候选主机。
+     *
+     * 用户可以通过 [ScrapeConfig.tmdbHost] 覆盖，比如填自己的反代。
+     */
+    private val candidateHosts: List<String> = hosts.ifEmpty { DEFAULT_HOSTS }
+
+    /**
+     * 当前选中的主机。null 表示还没试出来。
+     *
+     * 用 `@Volatile` 是因为它被多个协程读写（搜索是并发跑的），
+     * 需要保证可见性。
+     */
+    @Volatile
+    private var activeHost: String? = null
+
+    /**
+     * 是不是 v4 的 Bearer token。
+     *
+     * ## 为什么用前缀判断而不是长度
+     *
+     * JWT 是 `header.payload.signature` 三段 base64url，**长度可变**
+     * （payload 里含账号 id、时间戳，长度不固定）。而 v3 key 的长度
+     * 也不保证永远是 32 —— 用长度判断早晚出错。
+     *
+     * `eyJ` 是 base64url 编码的 `{"`（JWT header 的开头必然是
+     * `{"alg":...`），这是 JWT 的稳定特征，不会误判。
+     */
+    private val isV4Token: Boolean = apiKey.startsWith("eyJ")
+
+    /**
+     * 构造一个带认证的请求。
+     *
+     * 两种凭证的认证位置**不同且互斥**：
+     *   · v3 → 查询参数 `api_key`
+     *   · v4 → 请求头 `Authorization: Bearer`
+     *
+     * 不能两个都加：v4 请求里带 `api_key` 参数不会报错，但 TMDB
+     * 会按无效 key 处理，返回 401 —— 那种失败很难从错误信息里
+     * 看出真实原因。
+     */
+    private fun buildRequest(urlBuilder: HttpUrl.Builder): Request {
+        val url: HttpUrl
+        val req = Request.Builder().header("Accept", "application/json")
+
+        if (isV4Token) {
+            url = urlBuilder.build()
+            req.header("Authorization", "Bearer $apiKey")
+        } else {
+            url = urlBuilder.addQueryParameter("api_key", apiKey).build()
+        }
+
+        return req.url(url).get().build()
+    }
+
+    /**
+     * 按候选顺序发请求，第一个成功的就用它。
+     *
+     * ## 为什么不只是「换个域名重试」
+     *
+     * 这个降级有两层意义：
+     *
+     * 1. **容错**：某个域名在当前网络下不通（DNS 污染、超时）
+     * 2. **选优**：记住第一个成功的，后续请求直接走它，
+     *    不用每次都先等 15 秒超时
+     *
+     * ## 失败的定义
+     *
+     * 只看「有没有拿到 HTTP 响应」：
+     *   · 连不上 / 超时 / DNS 失败 → 换下一个域名
+     *   · 拿到 401 / 404 这类**业务错误** → 不再换
+     *     （换域名也一样，key 不对就是不对）
+     *
+     * @param pathBuilder 给定 host 后构造完整 URL
+     * @param onBody 拿到成功响应后的解析
+     */
+    private suspend fun <T> requestWithFallback(
+        pathBuilder: (host: String) -> HttpUrl.Builder,
+        onBody: (body: String) -> T,
+    ): T? = withContext(Dispatchers.IO) {
+        /*
+         * 先试当前选中的主机。
+         *
+         * 选出来之后就固定用它 —— 不再每次遍历候选列表，
+         * 否则每次请求都要先等第一个域名超时。
+         */
+        val current = activeHost
+        val order = if (current != null) {
+            listOf(current) + candidateHosts.filter { it != current }
+        } else {
+            candidateHosts
+        }
+
+        for (host in order) {
+            val req = buildRequest(pathBuilder(host))
+            try {
+                client.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+
+                    if (resp.isSuccessful) {
+                        activeHost = host
+                        return@withContext onBody(body)
+                    }
+
+                    /*
+                     * 4xx/5xx：域名是通的，是业务层面的错。
+                     *
+                     * 不换域名重试 —— 换一个也是同样的错，
+                     * 只会让用户多等几轮。
+                     */
+                    android.util.Log.w(
+                        "Scrape",
+                        "TMDB $host 返回 HTTP ${resp.code}：${body.take(120)}",
+                    )
+                    return@withContext null
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                /*
+                 * 网络层失败（DNS / 超时 / 连接重置）→ 换下一个域名。
+                 */
+                android.util.Log.w("Scrape", "TMDB $host 不可达：${e.message}")
+            }
+        }
+
+        null
+    }
+
+    // ============================================================ 数据模型
+
+    /**
+     * 一个候选条目。
+     *
+     * 字段刻意精简 —— 只要匹配用得上的。海报、简介这些属于
+     * 「详情」接口，不在搜索结果里拿。
+     */
+    data class Candidate(
+        val id: Int,
+        /** 按请求语言本地化的名字。展示用。 */
+        val localizedName: String,
+        /** 原文名。**比对用这个**。 */
+        val originalName: String,
+        /** 2 = 电影，3 = 剧集 */
+        val mediaType: Int,
+        val year: Int?,
+        /** 热度。多个候选分数接近时用来打破平局。 */
+        val popularity: Double,
+        /**
+         * 类型 id 列表。来自搜索响应的 `genre_ids`。
+         *
+         * ## 为什么搜索也要它（Master 要的「类型精确到综艺」）
+         *
+         * 搜索结果里综艺和剧集的 mediaType 都是 3，光看 mediaType
+         * 分不出来 —— 「披荆斩棘」在搜索列表里会显示成「剧集」。
+         *
+         * 实测 TMDB 搜索响应带 `genre_ids`：
+         * ```
+         * 披荆斩棘   genre_ids=[10764]        ← 真人秀
+         * 凡人修仙传 genre_ids=[16, 10759]    ← 动画
+         * ```
+         * 所以不额外发请求就能标对。
+         */
+        val genreIds: List<Int> = emptyList(),
+        /**
+         * 海报路径。搜索响应自带 `poster_path`，存下来给手动认领面板
+         * 直接显示缩略图 —— 用户靠海报一眼认出「我要的是 2026 电影版
+         * 还是 1997 剧集版」，不用等进详情。
+         */
+        val posterPath: String? = null,
+    ) {
+        val isTv: Boolean get() = mediaType == 3
+
+        /**
+         * 是不是综艺（真人秀）。
+         *
+         * 判据和 [Detail.isVariety] 一致：genre 含 10764。
+         * 搜索响应没有 `type` 字段，只有 genre —— 够用了。
+         */
+        val isVariety: Boolean get() = isTv && GENRE_REALITY in genreIds
+
+        /** 展示用的类型文案：综艺 / 电影 / 剧集。 */
+        val typeLabel: String
+            get() = when {
+                !isTv -> "电影"
+                isVariety -> "综艺"
+                else -> "剧集"
+            }
+    }
+
+    /**
+     * 一次搜索的结果。
+     *
+     * @param candidates 已按匹配分数从高到低排序
+     * @param scored     带分数的候选（内部用）
+     */
+    data class SearchResult(
+        val candidates: List<Candidate>,
+        val query: String,
+        val language: String,
+    ) {
+        val best: Candidate? get() = candidates.firstOrNull()
+        val isEmpty: Boolean get() = candidates.isEmpty()
+    }
+
+    // ============================================================ 搜索
+
+    /**
+     * 搜索剧集。
+     *
+     * @param query 候选片名（来自 [NameParser] 的某个 candidate）
+     * @param year  文件名里解析出的年份，用于消歧
+     */
+    suspend fun searchTv(query: String, year: Int? = null): List<Candidate> =
+        search(query, tv = true, year = year)
+
+    /** 搜索电影。 */
+    suspend fun searchMovie(query: String, year: Int? = null): List<Candidate> =
+        search(query, tv = false, year = year)
+
+    /**
+     * 两轮语言搜索，返回合并后的结果。
+     *
+     * ## 为什么合并而不是「先中文，空了才试英文」
+     *
+     * 有些英文剧在 zh-CN 下也能搜到（返回中文译名），但
+     * `original_name` 和文件名完全一致 —— 这种情况中文那轮就够了。
+     *
+     * 但有些剧中文译名和原名差太远，中文那轮虽然返回了结果，
+     * 却排不到前面。所以两轮都跑，按 `original_name` 相似度统一排序，
+     * 谁更像谁在前。
+     *
+     * 代价是最多 2 次请求。相比每集都重新搜（24 集 × 2 = 48 次），
+     * 这点开销不算什么 —— 而且调用方缓存后一次目录只跑一次。
+     */
+    suspend fun searchBothLanguages(
+        query: String,
+        tv: Boolean,
+        year: Int? = null,
+    ): List<Candidate> {
+        /*
+         * 两轮搜索都用 runCatching 兜住。
+         *
+         * ## 为什么这里必须留日志（踩过）
+         *
+         * 早先只有 `runCatching { ... }.getOrDefault(emptyList())` ——
+         * 异常被吞得干干净净。真机上表现为「搜索返回 0 条」，
+         * 完全看不出是网络问题、key 问题还是 JSON 解析问题。
+         *
+         * 排查时我在上层加了探针，但上层只能看到「0 条」，
+         * 看不到原因 —— 白花了两轮编译装机。
+         *
+         * 所以失败必须留痕，哪怕调用方不关心。
+         */
+        val zh = try {
+            search(query, tv, year, language = "zh-CN")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("Scrape", "TMDB zh-CN 搜索「$query」失败：${e.message}")
+            emptyList()
+        }
+
+        val en = try {
+            search(query, tv, year, language = "en-US")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("Scrape", "TMDB en-US 搜索「$query」失败：${e.message}")
+            emptyList()
+        }
+
+        /*
+         * 按 id 去重：同一条目在两轮里都会返回，但 localizedName 不同。
+         * 保留先出现的那份（中文轮的，名字更适合展示）。
+         */
+        val seen = HashSet<Int>()
+        val merged = ArrayList<Candidate>(zh.size + en.size)
+        for (c in zh + en) {
+            if (seen.add(c.id)) merged.add(c)
+        }
+        return merged
+    }
+
+    private suspend fun search(
+        query: String,
+        tv: Boolean,
+        year: Int?,
+        language: String = "zh-CN",
+    ): List<Candidate> {
+        val found = requestWithFallback(
+            pathBuilder = { host ->
+                HttpUrl.Builder()
+                    .scheme("https")
+                    .host(host)
+                    .addPathSegment("3")
+                    .addPathSegment("search")
+                    .addPathSegment(if (tv) "tv" else "movie")
+                    .addQueryParameter("query", query)
+                    .addQueryParameter("language", language)
+                    .addQueryParameter("include_adult", "false")
+                    .apply {
+                        if (year != null) {
+                            // 剧集用 first_air_date_year，电影用 year —— TMDB 的两个接口
+                            // 参数名不一样，混用会静默失效（不报错，只是筛不掉）
+                            if (tv) addQueryParameter("first_air_date_year", year.toString())
+                            else addQueryParameter("year", year.toString())
+                        }
+                    }
+            },
+            onBody = { body -> parseSearch(body, if (tv) 3 else 2) },
+        )
+
+        /*
+         * 全都不通时返回空列表而不是抛异常。
+         *
+         * 调用方（刮削降级链）本来就把「搜不到」和「网络挂了」
+         * 当成同一件事处理 —— 都是「这一级没结果，往下走」。
+         */
+        return found ?: emptyList()
+    }
+
+    /**
+     * 解析搜索结果。
+     *
+     * 单独抽出来是为了能喂固定 JSON 做单测 —— 不用真打网络。
+     */
+    internal fun parseSearch(json: String, mediaType: Int): List<Candidate> {
+        val root = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            return emptyList()
+        }
+
+        val arr = root.optJSONArray("results") ?: return emptyList()
+        val out = ArrayList<Candidate>(arr.length())
+
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optInt("id", 0)
+            if (id == 0) continue
+
+            // 剧集用 name/first_air_date，电影用 title/release_date
+            val localized = if (mediaType == 3) {
+                o.optString("name")
+            } else {
+                o.optString("title")
+            }
+            val original = if (mediaType == 3) {
+                o.optString("original_name").ifEmpty { localized }
+            } else {
+                o.optString("original_title").ifEmpty { localized }
+            }
+            if (localized.isEmpty() && original.isEmpty()) continue
+
+            val dateStr = if (mediaType == 3) {
+                o.optString("first_air_date")
+            } else {
+                o.optString("release_date")
+            }
+
+            out.add(
+                Candidate(
+                    id = id,
+                    localizedName = localized,
+                    originalName = original,
+                    mediaType = mediaType,
+                    year = parseYear(dateStr),
+                    popularity = o.optDouble("popularity", 0.0),
+                    /*
+                     * genre_ids 用来区分综艺和剧集。
+                     *
+                     * 两者 mediaType 都是 3，只看它就分不出来 ——
+                     * 「披荆斩棘」会显示成「剧集」。实测搜索响应
+                     * 带 genre_ids=[10764]，不额外发请求就能标对。
+                     */
+                    posterPath = o.optString("poster_path").takeIf { it.isNotBlank() },
+                    genreIds = buildList {
+                        o.optJSONArray("genre_ids")?.let { g ->
+                            for (j in 0 until g.length()) {
+                                val v = g.optInt(j, 0)
+                                if (v > 0) add(v)
+                            }
+                        }
+                    },
+                )
+            )
+        }
+
+        return out
+    }
+
+    private fun parseYear(date: String): Int? {
+        if (date.length < 4) return null
+        return date.substring(0, 4).toIntOrNull()
+    }
+
+    // ============================================================ 打分
+
+    /**
+     * 给候选打分，用于从多个同名条目里挑最可能的。
+     *
+     * ## 评分维度
+     *
+     * | 维度 | 分数 | 理由 |
+     * |---|---|---|
+     * | 原文名与查询串完全相同 | +100 | 最强信号 |
+     * | 原文名忽略大小写/空格后相同 | +90 | |
+     * | 原文名互含 | +50 | `让子弹飞` vs `让子弹飞一会儿` |
+     * | 年份命中 | +40 | 几乎一锤定音 |
+     * | 年份差 1 年 | +20 | 跨年上映很正常 |
+     * | 热度归一化 | +0~10 | 只在分数接近时打破平局 |
+     * | 类型不符 | 直接排除 | 调用方指定要 tv 还是 movie |
+     *
+     * ## 为什么热度只占这么点
+     *
+     * 热度高的往往是新片/大片。如果给它高权重，搜「Crash」时
+     * 热门的 2004 版会压倒用户真正要的 1996 版。热度只该在
+     * 其他信号完全相同时起作用。
+     */
+    fun score(query: String, year: Int?, c: Candidate): Double {
+        var s = 0.0
+
+        val q = normalizeForCompare(query)
+        val orig = normalizeForCompare(c.originalName)
+        val local = normalizeForCompare(c.localizedName)
+
+        // 名字匹配：原文名优先（这是语言感知的核心）
+        when {
+            orig == q -> s += 100
+            local == q -> s += 95
+            orig.contains(q) || q.contains(orig) -> s += 50
+            local.contains(q) || q.contains(local) -> s += 45
+        }
+
+        // 年份
+        if (year != null && c.year != null) {
+            val diff = kotlin.math.abs(year - c.year)
+            s += when {
+                diff == 0 -> 40.0
+                diff <= 1 -> 20.0
+                // 差 2 年以上基本可以认为不是同一部
+                else -> -30.0
+            }
+        }
+
+        // 热度（归一化到 0~10），只在其他信号相同时起作用
+        s += (c.popularity.coerceIn(0.0, 1000.0) / 100.0).coerceAtMost(10.0)
+
+        return s
+    }
+
+    /**
+     * 归一化用于比较。
+     *
+     * 只做**最小必要**的处理：小写、去空格、去常见标点。
+     * 不做同义词、不做繁简转换 —— 那些属于「猜测」，一旦猜错
+     * 反而把正确的候选排下去。
+     */
+    private fun normalizeForCompare(s: String): String {
+        return s.lowercase()
+            .replace(Regex("""[\s._\-:：·，,。！!？?'"（）()\[\]【】]"""), "")
+    }
+
+    /**
+     * 排序并返回最佳候选。
+     */
+    fun rank(query: String, year: Int?, candidates: List<Candidate>): List<Candidate> {
+        return candidates.sortedByDescending { score(query, year, it) }
+    }
+
+    // ============================================================ 详情
+
+    /**
+     * 剧集详情里的季列表。
+     *
+     * 用 `/tv/{id}` 而不是 `/tv/{id}/season/{n}` —— 前者一次拿到
+     * 所有季的概要，够用来判断「有没有这一季」。
+     */
+    suspend fun tvSeasons(tvId: Int, language: String = "zh-CN"): List<SeasonInfo> =
+        requestWithFallback(
+            pathBuilder = { host ->
+                HttpUrl.Builder()
+                    .scheme("https")
+                    .host(host)
+                    .addPathSegment("3")
+                    .addPathSegment("tv")
+                    .addPathSegment(tvId.toString())
+                    .addQueryParameter("language", language)
+            },
+            onBody = { body -> parseSeasons(body) },
+        ) ?: emptyList()
+
+    /**
+     * 一季的概要。
+     *
+     * @param airDate 首播日期（`yyyy-MM-dd`）。按年份匹配季号要用它 ——
+     *        综艺的季名常是「2025」而不是「第 5 季」，但 air_date 一定对。
+     */
+    data class SeasonInfo(
+        val number: Int,
+        val episodeCount: Int,
+        val name: String,
+        val airDate: String? = null,
+    )
+
+    /**
+     * 按年份找季号。
+     *
+     * ## 为什么需要（真机：披荆斩棘2025 显示成第 1 季）
+     *
+     * 综艺的季在 TMDB 里是这样：
+     *
+     * ```
+     * S1  第 1 季   2021-08-12
+     * S5  2025     2025-08-08     ← 用户手里这个
+     * S6  2026     2026-08-15
+     * ```
+     *
+     * 目录名「披荆斩棘2025」里的年份是 2025，但原代码一律当第 1 季，
+     * 结果 2025 那季被标成第 1 季 —— 用户看到的季号是错的。
+     *
+     * 判据优先级：
+     * 1. 季名里含年份（`2025` 季名就叫 2025）
+     * 2. 首播日期年份
+     *
+     * @return 匹配到的季号；找不到返回 null（调用方退回默认季）
+     */
+    fun seasonOfYear(seasons: List<SeasonInfo>, year: Int): Int? {
+        if (year <= 0) return null
+        // ① 季名就是年份（综艺最常见）
+        seasons.firstOrNull { it.name.trim() == year.toString() }?.let { return it.number }
+        // ② 季名含年份
+        seasons.firstOrNull { it.name.contains(year.toString()) }?.let { return it.number }
+        // ③ 首播日期年份
+        seasons.firstOrNull { it.airDate?.startsWith(year.toString()) == true }?.let { return it.number }
+        return null
+    }
+    // ============================================================ 单季集列表
+
+    /**
+     * 一集的概要。
+     *
+     * AI 用它验证「第 5 集到底存不存在」「这一集的标题和文件名对得上吗」。
+     */
+    data class EpisodeInfo(
+        val number: Int,
+        val name: String,
+        val overview: String,
+        val airDate: String?,
+        val runtime: Int?,
+        /** 该集剧照的相对路径。选集格子上用。 */
+        val stillPath: String? = null,
+    ) {
+        val stillUrl: String? get() = stillPath?.let { "$IMG_STILL$it" }
+    }
+
+    /**
+     * 某一季的全部集。
+     *
+     * ## 为什么 AI 需要它
+     *
+     * AI 的知识有截止时间。2026 年的《幻视任务》它可能完全不知道，
+     * 但它可以：
+     *
+     * ```
+     * 1. 搜 TMDB → 拿到 tvId=213375、共 8 集
+     * 2. 拉第 1 季的集列表 → 确认第 1~8 集的标题
+     * 3. 拿文件名里的 "No.Strings" 去比对 → 确认是第 1 集
+     * ```
+     *
+     * 有了这个接口，AI 能**自己验证**而不是凭记忆猜。
+     */
+    suspend fun seasonEpisodes(
+        tvId: Int,
+        seasonNumber: Int,
+        language: String = "zh-CN",
+    ): List<EpisodeInfo> = requestWithFallback(
+        pathBuilder = { host ->
+            HttpUrl.Builder()
+                .scheme("https")
+                .host(host)
+                .addPathSegment("3")
+                .addPathSegment("tv")
+                .addPathSegment(tvId.toString())
+                .addPathSegment("season")
+                .addPathSegment(seasonNumber.toString())
+                .addQueryParameter("language", language)
+        },
+        onBody = { body -> parseEpisodes(body) },
+    ) ?: emptyList()
+
+    internal fun parseEpisodes(json: String): List<EpisodeInfo> {
+        val root = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            return emptyList()
+        }
+        val arr = root.optJSONArray("episodes") ?: return emptyList()
+        val out = ArrayList<EpisodeInfo>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val n = o.optInt("episode_number", -1)
+            if (n < 0) continue
+            out.add(
+                EpisodeInfo(
+                    number = n,
+                    name = o.optString("name"),
+                    overview = o.optString("overview"),
+                    airDate = o.optString("air_date").takeIf { it.isNotBlank() },
+                    runtime = o.optInt("runtime", 0).takeIf { it > 0 },
+                    stillPath = o.optString("still_path").takeIf { it.isNotBlank() },
+                )
+            )
+        }
+        return out
+    }
+
+    internal fun parseSeasons(json: String): List<SeasonInfo> {
+        val root = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            return emptyList()
+        }
+        val arr = root.optJSONArray("seasons") ?: return emptyList()
+        val out = ArrayList<SeasonInfo>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val n = o.optInt("season_number", -1)
+            if (n < 0) continue
+            out.add(
+                SeasonInfo(
+                    number = n,
+                    episodeCount = o.optInt("episode_count", 0),
+                    name = o.optString("name"),
+                    // 按年份匹配季号要用它（综艺季名是「2025」不是「第5季」）
+                    airDate = o.optString("air_date").takeIf { it.isNotBlank() },
+                )
+            )
+        }
+        return out
+    }
+
+    // ============================================================ 详情
+
+    /**
+     * 详情里的骨架字段。
+     *
+     * 只取聚合页和详情页真正要显示的 —— 海报、简介、评分、时长。
+     * 演职员、关键词、相似推荐这些等真要用时再加。
+     *
+     * @param posterPath TMDB 的相对路径（`/abc.jpg`），要自己拼 CDN 前缀。
+     *        null 表示该条目没海报 —— 聚合页要能优雅处理这种情况
+     * @param runtime 电影是时长（分钟）；剧集是**单集平均时长**
+     */
+    data class Detail(
+        val id: Int,
+        val mediaType: Int,
+        val title: String,
+        val originalTitle: String,
+        val year: Int?,
+        val overview: String,
+        val posterPath: String?,
+        val backdropPath: String?,
+        val voteAverage: Double,
+        val runtime: Int?,
+        val episodeCount: Int?,
+        val seasonCount: Int?,
+        /**
+         * TMDB 的 `type` 字段。综艺是 `Reality`（强标记）。
+         * 电影没有这个字段，剧集才有。
+         */
+        val showType: String? = null,
+        /**
+         * 类型 id。10764 = 真人秀/综艺。
+         *
+         * 和 [showType] 一起判断综艺：任一命中即算。
+         * 国产综艺 TMDB 未必标 type=Reality，但 genre 通常有 10764。
+         */
+        val genreIds: List<Int> = emptyList(),
+        /**
+         * 头图候选（海报 + 横版大图），详情页顶部 3 张轮换用。
+         *
+         * 来自 `append_to_response=images`。TMDB 一部片常有上百张，
+         * 这里只留投票最高的前几张（见 parseDetail），控制体积。
+         *
+         * 顺序：backdrop 优先（横图铺头图不变形），海报兜底。
+         */
+        val galleryPaths: List<String> = emptyList(),
+        /**
+         * 演职员（取前若干）。来自 `append_to_response=credits`。
+         *
+         * 只存头像路径 + 名字 + 角色 —— 详情页要的就是这些，
+         * 存整个 credits 响应会把几百 KB 塞进绑定缓存。
+         */
+        val cast: List<CastInfo> = emptyList(),
+        /**
+         * 导演（credits.crew 里 job=Director 的第一个）。
+         *
+         * 手动认领面板用它区分同名作品 —— 用户一看导演就知道
+         * 哪个是 2026 电影版、哪个是 1997 剧集版。
+         */
+        val director: String? = null,
+    ) {
+        // 海报墙格子小，w500 够；头图铺满屏宽，必须 w1280
+        val posterUrl: String? get() = posterPath?.let { "$IMG_POSTER$it" }
+        val backdropUrl: String? get() = backdropPath?.let { "$IMG_BACKDROP$it" }
+
+        /** 头图完整 URL（w1280，匹配详情页 320dp 高的显示区域）。 */
+        val galleryUrls: List<String> get() = galleryPaths.mapNotNull { path ->
+            path.takeIf { it.isNotBlank() }?.let { "$IMG_BACKDROP$it" }
+        }
+
+        /** 是不是综艺（真人秀）。 */
+        val isVariety: Boolean
+            get() = showType.equals("Reality", true) || GENRE_REALITY in genreIds
+    }
+
+    /** 演职员摘要（头像 + 名字 + 角色）。 */
+    data class CastInfo(
+        val id: Int,
+        val name: String,
+        val character: String,
+        /** TMDB 头像相对路径。 */
+        val profilePath: String?,
+    ) {
+        val avatarUrl: String? get() = profilePath?.let { "$IMG_AVATAR$it" }
+        val profileUrl: String get() = "https://www.themoviedb.org/person/$id"
+    }
+
+    /**
+     * 请求一条详情。
+     *
+     * 剧集的集数在 `/tv/{id}` 主响应里（搜索结果里没有）。
+     *
+     * ## 为什么一次 append 两样（而不是详情页再发请求）
+     *
+     * `images` 和 `credits` 详情页都要用。分开请求 = 每部片多两次
+     * 往返，而 append 只是让主响应大一点 —— 一次拿全，零额外请求。
+     *
+     * `include_image_language` 必须显式带上：TMDB 默认只回英文和
+     * 无语言图，国产片的中文海报会被漏掉（实测凡人修仙传 150 张
+     * 海报里最好的几张都是 zh）。
+     */
+    suspend fun detail(
+        id: Int,
+        mediaType: Int,
+        language: String = "zh-CN",
+    ): Detail? = requestWithFallback(
+        pathBuilder = { host ->
+            HttpUrl.Builder()
+                .scheme("https")
+                .host(host)
+                .addPathSegment("3")
+                .addPathSegment(if (mediaType == 3) "tv" else "movie")
+                .addPathSegment(id.toString())
+                .addQueryParameter("language", language)
+                .addQueryParameter("append_to_response", "images,credits")
+                .addQueryParameter("include_image_language", "zh,en,null")
+        },
+        onBody = { body -> parseDetail(body, mediaType) },
+    )
+
+    internal fun parseDetail(json: String, mediaType: Int): Detail? {
+        val o = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            return null
+        }
+        val id = o.optInt("id", 0)
+        if (id == 0) return null
+
+        val isTv = mediaType == 3
+        val title = if (isTv) o.optString("name") else o.optString("title")
+        val original = if (isTv) {
+            o.optString("original_name").ifEmpty { title }
+        } else {
+            o.optString("original_title").ifEmpty { title }
+        }
+        val dateStr = if (isTv) {
+            o.optString("first_air_date")
+        } else {
+            o.optString("release_date")
+        }
+
+        return Detail(
+            id = id,
+            mediaType = mediaType,
+            title = title,
+            originalTitle = original,
+            year = if (dateStr.length >= 4) dateStr.substring(0, 4).toIntOrNull() else null,
+            overview = o.optString("overview"),
+            // 空串要归成 null —— optString 对 null 返回 ""
+            posterPath = o.optString("poster_path").takeIf { it.isNotBlank() },
+            backdropPath = o.optString("backdrop_path").takeIf { it.isNotBlank() },
+            voteAverage = o.optDouble("vote_average", 0.0),
+            /*
+             * 电影用 `runtime`，剧集用 `episode_run_time`（数组取第一个）。
+             * 剧集这个字段经常是空数组 —— 那就给 null，
+             * 别编个默认值：界面上不显示比显示「0 分钟」强。
+             */
+            runtime = if (isTv) {
+                o.optJSONArray("episode_run_time")
+                    ?.takeIf { it.length() > 0 }
+                    ?.optInt(0, 0)
+                    ?.takeIf { it > 0 }
+            } else {
+                o.optInt("runtime", 0).takeIf { it > 0 }
+            },
+            episodeCount = o.optInt("number_of_episodes", 0).takeIf { it > 0 },
+            seasonCount = if (isTv) {
+                o.optInt("number_of_seasons", 0).takeIf { it > 0 }
+            } else {
+                null
+            },
+            // 综艺识别：type=Reality 或 genre 含 10764
+            showType = o.optString("type").takeIf { it.isNotBlank() },
+            genreIds = buildList {
+                o.optJSONArray("genres")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.optInt("id", 0)?.let { if (it > 0) add(it) }
+                    }
+                }
+            },
+            // 头图候选 + 演职员：主响应里 append 带回来的，零额外请求
+            galleryPaths = parseGallery(o.optJSONObject("images")),
+            cast = parseCast(o.optJSONObject("credits")),
+            director = parseDirector(o.optJSONObject("credits")),
+        )
+    }
+
+    /**
+     * 从 images 里挑头图候选。
+     *
+     * ## 为什么最多 3 张（不是全部 150 张）
+     *
+     * TMDB 一部片常有上百张海报/横图，全存进 Meta 会让缓存膨胀几十倍，
+     * 而详情页只需要 3 张轮换。按社区投票降序取，横图优先（铺头图
+     * 不变形），横图不够再用海报补，最后加主 poster/backdrop 保底。
+     */
+    private fun parseGallery(images: JSONObject?): List<String> {
+        if (images == null) return emptyList()
+        fun pathsOf(key: String): List<String> {
+            val arr = images.optJSONArray(key) ?: return emptyList()
+            return (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.let { o ->
+                    val path = o.optString("file_path")
+                    val votes = o.optInt("vote_count", 0)
+                    path.takeIf { it.isNotBlank() }?.let { votes to it }
+                }
+            }.sortedByDescending { it.first }.map { it.second }
+        }
+
+        val backdrops = pathsOf("backdrops")
+        val posters = pathsOf("posters")
+        return (backdrops + posters).distinct().take(GALLERY_SIZE)
+    }
+
+    /** 演职员：按 TMDB 给的顺序（主角在前），取前若干。 */
+    private fun parseCast(credits: JSONObject?): List<CastInfo> {
+        val arr = credits?.optJSONArray("cast") ?: return emptyList()
+        return (0 until minOf(arr.length(), CAST_SIZE)).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val name = o.optString("name")
+            if (name.isBlank()) return@mapNotNull null
+            CastInfo(
+                id = o.optInt("id", 0),
+                name = name,
+                character = o.optString("character").ifBlank {
+                    o.optString("known_for_department")
+                },
+                profilePath = o.optString("profile_path").takeIf { it.isNotBlank() },
+            )
+        }
+    }
+
+    /**
+     * 导演：credits.crew 里 job=Director 的第一个。
+     *
+     * 剧集可能没有 crew（TMDB 电视剧详情常常不给），返回 null，
+     * 面板上就不显示「导演」这一行 —— 不编造。
+     */
+    private fun parseDirector(credits: JSONObject?): String? {
+        val arr = credits?.optJSONArray("crew") ?: return null
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (!o.optString("job").equals("Director", true)) continue
+            val name = o.optString("name")
+            if (name.isNotBlank()) return name
+        }
+        return null
+    }
+
+    // ============================================================ 公司
+
+    companion object {
+        /** TMDB genre id：真人秀/综艺。 */
+        /**
+         * TMDB genre id：真人秀/综艺。
+         *
+         * internal 而不是 private：`Candidate.isVariety` 也要用它 ——
+         * 搜索结果的类型标签得靠它区分综艺和剧集。
+         */
+        internal const val GENRE_REALITY = 10764
+
+        /** 详情页头图轮换张数。 */
+        private const val GALLERY_SIZE = 3
+
+        /**
+         * 演职员头像列表最多存几个。
+         *
+         * 从 12 放宽到 20：真机实测凡人修仙传 TMDB 有 34 人，
+         * 12 个截断得太多；而横滑列表本来就该让人多划几个。
+         * 20 是「够看又不撑爆缓存」的折中 —— 每条只存 id/名字/
+         * 角色/头像路径四个字段，20 条也就几 KB。
+         */
+        private const val CAST_SIZE = 20
+
+        /**
+         * 默认 API 主机，按优先级排列。
+         *
+         * ## 顺序为什么是这个（2026-11 真机实测，无代理）
+         *
+         * | 域名 | 结果 |
+         * |---|---|
+         * | `api.tmdb.org` | ✅ 200，1.1 秒 |
+         * | `api.themoviedb.org` | ❌ 超时 15 秒 |
+         *
+         * `api.tmdb.org` 是 TMDB 的**官方域名之一**，返回的数据和
+         * `api.themoviedb.org` 完全一样 —— 不是第三方镜像，
+         * 所以不存在「镜像数据过期」的风险。
+         *
+         * 国内无代理时只有前者通，所以它排第一。
+         * 后者留作备选：有代理的环境下两者都通。
+         *
+         * 实测命令（手机直连，无代理）：
+         * ```
+         * curl -s -o /dev/null -w '%{http_code} %{time_total}s' \
+         *   'https://api.tmdb.org/3/movie/14161?api_key=...'
+         * → 200 1.104419s
+         * ```
+         */
+        val DEFAULT_HOSTS = listOf(
+            "api.tmdb.org",
+            "api.themoviedb.org",
+        )
+
+        /*
+         * TMDB 图片尺寸按用途分级。
+         *
+         * 之前所有图一律 w500，结果详情页 320dp 高的头图拿到的是
+         * 500x281 —— 铺在 1280px 宽的屏幕上放大近 3 倍，糊得明显。
+         *
+         * 真机实测「流氓读书会」头图各档位字节数：
+         *   w500     46 KB   500x281   ← 原来用的，糊
+         *   w780     98 KB   780x439
+         *   w1280   206 KB  1280x720   ← 头图用它，正好匹配屏宽
+         *   original 557 KB  2000x1125 ← 太大，不值
+         *
+         * 选_sizes 的原则：显示区域需要多大就拿多大，不多拿一字节。
+         */
+        private const val IMAGE_CDN = "https://image.tmdb.org/t/p/"
+        const val IMG_POSTER = IMAGE_CDN + "w500"     // 海报墙格子
+        const val IMG_BACKDROP = IMAGE_CDN + "w1280"  // 详情页头图
+        const val IMG_STILL = IMAGE_CDN + "w780"      // 选集剧照
+        const val IMG_AVATAR = IMAGE_CDN + "w185"     // 演职员头像
+
+        /**
+         * 必须显示在 UI 上的署名声明。
+         *
+         * TMDB 条款第 3 条原文要求：
+         *
+         * > This [website, program, service, application, product] uses
+         * > TMDB and the TMDB APIs but is not endorsed, certified, or
+         * > otherwise approved by TMDB.
+         *
+         * 不给会被视为违约，不只是「不好看」。
+         */
+        const val ATTRIBUTION =
+            "本应用使用 TMDB 与 TMDB API，但未获 TMDB 认可、认证或批准。"
+
+        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+}

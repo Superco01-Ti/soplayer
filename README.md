@@ -1,4 +1,4 @@
-# quarkcinema / SoPlayer
+# SoPlayer
 
 Android 影视播放器。把网盘里的片子当本地库来管：浏览、刮削成海报墙、直接播。
 
@@ -21,7 +21,7 @@ design/ui-templates/     界面唯一源码（HTML/CSS/JS）
 app/src/main/assets/ui/  WebView 加载的产物（构建生成，勿手改）
 app/src/main/assets/ui-bridge/   页面脚本 + 桥接
 
-app/src/main/java/app/quarkcinema/
+app/src/main/java/app/soplayer/
   WebUiHost.kt        WebView 池（4 个 tab + 1 个 sub，切换零重载）
   VlcEngine / VlcPlayerScreen   播放内核与播放页
   QuarkApi           网盘接口

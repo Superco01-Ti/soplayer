@@ -101,7 +101,7 @@ async function fetchUpstream(keyword, signal) {
       signal: composed,
       headers: {
         accept: 'text/event-stream',
-        'user-agent': 'Mozilla/5.0 (compatible; quarkcinema/0.1)',
+        'user-agent': 'Mozilla/5.0 (compatible; soplayer/0.1)',
       },
     })
 

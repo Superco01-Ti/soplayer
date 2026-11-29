@@ -358,6 +358,30 @@
      * 切个静态态就完了。真实要调后端 ScrapeRunner.start()，
      * 进度由原生推回 window.__onScrapeState。
      */
+
+    /*
+     * 右上角「刮削」入口。
+     *
+     * ## 为什么必须拦
+     *
+     * 设计稿里它是 `<a href="home.html?state=setup">` —— 可点原型靠导航
+     * 换状态。但 home.html 是 root tab，运行时这个 href 会被当成**整页重载**，
+     * 重载后 state 参数又没人读，表现就是「点了没反应」。
+     *
+     * 这里在 **capture 阶段**拦掉：既阻止 bridge 的 a[href] 处理，
+     * 也阻止浏览器默认导航，然后直接把 data-state 切到 setup 打开面板。
+     * 用 capture 是因为 bridge 的监听挂在冒泡阶段，晚了就被抢走。
+     */
+    (function () {
+      var entry = B.q('.scrape-entry');
+      if (!entry) return;
+      entry.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        document.documentElement.setAttribute('data-state', 'setup');
+      }, true);
+    })();
+
     var startBtn = B.q('.scrape-sheet .sheet-actions .btn-fill');
     if (startBtn) {
       startBtn.removeAttribute('href');

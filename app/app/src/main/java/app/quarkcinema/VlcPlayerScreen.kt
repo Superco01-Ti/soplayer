@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -71,9 +72,9 @@ import org.videolan.libvlc.MediaPlayer
 /**
  * 基于 LibVLC 的播放页。
  *
- * ## 这个文件为什么不用 `LocalAppColors`
+ * ## 这个文件为什么只接一半 `LocalAppColors`
  *
- * 全站其余页面都接了主题（见 `Theme.kt`），这里**刻意不接**。
+ * 全站其余页面都用主题色（见 `Theme.kt`），这里**只接强调色**：
  *
  * 理由：本文件的 UI 全部是**浮在视频画面上**的浮层 —— 控制栏、
  * 画质面板、字幕面板、播放列表、锁定按钮。它们的「背景」是
@@ -83,7 +84,13 @@ import org.videolan.libvlc.MediaPlayer
  * 也是播放器的行业惯例（YouTube / B站 / Netflix 都如此）。
  * 若浅色主题下改成白底深字，遇到白画面就彻底看不见了。
  *
- * 所以这里约 59 处写死色值是有意为之。**不要来「统一」它。**
+ * 所以底与字（半透明黑 + 浅色/灰字）仍然写死，**不要来「统一」它们**。
+ *
+ * ## 强调色跟随主题
+ *
+ * 唯一例外是**强调色**（进度条、选中项、高亮按钮）：它不承担正文可读性，
+ * 只做点缀，黑底上换成主题 accent 的提亮版即可保住辨识度，同时让
+ * 播放器与 App 配色一致 —— 见 `overlayAccent()`。
  *
  * 真正需要跟随主题的只有页面外的部分（比如退出播放器后回到的列表），
  * 那些在别的文件里。
@@ -1784,7 +1791,7 @@ fun VlcPlayerScreen(
                             Icons.Filled.ClosedCaption,
                             "字幕",
                             tint = if (subtitleIndex >= 0 || embeddedSubId >= 0) {
-                                Color(0xFF5B6EF5)
+                                overlayAccent()
                             } else {
                                 Color.White
                             },
@@ -2777,7 +2784,7 @@ fun VlcPlayerScreen(
                         modifier = Modifier
                             .fillMaxWidth(frac)
                             .height(3.dp)
-                            .background(Color(0xFF5B6EF5), shape = RoundedCornerShape(2.dp)),
+                            .background(overlayAccent(), shape = RoundedCornerShape(2.dp)),
                     )
                 }
             }
@@ -3006,6 +3013,16 @@ fun VlcPlayerScreen(
                             .weight(1f)
                             .height(24.dp)
                             .padding(horizontal = 8.dp),
+                        /*
+                         * 强调色跟随 App 主题：不传的话 Material3 用
+                         * colorScheme.primary（默认紫），跟主题完全无关。
+                         * 轨道底仍是半透明白，保证任意画面上都看得见。
+                         */
+                        colors = SliderDefaults.colors(
+                            thumbColor = overlayAccent(),
+                            activeTrackColor = overlayAccent(),
+                            inactiveTrackColor = Color(0x33FFFFFF),
+                        ),
                     )
                     Text(
                         formatTimeVlc(durationMs),
@@ -3114,7 +3131,7 @@ fun VlcPlayerScreen(
                                  * 蓝色让它看起来像个能操作的控件，
                                  * 而不是一段静态说明文字。
                                  */
-                                color = Color(0xFF5B6EF5),
+                                color = overlayAccent(),
                                 fontSize = (12 * scale).sp,
                                 modifier = Modifier
                                     .clickable {
@@ -3157,7 +3174,7 @@ fun VlcPlayerScreen(
                             color = if (isBoosted ||
                                 kotlin.math.abs(realRate - 1f) >= 0.01f
                             ) {
-                                Color(0xFF5B6EF5)
+                                overlayAccent()
                             } else {
                                 Color(0xFFE8EDF7)
                             },
@@ -3369,7 +3386,7 @@ private fun VlcSubtitleMenu(
             // 关闭字幕
             Text(
                 text = if (current < 0) "✓  关闭字幕" else "    关闭字幕",
-                color = if (current < 0) Color(0xFF5B6EF5) else Color(0xFFE8EDF7),
+                color = if (current < 0) overlayAccent() else Color(0xFFE8EDF7),
                 fontSize = 13.sp,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -3389,7 +3406,7 @@ private fun VlcSubtitleMenu(
             tracks.forEach { (id, name) ->
                 Text(
                     text = if (id == current) "✓  $name" else "     $name",
-                    color = if (id == current) Color(0xFF5B6EF5) else Color(0xFFE8EDF7),
+                    color = if (id == current) overlayAccent() else Color(0xFFE8EDF7),
                     fontSize = 13.sp,
                     /*
                      * 文件名截断。
@@ -3430,7 +3447,7 @@ private fun VlcSubtitleMenu(
                  */
                 Text(
                     text = if (scaleStep > 0) "+$scaleStep" else "$scaleStep",
-                    color = Color(0xFF5B6EF5),
+                    color = overlayAccent(),
                     fontSize = 13.sp,
                     modifier = Modifier.padding(horizontal = 8.dp),
                 )
@@ -3474,7 +3491,7 @@ private fun VlcSubtitleMenu(
                 )
                 Text(
                     text = "${(position * 100).toInt()}%",
-                    color = Color(0xFF5B6EF5),
+                    color = overlayAccent(),
                     fontSize = 12.sp,
                     modifier = Modifier.padding(horizontal = 4.dp),
                 )
@@ -3511,7 +3528,7 @@ private fun VlcSubtitleMenu(
                 Text("字幕延迟", color = Color(0xFF8A94A6), fontSize = 12.sp)
                 Text(
                     text = formatDelay(delayMs),
-                    color = if (delayMs == 0L) Color(0xFF8A94A6) else Color(0xFF5B6EF5),
+                    color = if (delayMs == 0L) Color(0xFF8A94A6) else overlayAccent(),
                     fontSize = 12.sp,
                 )
             }
@@ -4213,7 +4230,7 @@ private fun QualityDrawer(
                         append("%.1fMbps".format(bitrate / 1_000_000f))
                     }
                 },
-                color = Color(0xFF5B6EF5),
+                color = overlayAccent(),
                 fontSize = 13.sp,
             )
 
@@ -4284,7 +4301,7 @@ private fun QualityDrawer(
                 Text("解码", color = Color(0xFF8A94A6), fontSize = 12.sp)
                 Text(
                     text = decoderMode.label,
-                    color = Color(0xFF5B6EF5),
+                    color = overlayAccent(),
                     fontSize = 12.sp,
                 )
             }
@@ -4302,7 +4319,7 @@ private fun QualityDrawer(
                         text = mode.label,
                         color = when {
                             !enabled -> Color(0xFF4A4F5C)
-                            mode == decoderMode -> Color(0xFF5B6EF5)
+                            mode == decoderMode -> overlayAccent()
                             else -> Color(0xFFE8EDF7)
                         },
                         fontSize = 13.sp,
@@ -4360,7 +4377,7 @@ private fun QualityDrawer(
                 audioTracks.forEach { (id, label) ->
                     Text(
                         text = if (id == currentAudio) "✓  $label" else "     $label",
-                        color = if (id == currentAudio) Color(0xFF5B6EF5) else Color(0xFFE8EDF7),
+                        color = if (id == currentAudio) overlayAccent() else Color(0xFFE8EDF7),
                         fontSize = 13.sp,
                         maxLines = 1,
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
@@ -4429,31 +4446,19 @@ private fun buildAudioLabel(
     }.ifBlank { "音轨 $ordinal" }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+/**
+ * 播放器浮层上的强调色：当前主题的 accent，在黑底上提亮一档。
+ *
+ * 为什么提亮：墨青这类深 accent 直接放在半透明黑底上对比度不足，
+ * 提亮后既保留主题辨识度，又保证进度条/选中项看得清。
+ */
+@Composable
+private fun overlayAccent(): Color {
+    val c = LocalAppColors.current.accent
+    return Color(
+        red = c.red + (1f - c.red) * 0.22f,
+        green = c.green + (1f - c.green) * 0.22f,
+        blue = c.blue + (1f - c.blue) * 0.22f,
+        alpha = 1f,
+    )
+}

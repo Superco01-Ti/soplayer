@@ -170,6 +170,35 @@ class CorrectService(
                     }
                 }
                 if (n > 0) {
+                    /*
+                     * 绑定改对了，元信息也得跟着补 —— 否则列表里只剩空壳。
+                     *
+                     * ## 这是个真坑（Master 报「棋士海报半天不出来」）
+                     *
+                     * rebind 早先只改绑定表。列表重绘时调的是
+                     * AndroidBridge.catalog()，那是**同步** bridge，只能返回
+                     * 已缓存的 meta —— 它不可能现场去 TMDB 请求。
+                     *
+                     * 于是手动纠错之后：归属对了、剧集能播、详情页有数据，
+                     * 但媒体库里那张卡片永远没有海报（连图片请求都不会发）。
+                     *
+                     * 这里复用 ScrapeRunner 那套补全的核心：
+                     * 拉一次 detail，写回 MediaLibrary 的 meta 缓存（会落盘）。
+                     * 失败不影响纠错本身 —— 归属已经改好，图下次刮削也能补上。
+                     */
+                    runCatching {
+                        val tmdb = components.tmdb
+                        if (tmdb != null && tmdbId > 0) {
+                            val detail = tmdb.detail(tmdbId, if (mediaType == 3) 3 else 2)
+                            if (detail != null) {
+                                components.library.putMeta(MediaLibrary.metaOf(detail))
+                                DevLog.i("Correct", "补全元信息：$title 图${detail.galleryPaths.size}")
+                            }
+                        }
+                    }.onFailure {
+                        DevLog.w("Correct", "补全元信息失败（不影响绑定）：${it.message}")
+                    }
+
                     JSONObject().apply {
                         put("ok", true)
                         put("changed", n)

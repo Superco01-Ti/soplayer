@@ -194,6 +194,8 @@
     background: color-mix(in srgb, var(--success) 14%, var(--surface));
     color: var(--success);
   }
+  /* 这个入口在 .source-list 外面（不参与 JS 重绘），自己补上列表的间距 */
+  .local-entry { margin-top: var(--sp-2); display: flex; }
   .source .body { flex: 1; min-width: 0; }
   .source .name {
     font-size: var(--fs-label);
@@ -547,52 +549,27 @@
           <svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
         </a>
 
-        <a class="source" href="drive-files.html?state=external">
-          <div class="mark nas">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="2" y="3" width="20" height="6" rx="2"/><rect x="2" y="15" width="20" height="6" rx="2"/>
-              <path d="M6 6h.01M6 18h.01"/>
-            </svg>
-          </div>
-          <div class="body">
-            <div class="name">家庭 NAS</div>
-            <div class="addr">WebDAV · 192.168.1.10:5005</div>
-          </div>
-          <span class="state on"><span class="dot"></span>已连接</span>
-          <svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
-        </a>
+<!-- 未连接的自建源跳转连接/修复页，不误入夸克文件目录 -->
+</div>
 
-        <!-- 未连接的自建源跳转连接/修复页，不误入夸克文件目录 -->
-        <a class="source" href="connect.html?state=smb">
-          <div class="mark nas">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/>
-              <path d="M7 7.5h.01M7 16.5h.01"/>
-            </svg>
-          </div>
-          <div class="body">
-            <div class="name">办公室共享</div>
-            <div class="addr">SMB · 10.0.0.22/media</div>
-          </div>
-          <span class="state off"><span class="dot"></span>未连接</span>
-          <svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
-        </a>
-
-        <!-- 本机音视频：设备自带的媒体库，不占网盘配额 -->
-        <a class="source" href="local-media.html">
-          <div class="mark phone">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10.5 18.5h3"/>
-            </svg>
-          </div>
-          <div class="body">
-            <div class="name">本机媒体</div>
-            <div class="addr">手机里的视频与音乐</div>
-          </div>
-          <svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
-        </a>
-
-      </div>
+      <!--
+        本机媒体：设备自带的音视频。
+        刻意放在 .source-list **外面** —— 那个容器由 drive.js 的
+        renderSources() 用 innerHTML='' 按真实账号重建，写死在里面的
+        静态入口会被抹掉。这是个固定能力入口，不属于数据驱动的源列表。
+      -->
+      <a class="source local-entry" href="local-media.html">
+        <div class="mark phone">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10.5 18.5h3"/>
+          </svg>
+        </div>
+        <div class="body">
+          <div class="name">本机媒体</div>
+          <div class="addr">手机里的视频与音乐</div>
+        </div>
+        <svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+      </a>
 
       <a class="add-source" href="connect.html?state=webdav">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">

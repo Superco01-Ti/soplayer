@@ -31,12 +31,26 @@ object SubtitlePolishService {
      * 直接打上游 CDN（和播放同源），带 cookie 过校验、带 Range 只取需要的那几段。
      * 不经过本地代理：提取可能在起播前就跑，那时代理还没起来。
      */
+    /**
+     * 复用一个 OkHttpClient。
+     *
+     * ## 为什么这行关键
+     *
+     * 早先每次 Range 都 `OkHttpClient.Builder().build()` —— 一个 6GB 片源
+     * 有几千个 Cluster，就是几千次全新 client：连接池、TLS 会话全部丢弃，
+     * 每次都要重新握手。真机实测提取慢得离谱，主要开销在这里，不在网络带宽。
+     */
+    private val httpClient by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
+            /* 提取是小块密集请求，连接池放大一点 */
+            .connectionPool(okhttp3.ConnectionPool(8, 5, java.util.concurrent.TimeUnit.MINUTES))
+            .build()
+    }
+
     fun rangeReader(session: PlaySession): Mp4SubtitleExtractor.Reader =
         Mp4SubtitleExtractor.Reader { start, end ->
-            val client = okhttp3.OkHttpClient.Builder()
-                .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
-                .build()
             val req = okhttp3.Request.Builder()
                 .url(session.mediaUrl)
                 .header("Range", "bytes=$start-$end")
@@ -44,7 +58,7 @@ object SubtitlePolishService {
                 .header("Referer", "https://pan.quark.cn/")
                 .apply { if (session.cookie.isNotBlank()) header("Cookie", session.cookie) }
                 .build()
-            client.newCall(req).execute().use { resp ->
+            httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful && resp.code != 206) {
                     throw IllegalStateException("HTTP ${resp.code}")
                 }

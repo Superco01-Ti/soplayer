@@ -1,5 +1,9 @@
 package app.quarkcinema
 
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+
 /**
  * MKV（Matroska）内嵌字幕轨探测与文本提取。
  *
@@ -276,18 +280,45 @@ object MkvSubtitleExtractor {
             )
         }
 
-        /* ---- 3. 逐个 Cluster 捞这条轨的字幕 Block ---- */
-        val lines = mutableListOf<Triple<Long, Long, String>>()   // (startMs, endMs, text)
+        /* ---- 3. 并发捞各 Cluster 里这条轨的字幕 Block ---- */
+        /*
+         * ## 为什么必须并发
+         *
+         * 一个 6GB 的剧集有几千个 Cluster，串行读就是几千次往返回叠加。
+         * 真机实测（Master 反馈）：4879 个块一个一个跑，肉眼可见地慢。
+         *
+         * 并发 6 路：既能把往返重叠掉，又不至于把 CDN 打出限流。
+         * 配合 Service 层复用 OkHttpClient（连接池），这才是真正的加速来源。
+         */
+        val lines = java.util.Collections.synchronizedList(
+            mutableListOf<Triple<Long, Long, String>>(),
+        )
         val sorted = clusterPositions.sorted()
-        for (i in sorted.indices) {
-            if (i % 10 == 0) onStage?.invoke("提取字幕块 " + (i + 1) + "/" + sorted.size)
-            val from = sorted[i]
-            val next = sorted.getOrNull(i + 1)
-            /* 只读到下一个 Cluster 之前，最多一段 8MB */
-            val span = if (next != null) (next - from).coerceIn(1, 8L * 1024 * 1024) else 4L * 1024 * 1024
-            val block = runCatching { reader.read(from, from + span - 1) }.getOrElse { continue }
-            collectCues(block, target.number) { startMs, endMs, text ->
-                lines.add(Triple(startMs, endMs, text))
+        val finished = java.util.concurrent.atomic.AtomicInteger(0)
+        val gate = Semaphore(6)
+        kotlinx.coroutines.coroutineScope {
+            sorted.forEachIndexed { i, from ->
+                launch(kotlinx.coroutines.Dispatchers.IO) {
+                    gate.withPermit {
+                        val next = sorted.getOrNull(i + 1)
+                        /* 只读到下一个 Cluster 之前，最多一段 8MB */
+                        val span = if (next != null) {
+                            (next - from).coerceIn(1, 8L * 1024 * 1024)
+                        } else {
+                            4L * 1024 * 1024
+                        }
+                        val block = runCatching { reader.read(from, from + span - 1) }.getOrNull()
+                        if (block != null) {
+                            collectCues(block, target.number) { startMs, endMs, text ->
+                                lines.add(Triple(startMs, endMs, text))
+                            }
+                        }
+                        val n = finished.incrementAndGet()
+                        if (n % 50 == 0 || n == sorted.size) {
+                            onStage?.invoke("提取字幕块 " + n + "/" + sorted.size)
+                        }
+                    }
+                }
             }
         }
         if (lines.isEmpty()) {

@@ -378,15 +378,52 @@
           openSourcePicker(w, firstEp.variants);
           return;
         }
-        /* 单版本：照旧直接播 */
-        var fid = (firstV && firstV.fileFid) || (w.sources && w.sources[0] && w.sources[0].dirFid);
+        /*
+         * 单版本：直接播。
+         *
+         * ## 回退到 source 必须判 isFile（真机 bug：认领后点播放没反应）
+         *
+         * 早先这里是无条件回退：
+         *   fid = firstV.fileFid || w.sources[0].dirFid
+         *
+         * 「认领」写的是 files 表（散装单文件）。但同一个 tmdbId 上
+         * 可能还留着一条**刮削阶段生成的空壳目录绑定**（episodes=[]，
+         * 识别到目录名但没算出集）。那种绑定算不出任何 variant，
+         * firstV 为空 → 回退到它的 dirFid，也就是一个**目录 fid**。
+         * 拿目录 fid 去调播放接口必然失败（真机日志：
+         *   `createPlaySession fid=5615dfbb 先试原文件`
+         *   `原文件路径失败，回退转码流` → 然后没下文，界面毫无反应）。
+         *
+         * `Source.isFile` 是权威判据：true 时 dirFid 本身就是 fileFid，
+         * 拿来播放是对的；false 时它是真目录，绝不能当文件播。
+         */
+        var fid = '';
+        var isArchive = false;
+        if (firstV && firstV.fileFid) {
+          fid = firstV.fileFid;
+          isArchive = !!firstV.isArchive;
+        } else {
+          // 没有明确集时，只接受「单文件资源」的 dirFid
+          var single = (w.sources || []).filter(function (s) {
+            return s && s.isFile && s.dirFid;
+          })[0];
+          if (single) fid = single.dirFid;
+        }
         var title = firstEp ? (w.title + ' E' + firstEp.episode) : w.title;
         if (fid) {
+          try { AndroidBridge.play(fid, title, isArchive); } catch (err) {}
+        } else {
           /*
-           * 压缩包要传 isArchive —— 后端据此自动云解压再播。
-           * 目录级回退（sources[0].dirFid）不是压缩包，传 false。
+           * 没有任何可播文件 —— 必须给用户一句话，不能静默。
+           * 早先这里什么都不做，表现就是「点了没反应」，最难查。
+           *
+           * 用 emptyState 写进选集区（页面里唯一的提示位），
+           * 不新造 toast 组件 —— 这个页面本来就没有 toast。
            */
-          try { AndroidBridge.play(fid, title, !!(firstV && firstV.isArchive)); } catch (err) {}
+          var host = B.q('.ep-list.' + kind + '-only') || B.q('.eps-grid') || B.q('.section-eps');
+          if (host) {
+            B.emptyState(host, '\u8fd9\u90e8\u4f5c\u54c1\u8fd8\u6ca1\u8bc6\u522b\u51fa\u53ef\u64ad\u653e\u7684\u6587\u4ef6\uff0c\u53ef\u4ee5\u5c1d\u8bd5\u300c\u91cd\u65b0\u8bc6\u522b\u300d');
+          }
         }
       };
     }

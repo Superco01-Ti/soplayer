@@ -794,15 +794,44 @@ class MediaLibrary(
          *
          * ② 是补 ① 的漏：目录级绑定识别成功但 `episodes` 为空
          * （还没算集）时，① 判断不出来，仍会重复计一份。
+         *
+         * ## ② 必须只用于「该目录自己的文件」，不能吃掉别的显式绑定
+         *
+         * 真机 bug（Master 报「认领杀人者报告后点播放没反应」）：
+         *
+         * 这个作品的绑定表长这样——
+         * ```
+         * series: dirFid=5615dfbb  dirName=杀人者报告  episodes=[]     ← 刮削留下的空壳
+         * files : fileFid=f5d7e111  Murder.Report...mkv                ← 后来认领写入的
+         * ```
+         * ② 用 `fileFidsOfDir(5615dfbb)` 把目录下那个 mkv 收进 covered，
+         * 于是 files 那条被判「已被目录收录」→ 跳过。
+         * 结果 sources 里只剩那个 **episodes=[] 的空壳**：
+         * 详情页算不出任何一集 → 没有 variants → 播放按钮回退成
+         * 「播这个目录」（`sources[0].dirFid`）→ 拿**目录 fid** 去请求播放接口，
+         * 必然失败（真机日志：`createPlaySession fid=5615dfbb 先试原文件` →
+         * `原文件路径失败，回退转码流` → 然后没下文）。
+         *
+         * 判据修正：**episodes 为空的目录绑定不参与 ②**。
+         * 空表意味着「这个目录还没算出集」，它对目录下的文件没有任何
+         * 语义上的归属声明，就不该抢走别的表里明确写着「这个文件属于谁」的记录。
+         * 而复活男 / 野兽之心那两个真实重复场景，目录绑定的 episodes 非空，
+         * ① 已经覆盖，② 只是补漏，去掉空表参与不影响它们。
          */
         val coveredByDir = HashSet<String>(256)
         for (s in grouped.values) {
             for (src in s) {
                 if (src.isFile) continue
                 for (e in src.episodes) coveredByDir.add(e.fileFid)
-                // ① 补漏：用索引查目录下所有视频
-                this@MediaLibrary.fileFidsOfDir?.let { f ->
-                    coveredByDir.addAll(f(src.dirFid))
+                /*
+                 * ① 补漏：用索引查目录下所有视频。
+                 * 只在目录**确实算出了集**时才补 —— 空 episodes 的空壳
+                 * 不该认领任何文件（见上面的真机 bug）。
+                 */
+                if (src.episodes.isNotEmpty()) {
+                    this@MediaLibrary.fileFidsOfDir?.let { f ->
+                        coveredByDir.addAll(f(src.dirFid))
+                    }
                 }
             }
         }

@@ -79,9 +79,17 @@ rm -rf app/app/build/generated/uiAssets
 
 ## 文档
 
-- [架构](docs/架构.md) · [刮削](docs/刮削.md) · [调参手册](docs/调参手册.md)
+- [变更记录](CHANGELOG.md) · [架构](docs/架构.md) · [刮削](docs/刮削.md) · [调参手册](docs/调参手册.md)
 - [杜比视界](docs/杜比视界.md) · [软解与 HDR 边界](docs/软解与HDR边界.md)
 - [增量扫描与开发者模式](docs/增量扫描与开发者模式.md)
+
+## 提交约定
+
+每次推送到 GitHub 都要同时更新 [CHANGELOG.md](CHANGELOG.md)。
+
+写法只记「使用者能感觉到的变化」——修了什么、加了什么能力。
+内部重构、测试补齐、文档修订不占篇幅，那些看 git log 更全。
+未发版的改动写在 `## [未发布]` 段；打 tag 时把那段改成版本号 + 日期。
 
 ## 免责
 

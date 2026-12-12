@@ -1229,12 +1229,34 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                      * 用户自己的数据，退出登录不该连坐。
                      */
                     onLogout = {
+                        /*
+                         * 只同步清 CookieStore，**立刻返回**。
+                         *
+                         * ## 为什么不能在这里同步清 CookieManager（真机卡死）
+                         *
+                         * 第一版把 removeAllCookies(null) + flush() 写在这里，
+                         * 结果页面永远停在「正在退出…」—— 实测 login 态确实
+                         * 清掉了（prefs 变成空 map），但返回值没回到页面。
+                         *
+                         * 原因：这个回调由 @JavascriptInterface 触发，跑在
+                         * WebView 的 JS 线程上。CookieManager 内部要回主线程
+                         * 做 cookie 存储清理，flush() 又要等磁盘落盘 ——
+                         * 在 JS 线程里等这两件事，等于把 JS 线程钉死，
+                         * 页面拿不到返回值，按钮就一直停在中间态。
+                         *
+                         * 正确做法：prefs 清完就返回（account() 读的是它，
+                         * 已经能立刻反映未登录），CookieManager 整个丢主线程
+                         * 异步做 —— 连 getInstance() 都不在 JS 线程碰，
+                         * 它内部也可能要求主线程。
+                         */
                         runCatching {
                             store.clear()
-                            runCatching {
-                                android.webkit.CookieManager.getInstance().apply {
-                                    removeAllCookies(null)
-                                    flush()
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                runCatching {
+                                    android.webkit.CookieManager.getInstance().apply {
+                                        removeAllCookies(null)
+                                        flush()
+                                    }
                                 }
                             }
                             org.json.JSONObject().apply {

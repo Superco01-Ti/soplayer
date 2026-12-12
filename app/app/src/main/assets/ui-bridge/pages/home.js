@@ -608,9 +608,12 @@
       /*
        * 默认勾选：
        * · 合并（merge）—— 已验证且把握度高才默认勾
-       * · 改绑 / 拆开是**破坏性**的，一律默认不勾，让用户逐条确认
+       * · 拆开（ungroup）把握度 ≥0.7 默认勾 —— 拆的是误绑的假绑定，
+       *   留着污染媒体库比拆错更糟（真机：09-10.zip 被绑成假电影）
+       * · 改绑（rebind）是破坏性的，一律默认不勾，让用户逐条确认
        */
-      var ok = kind === 'merge' && p.verified && (p.confidence >= 0.6);
+      var ok = (kind === 'merge' && p.verified && (p.confidence >= 0.6)) ||
+               (kind === 'ungroup' && (p.confidence >= 0.7));
       if (ok) verifiedN++;
 
       var members = (p.members || []).map(function (m) {

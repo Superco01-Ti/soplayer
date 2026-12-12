@@ -467,20 +467,39 @@ class CorrectService(
                             }
                         val fresh = episodesForClaim(inputs, mediaType, svc, 1)
                         /*
-                         * 一个文件都没列到就不写空集 —— 那还是不可播。
-                         * 不移除「其他」条目，用户还能重试。
+                         * 列不到文件 / 分不出集 → **必须报错，不能谎报成功**。
+                         *
+                         * ## 真机 bug（Master 报「火旺认领成剧集但没有集信息」）
+                         *
+                         * 这里原来什么都不做、直接往下走，最后统一 return ok:true。
+                         * 用户看到「认领成功」，实际拿到一个 episodes=[] 的空壳：
+                         * 详情页没有选集、点播放也播不了。
+                         *
+                         * 火旺的目录里明明有 S01E01/E02/E03 三个 mp4，
+                         * 说明认领那一刻 listDirFn 抛了（网络抖动）——
+                         * 抛出的异常被上层 runCatching 兜住，只是没人检查返回值。
+                         *
+                         * 现在：分不出集就 fail，前端会把错误显示给用户，
+                         * 用户重试一次即可（而不是得到一个看起来成功、其实废掉的绑定）。
                          */
-                        if (fresh.isNotEmpty()) {
-                            store.saveSeries(
-                                existing.copy(
-                                    tmdbId = tmdbId,
-                                    tmdbName = title,
-                                    mediaType = mediaType,
-                                    episodes = fresh,
-                                )
-                            )
-                            fresh.forEach { claimedFileFids.add(it.fileFid) }
+                        if (fresh.isEmpty()) {
+                            val hint = if (inputs.isEmpty()) {
+                                "没列到可播放的文件（可能是网络问题），请重试"
+                            } else {
+                                "列到 ${inputs.size} 个文件但分不出集号，请检查文件名"
+                            }
+                            return fail(hint)
                         }
+                        /* 走到这里 fresh 一定非空（上面空就直接 fail 了） */
+                        store.saveSeries(
+                            existing.copy(
+                                tmdbId = tmdbId,
+                                tmdbName = title,
+                                mediaType = mediaType,
+                                episodes = fresh,
+                            )
+                        )
+                        fresh.forEach { claimedFileFids.add(it.fileFid) }
                     }
                 } else {
                     val topFiles = listDirFn(item.fid)

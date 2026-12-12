@@ -522,7 +522,14 @@ class ScrapeTools(
      * 两者按成员 fid 去重：本轮已覆盖的成员，历史组自动让位；
      * 本轮没覆盖的，未勾选组原样并回，再次交给用户确认。
      *
-     * 已落盘的组（成员已绑到目标条目）由调用方过滤，这里只做并集。
+     * ## 过时组必须过滤（真机踩到）
+     *
+     * 历史组生成后，成员可能已经被正确绑定（手动确认、原生重扫、
+     * 或用户在别处处理过）。这时并回它只会重复提一个已解决的问题，
+     * 还会显示错误的结论（如旧的「无条目」）。
+     * 判据：成员目录当前已绑到任一已验证条目（tmdbId>0），
+     * 或历史组的目标与当前绑定一致 → 视为已处理，跳过并从盘上删掉；
+     * 未验证历史组若成员已正确绑定的，同样作废。
      */
     fun mergePendingFromStore(): Int {
         val store = pendingStore ?: return 0
@@ -530,12 +537,33 @@ class ScrapeTools(
         if (pending.isEmpty()) return 0
         val covered = proposals.flatMap { it.memberFids }.toSet()
         var added = 0
+        val staleKeys = HashSet<String>()
         for (p in pending) {
             val proposal = p.toProposal()
             if (proposal.memberFids.any { it in covered }) continue
             if (proposals.any { old -> old.memberFids.any { it in proposal.memberFids } }) continue
+            /*
+             * 已处理过滤：成员已绑到已验证条目 → 历史组作废并删盘。
+             * UNGROUP 历史组除外：它提议拆开，成员若仍绑着才有意义，
+             * 不能因为「已绑定」就过滤掉——正相反，它就是冲着绑定来的。
+             */
+            val membersAlreadyBound = proposal.kind != GroupProposal.Kind.UNGROUP &&
+                proposal.memberFids.isNotEmpty() &&
+                proposal.memberFids.all { fid ->
+                    val b = bindingLookup?.invoke(fid)
+                    b != null && b.second > 0
+                }
+            if (membersAlreadyBound) {
+                staleKeys.add(p.key)
+                log?.invoke("丢弃已处理的历史提议：${proposal.groupName}（成员已正确绑定）")
+                continue
+            }
             proposals.add(proposal)
             added++
+        }
+        if (staleKeys.isNotEmpty()) {
+            runCatching { store.removeKeys(staleKeys) }
+                .onFailure { e -> log?.invoke("删过时待确认记录失败：${e.message}") }
         }
         return added
     }

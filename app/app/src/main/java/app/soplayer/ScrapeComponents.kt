@@ -70,6 +70,16 @@ class ScrapeComponents(context: Context) {
         )
     }
 
+    /**
+     * AI 待确认提议的持久化队列。
+     *
+     * 和绑定表分开存：未勾选的提议下次刮削还要再提给用户看，
+     * 不能只活在内存里（见 PendingProposalsStore）。
+     */
+    val pendingProposals: PendingProposalsStore by lazy {
+        PendingProposalsStore(dir = File(app.filesDir, "scrape"))
+    }
+
     val library: MediaLibrary by lazy {
         MediaLibrary(
             store = store,

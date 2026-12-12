@@ -1676,7 +1676,12 @@ class WebData(
          * 注意位置：只在**成功路径**走到这里。上面任何一步抛异常会
          * 走 getOrElse 返回错误，提议原样保留，用户可以重试 ——
          * 不能让一次失败把 AI 这一轮的成果丢掉。
+         *
+         * 已接受的组同时从待确认盘上删掉；
+         * 未勾选的组只清内存态，盘上保留下次再提。
          */
+        val acceptedProps = picked.mapNotNull { pending.getOrNull(it) }
+        viewModel.scrapeRunner.forgetAcceptedProposals(acceptedProps)
         viewModel.scrapeRunner.clearProposals()
 
         JSONObject().apply {
@@ -1692,11 +1697,17 @@ class WebData(
         }.toString()
     }.getOrElse { err(it) }
 
-    /** 忽略全部 AI 提议：丢掉内存里的提议态，什么都不写。 */
+    /**
+     * 忽略当前这批提议：只丢内存态，盘上待确认记录保留，
+     * 下次 AI 刮削时会并回来再提给用户看。
+     *
+     * （用户关掉面板和点「全部忽略」走同一条路径。）
+     */
     fun rejectProposals(): String = runCatching {
         viewModel.scrapeRunner.clearProposals()
         JSONObject().apply {
             put("ok", true)
+            put("keptPending", true)
         }.toString()
     }.getOrElse { err(it) }
 

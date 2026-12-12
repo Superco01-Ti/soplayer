@@ -68,6 +68,16 @@ class ScrapeTools(
      * JVM 单测里不传就是没这个工具，返回明确的未启用错误。
      */
     private val webSearch: WebSearchClient? = null,
+    /**
+     * 待确认提议存储。
+     *
+     * ## 为什么注入
+     *
+     * 提议生成即落盘（见 [PendingProposalsStore]），
+     * 未勾选的下次刮削还能再提给用户看 —— 不再是「关掉就没了」。
+     * 不传（单测）时退化为纯内存行为，不影响测试。
+     */
+    private val pendingStore: PendingProposalsStore? = null,
 ) {
 
     /** 查目录的当前绑定；没绑或没注入返回 null。 */
@@ -472,13 +482,89 @@ class ScrapeTools(
          */
         proposals.removeAll { old -> old.memberFids.any { it in p.memberFids } }
         proposals.add(p)
+        /*
+         * 生成即落盘到待确认队列。
+         *
+         * 用户没勾选/关掉面板后内存态会被清，但盘上记录保留，
+         * 下次刮削并回来再提给用户看（见 AiScrapeOrchestrator.run 的并入）。
+         * 落盘失败只记日志，不影响本轮提议展示。
+         */
+        runCatching {
+            pendingStore?.mergeIn(
+                listOf(
+                    PendingProposalsStore.Pending(
+                        groupName = p.groupName,
+                        memberFids = p.memberFids,
+                        tmdbId = p.tmdbId,
+                        mediaType = p.mediaType,
+                        reason = p.reason,
+                        confidence = p.confidence,
+                        kind = p.kind.name,
+                        createdAt = System.currentTimeMillis(),
+                    )
+                )
+            )
+        }.onFailure { e ->
+            log?.invoke("待确认提议落盘失败：${e.message}")
+        }
         return ToolResult.Ok("已记录提议「${p.groupName}」，${p.memberFids.size} 个成员")
     }
 
     /** 当前所有提议。用户确认后才应用。 */
     fun proposals(): List<GroupProposal> = proposals.toList()
 
-    /** 清空提议（重新跑一轮时用）。 */
+    /**
+     * 把盘上未确认的历史提议并回当前内存（本轮新提议去重优先）。
+     *
+     * ## 为什么必须在编排层收尾做
+     *
+     * 内存提议是本轮 AI 新产的；盘上是往轮没勾选的。
+     * 两者按成员 fid 去重：本轮已覆盖的成员，历史组自动让位；
+     * 本轮没覆盖的，未勾选组原样并回，再次交给用户确认。
+     *
+     * 已落盘的组（成员已绑到目标条目）由调用方过滤，这里只做并集。
+     */
+    fun mergePendingFromStore(): Int {
+        val store = pendingStore ?: return 0
+        val pending = runCatching { store.loadAll() }.getOrDefault(emptyList())
+        if (pending.isEmpty()) return 0
+        val covered = proposals.flatMap { it.memberFids }.toSet()
+        var added = 0
+        for (p in pending) {
+            val proposal = p.toProposal()
+            if (proposal.memberFids.any { it in covered }) continue
+            if (proposals.any { old -> old.memberFids.any { it in proposal.memberFids } }) continue
+            proposals.add(proposal)
+            added++
+        }
+        return added
+    }
+
+    /** 用户已接受并落盘的组：从待确认盘上删掉。 */
+    fun forgetPending(proposalsToForget: List<GroupProposal>) {
+        val store = pendingStore ?: return
+        val keys = proposalsToForget.map { p ->
+            PendingProposalsStore.Pending(
+                groupName = p.groupName,
+                memberFids = p.memberFids,
+                tmdbId = p.tmdbId,
+                mediaType = p.mediaType,
+                reason = p.reason,
+                confidence = p.confidence,
+                kind = p.kind.name,
+                createdAt = 0L,
+            ).key
+        }.toSet()
+        runCatching { store.removeKeys(keys) }
+            .onFailure { e -> log?.invoke("删待确认记录失败：${e.message}") }
+    }
+
+    /**
+     * 清空内存提议（重新跑一轮时用）。
+     *
+     * 注意：只清内存，不清盘 —— 盘上是用户还没确认的待确认队列，
+     * 下次刮削会并回来。真正删盘上记录只走 [forgetPending]。
+     */
     fun clearProposals() {
         proposals.clear()
     }

@@ -134,9 +134,21 @@ class AiScrapeOrchestrator(
             onProgress(i + 1, batches.size, "第 ${i + 1}/${batches.size} 批")
         }
 
+        /*
+         * 并入往轮未确认的历史提议。
+         *
+         * 用户没勾选的那次不会丢：盘上记录在本轮收尾并回来，
+         * 和本轮新提议一起给用户看（成员已被本轮覆盖的自动让位）。
+         * 这样「我没勾的下次还在」靠明确队列，不靠 AI 记性。
+         */
+        val restored = tools.mergePendingFromStore()
+        if (restored > 0) {
+            log?.invoke("并回往轮未确认提议 $restored 组")
+        }
+
         log?.invoke(
             "AI 结束：提议 ${tools.proposals().size} 组，总轮次 $rounds，" +
-                "失败 $failed 批，截断 $truncated 批"
+                "失败 $failed 批，截断 $truncated 批（含历史并回 $restored 组）"
         )
         return Outcome(tools.proposals(), rounds, failed, truncatedBatches = truncated)
     }

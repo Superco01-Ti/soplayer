@@ -374,6 +374,33 @@ class ScrapeRunner(
         }
     }
 
+    /**
+     * 用户已接受并落盘的组：从待确认盘上删掉。
+     *
+     * 和 [clearProposals] 分开：
+     * - 接受 → 删盘上对应组 + 清内存态
+     * - 拒绝/关掉 → 只清内存态，盘上保留，下次刮削再提
+     */
+    fun forgetAcceptedProposals(accepted: List<ScrapeTools.GroupProposal>) {
+        runCatching {
+            val keys = accepted.map { p ->
+                PendingProposalsStore.Pending(
+                    groupName = p.groupName,
+                    memberFids = p.memberFids,
+                    tmdbId = p.tmdbId,
+                    mediaType = p.mediaType,
+                    reason = p.reason,
+                    confidence = p.confidence,
+                    kind = p.kind.name,
+                    createdAt = 0L,
+                ).key
+            }.toSet()
+            components.pendingProposals.removeKeys(keys)
+        }.onFailure { e ->
+            android.util.Log.w("Scrape", "删已确认提议记录失败：${e.message}")
+        }
+    }
+
     /** 用户确认提议后调用 —— 清掉 Proposing 状态。 */
     fun clearProposals() {
         val s = _state.value
@@ -854,6 +881,7 @@ class ScrapeRunner(
              * 不通或非 DeepSeek 时降级免费搜索。见 WebSearchClient。
              */
             webSearch = WebSearchClient(aiConfig),
+            pendingStore = components.pendingProposals,
         ).withBudget(ScrapeTools.Budget())
 
         val orch = AiScrapeOrchestrator(

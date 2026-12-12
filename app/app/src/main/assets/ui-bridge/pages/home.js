@@ -986,8 +986,18 @@
       workMenuState('idle');
       try { AndroidBridge.navigate('home.html'); } catch (e) { location.reload(); }
     } else {
-      workMenuState('menu');
-      correctErr((d && d.error) || '\u91cd\u65b0\u8bc6\u522b\u5931\u8d25');
+      /*
+       * 失败要把原因显示在**看得见的地方**。
+       *
+       * 早先写 correctErr()，那是手动纠错面板的错误位 —— 面板没打开时
+       * 用户什么也看不到，表现就是"点了没反应"。
+       * 现在切到 done 态，底部进度条会显示，把原因写进它的说明行。
+       */
+      workMenuState('done');
+      var msg = (d && d.error) || 'TMDB 信息补全失败';
+      var note = B.q('.scrape-bar .s');
+      if (note) note.textContent = msg;
+      /* done 态的进度条几秒后自动收起（原有逻辑），这里只负责写文案 */
     }
   };
 
@@ -998,7 +1008,22 @@
     rescanBtn.addEventListener('click', function (ev) {
       ev.preventDefault();
       if (!curWork) return;
-      try { AndroidBridge.rescanWork(curWork.tmdbId); } catch (e) {}
+      /*
+       * 点完必须给即时反馈（真机 bug：Master 报「点了没反应」）。
+       *
+       * 早先这里只调了 AndroidBridge.rescanWork，什么都不做：
+       *   · 成功 → 回调里 navigate('home.html') 重载，用户看到页面闪一下
+       *   · 失败 → 回调里 correctErr(...)，但那写的是**手动纠错面板**的
+       *     错误位，面板根本没打开，等于写到看不见的地方
+       * 两头都没有"正在做事"的信号，表现就是点了个死按钮。
+       *
+       * 现在：切到 running 态让底部进度条出来（rescanWork 本来就会推
+       * 进度），菜单收起。失败时进度条位置显示原因（见 __onRescanResult）。
+       */
+      workMenuState('running');
+      try { AndroidBridge.rescanWork(curWork.tmdbId); } catch (e) {
+        workMenuState('idle');
+      }
     });
   }
 

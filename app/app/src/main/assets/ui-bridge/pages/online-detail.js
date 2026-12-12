@@ -213,17 +213,68 @@
     AndroidBridge.playOnline(workId, pendingIndex, line, meta);
   };
 
+  /* ==================== 取数态 ====================
+   *
+   * 这个页面的数据是**异步**拿的（onlineWorkDetail 走回调）。
+   * 数据到达前，DOM 里只有设计稿骨架 —— 它不能带任何作品名。
+   *
+   * ## 真机 bug（Master 报「打开任何一个海报都先弹谷雨」）
+   *
+   * 设计稿原来把「谷雨」写死在 od-title、把「上次看到第 1 集」写死在
+   * od-resume 里。异步期间用户看到的就是别人的片名和别人的进度，
+   * 等数据回来才换成自己的 —— 看起来像"先显示一部错的片，再变成对的"。
+   *
+   * 更糟的是回调里 `if (!d.ok) return;` 直接退出：
+   * 取数失败时假数据**永久留在屏幕上**，用户以为这部片叫谷雨。
+   *
+   * 现在：进页面立刻置为「正在加载…」，成功才渲染，失败给真实错误。
+   */
+  var loadingEl = null;
+  function setLoading(on, errMsg) {
+    if (!loadingEl) loadingEl = B.q('[data-slot="od-loading"]');
+    if (!loadingEl) return;
+    if (errMsg) {
+      loadingEl.textContent = errMsg;
+      loadingEl.hidden = false;
+      return;
+    }
+    loadingEl.textContent = on ? '\u6b63\u5728\u52a0\u8f7d\u2026' : '';
+    loadingEl.hidden = !on;
+  }
+
   /* 详情数据（异步，带每集分钟进度） */
   window.__onOnlineWorkDetail = function (json) {
     var d;
-    try { d = JSON.parse(json); } catch (e) { return; }
-    if (!d || !d.ok) return;
+    try {
+      d = JSON.parse(json);
+    } catch (e) {
+      setLoading(false, '\u6570\u636e\u8bfb\u53d6\u5931\u8d25');
+      return;
+    }
+    if (!d || !d.ok) {
+      setLoading(false, (d && d.error) || '\u6ca1\u53d6\u5230\u8fd9\u90e8\u4f5c\u54c1\u7684\u8be6\u60c5');
+      return;
+    }
     work = d;
     episodes = d.episodes || [];
-    render();
+    /*
+     * render() 放 try/finally：它要碰十几个 slot，任何一个缺失都可能抛。
+     * 一旦抛了而 setLoading(false) 没执行，用户就永远停在「正在加载…」——
+     * 比原来的假数据更难查（假数据至少看得出是错的）。
+     */
+    try {
+      render();
+    } finally {
+      setLoading(false);
+    }
   };
 
-  if (workId) AndroidBridge.onlineWorkDetail(workId);
+  if (workId) {
+    setLoading(true);
+    AndroidBridge.onlineWorkDetail(workId);
+  } else {
+    setLoading(false, '\u7f3a\u5c11\u4f5c\u54c1\u53c2\u6570');
+  }
 
   /*
    * 上滑收起海报手势 —— 直接复用媒体库详情页方案（detail.js 同款）。

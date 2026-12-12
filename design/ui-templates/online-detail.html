@@ -81,6 +81,13 @@
   }
   .hero-info .od-meta .dot-sep { width: 3px; height: 3px; border-radius: 50%; background: var(--divider); }
   .hero-info .od-score { color: var(--accent); font-weight: var(--fw-semibold); }
+  /* 取数占位：和 meta 同一行位置，不撑高标题区，数据到了原地消失。
+     [hidden] 用 !important 兜住 —— 部分浏览器对 flex 子项忽略 hidden。 */
+  .hero-info .od-loading {
+    margin-top: 7px; color: var(--text-dim);
+    font-size: var(--fs-label); opacity: .8;
+  }
+  .hero-info .od-loading[hidden] { display: none !important; }
   /* 返回键统一用 tokens 的 .hero-back（44×44/blur8/stroke2.2） */
 
   .od-info { padding: 0 var(--gutter) var(--sp-4); }
@@ -212,12 +219,16 @@
     <a class="hero-back" data-back href="online-history.html" aria-label="返回播放历史">
       <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
     </a>
-    <!-- 标题浮在海报底部渐变里（和媒体库详情同构） -->
+    <!-- 标题浮在海报底部渐变里（和媒体库详情同构）。
+         标题/meta/标签全部由 JS 填 —— 这里**不许写死任何作品名**，
+         否则异步取数期间用户看到的是别人的片名（真机：每部片都先闪「谷雨」）。 -->
     <div class="hero-info">
-      <h1 class="od-title" data-slot="od-title">谷雨</h1>
+      <h1 class="od-title" data-slot="od-title"></h1>
       <div class="od-meta" data-slot="od-meta"></div>
       <!-- 类型标签跟标题/meta 成一组，消掉 meta 与标签之间的空白断层 -->
       <div class="od-tags" data-slot="od-tags"></div>
+      <!-- 异步取数期间的占位。数据到达由 render() 关掉。 -->
+      <div class="od-loading" data-slot="od-loading">正在加载…</div>
     </div>
   </div>
 
@@ -236,11 +247,14 @@
     <div class="od-credits" data-slot="od-credits"></div>
   </div>
 
-  <div class="od-resume" data-slot="od-resume" data-mock-show="work.hasProgress">
+  <!-- 继续播放条：默认隐藏，由 render() 按真实进度决定是否显示。
+       不能用 data-mock-show —— 那是设计台的 mock 绑定，真机没有 mock 数据，
+       属性不生效，区块会带着假进度（「上次看到第 1 集」）一直挂着。 -->
+  <div class="od-resume" data-slot="od-resume" style="display:none">
     <span class="play-ico"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span>
     <span class="txt">
-      <span class="t1" data-slot="od-resume-t1">继续播放</span>
-      <span class="t2" data-slot="od-resume-t2">上次看到第 1 集</span>
+      <span class="t1" data-slot="od-resume-t1"></span>
+      <span class="t2" data-slot="od-resume-t2"></span>
     </span>
   </div>
 

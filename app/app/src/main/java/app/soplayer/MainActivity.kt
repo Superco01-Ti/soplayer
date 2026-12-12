@@ -1215,6 +1215,39 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     loginVersion = sessionVersion,
                     onLogin = { launchLogin() },
                     /*
+                     * 退出网盘登录（真机缺口：早先只有登录没有退出，
+                     * 用户想换号或断开授权只能卸载 App）。
+                     *
+                     * 两处都要清：
+                     *  · CookieStore 的 prefs —— account() 读的是它，
+                     *    不清就还显示已登录
+                     *  · WebView 的 CookieManager —— 不清的话重新登录会
+                     *    带着旧 cookie 直接跳过扫码、又回到原账号，
+                     *    「退出」就没意义了
+                     *
+                     * 只清**凭据**：媒体库、刮削结果、观看进度都是
+                     * 用户自己的数据，退出登录不该连坐。
+                     */
+                    onLogout = {
+                        runCatching {
+                            store.clear()
+                            runCatching {
+                                android.webkit.CookieManager.getInstance().apply {
+                                    removeAllCookies(null)
+                                    flush()
+                                }
+                            }
+                            org.json.JSONObject().apply {
+                                put("ok", true)
+                            }.toString()
+                        }.getOrElse { e ->
+                            org.json.JSONObject().apply {
+                                put("ok", false)
+                                put("error", e.message ?: "退出失败")
+                            }.toString()
+                        }
+                    },
+                    /*
                      * TMDB 凭证判据（点刮削前页面会先问这个）。
                      *
                      * 用 ScrapeConfig.looksValid 的粗校验：

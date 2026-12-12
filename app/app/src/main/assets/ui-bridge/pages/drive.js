@@ -804,6 +804,80 @@
     });
   }
 
+  /* ==================== 退出网盘登录 ====================
+   *
+   * ## 为什么需要（真机缺口）
+   *
+   * 早先只有登录没有退出 —— 用户一旦登录，想换号或断开授权
+   * 只能卸载 App。这是功能缺失，不是小瑕疵。
+   *
+   * ## 为什么点两下
+   *
+   * 退出会清掉凭据，重新登录要扫码，代价不小。
+   * 但也不该弹一个确认框（这种低频操作用弹窗太重）。
+   * 折中：第一下把按钮变成「确认退出」，3 秒内再点才真退出。
+   * 误触零成本，真要退出也不麻烦。
+   */
+  (function () {
+    var btn = B.q('[data-action="logout"]');
+    if (!btn) return;
+
+    var armed = false;
+    var armTimer = null;
+    var ORIGINAL = '\u9000\u51fa\u767b\u5f55';
+
+    function disarm() {
+      armed = false;
+      btn.textContent = ORIGINAL;
+      btn.classList.remove('armed');
+      if (armTimer) { clearTimeout(armTimer); armTimer = null; }
+    }
+
+    btn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+
+      if (!armed) {
+        armed = true;
+        btn.textContent = '\u786e\u8ba4\u9000\u51fa\uff1f';
+        btn.classList.add('armed');
+        armTimer = setTimeout(disarm, 3000);
+        return;
+      }
+
+      /* 第二下：真退出 */
+      disarm();
+      btn.disabled = true;
+      btn.textContent = '\u6b63\u5728\u9000\u51fa\u2026';
+
+      var res = null;
+      try {
+        res = JSON.parse(AndroidBridge.logout());
+      } catch (e) {
+        res = null;
+      }
+
+      if (res && res.ok) {
+        /*
+         * 退出成功 → 整页重载。
+         *
+         * 不就地改 DOM：账号卡、存储源、影视资产统计、快捷操作
+         * 全都是「已登录」形态，逐块擦容易漏（漏掉的那块就是假数据）。
+         * 重载一次让页面按未登录态重新渲染，最干净。
+         */
+        try {
+          AndroidBridge.navigate('drive.html');
+        } catch (e2) {
+          location.reload();
+        }
+      } else {
+        btn.disabled = false;
+        btn.textContent = (res && res.error) || '\u9000\u51fa\u5931\u8d25\uff0c\u91cd\u8bd5';
+        armTimer = setTimeout(disarm, 3000);
+      }
+    });
+  })();
+
   B.cleanFakes();
 })();
 

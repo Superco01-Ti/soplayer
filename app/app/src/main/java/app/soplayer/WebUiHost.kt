@@ -142,6 +142,8 @@ fun WebUiHost(
      * 登录成功后原生侧刷新账号快照，页面靠 [onAccountChanged] 得知。
      */
     onLogin: () -> Unit = {},
+    /** 退出网盘登录。返回 JSON（ok / error），同步返回。 */
+    onLogout: () -> String = { "{}" },
     /**
      * 启动/取消刮削。mode 用 `ScrapeMode` 的字符串名。
      * 进度由 [onScrapeState] 推给页面。
@@ -532,6 +534,11 @@ fun WebUiHost(
             onOpenOnlineDetail = { wid -> onOpenOnlineDetail(wid) },
             /* ---- 全量适配新增：登录 / 刮削 / 转存 ---- */
             onLoginRequest = { mainHandler.post { onLogin() } },
+            /*
+             * 退出登录是**同步**调用（页面要立刻知道成没成），
+             * 不像登录那样弹 Activity，所以不 post 到主线程。
+             */
+            onLogoutRequest = onLogout,
             onStartScrapeRequest = { mode -> mainHandler.post { onStartScrape(mode) } },
             onTmdbReady = onTmdbReady,
             onCancelScrapeRequest = { mainHandler.post { onCancelScrape() } },
@@ -896,6 +903,8 @@ class WebBridge(
     private val onOpenOnlineDetail: (String) -> Unit = {},
     /* ---- 全量适配新增 ---- */
     private val onLoginRequest: () -> Unit = {},
+    /** 退出网盘登录。返回 JSON（ok / error），与其它写操作同口径。 */
+    private val onLogoutRequest: () -> String = { "{}" },
     private val onStartScrapeRequest: (String) -> Unit = {},
     private val onCancelScrapeRequest: () -> Unit = {},
     private val onBeginSaveRequest: (String, String, Long) -> Unit = { _, _, _ -> },
@@ -1133,6 +1142,23 @@ class WebBridge(
     /** 拉起夸克登录（独立 Activity）。 */
     @JavascriptInterface
     fun login() = onLoginRequest()
+
+    /**
+     * 退出网盘登录。
+     *
+     * 清掉本机保存的 cookie / 昵称 / 会员信息 / 容量快照，
+     * 页面随后重新拉 account() 就会回到「未登录」态。
+     *
+     * ## 为什么必须有（真机缺口）
+     *
+     * 早先只有 login()，没有对称的退出入口 —— 用户一旦登录，
+     * 想换号或断开授权只能卸载 App。这是功能缺失，不是小瑕疵。
+     *
+     * 只清**凭据**，不动媒体库 / 刮削结果 / 观看进度：
+     * 那些是用户自己的数据，退出登录不该连坐。
+     */
+    @JavascriptInterface
+    fun logout(): String = onLogoutRequest()
 
     /**
      * TMDB 凭证是否可用。

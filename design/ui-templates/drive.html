@@ -85,6 +85,24 @@
     color: rgba(255,255,255,.76);
     margin-top: 3px;
   }
+  /*
+   * 退出登录：卡片是深色底，不能复用页面上的 .btn-sub（那是浅底用的）。
+   * 做成低调的文字按钮 —— 它不该抢账号信息的视觉焦点，
+   * 但点击区必须够 44×44（无障碍下限）。
+   */
+  .acc-logout {
+    flex-shrink: 0;
+    min-height: 44px;
+    padding: 0 12px;
+    border: 1px solid rgba(255,255,255,.22);
+    border-radius: 999px;
+    background: rgba(255,255,255,.06);
+    color: rgba(255,255,255,.86);
+    font-size: var(--fs-caption);
+    font-family: inherit;
+    cursor: pointer;
+  }
+  .acc-logout:active { background: rgba(255,255,255,.16); }
   .acc-badge {
     flex-shrink: 0;
     width: 34px; height: 34px;
@@ -500,6 +518,8 @@
             <div class="acc-name">零一 <span class="vip">SVIP</span></div>
             <div class="acc-sub">夸克网盘 · 尾号 8821</div>
           </div>
+          <!-- 退出登录：登录必须有对称的退出，否则换号只能卸载 App -->
+          <button type="button" class="acc-logout" data-action="logout" data-bridge-manual="1">退出登录</button>
           <div class="acc-badge">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <path d="m5 12 5 5L20 7"/>

@@ -44,10 +44,19 @@ class WebData(
      */
     fun sources(): String = runCatching {
         val store = ExternalSourceStore(viewModel.getApplication())
+        val list = store.all()
         JSONObject().apply {
             put("ok", true)
+            /*
+             * 加密存储是否解不开。
+             *
+             * 换机 / 恢复备份 / 系统升级后 Keystore 密钥可能失效，
+             * 那时账号配置读不出来。页面据此提示「配置读取失败，
+             * 需要重新添加」，而不是让用户看到空列表以为配置丢了。
+             */
+            put("decryptFailed", store.decryptFailed)
             put("items", JSONArray().also { arr ->
-                store.all().forEach { a ->
+                list.forEach { a ->
                     arr.put(JSONObject().apply {
                         put("id", a.id)
                         put("kind", a.kind.name.lowercase())

@@ -47,12 +47,32 @@ class SourceRegistry(
     /** 所有可用源，账号页/浏览页用。 */
     fun all(): List<MediaSource> {
         val list = mutableListOf<MediaSource>(quarkSource())
-        external.enabled().forEach { account ->
-            when (account.kind) {
-                MediaSource.Kind.WEBDAV -> list.add(WebDavSource(account))
-                MediaSource.Kind.SMB -> list.add(SmbSource(account))
-                MediaSource.Kind.QUARK -> Unit
+        /*
+         * 外部源读不出来不能拖垮整个源列表。
+         *
+         * ## 真机 bug（2026-12-12）
+         *
+         * 加密存储的密钥失效时（换机、恢复备份、系统升级），
+         * `external.enabled()` 抛 KeyStoreException，一路传到
+         * `ScrapeRunner.countWorks()` → 整个刮削收尾崩掉，
+         * 界面显示「刮削中断」。
+         *
+         * 外部源（WebDAV/SMB）是**可选功能**，没配也能用夸克。
+         * 所以这里兜住：读失败就当没有外部源，夸克照常。
+         *
+         * ExternalSourceStore 内部已各自 catch 过一轮，
+         * 这层是最后防线 —— 万一还有漏网的路径，不至于让刮削挂掉。
+         */
+        try {
+            external.enabled().forEach { account ->
+                when (account.kind) {
+                    MediaSource.Kind.WEBDAV -> list.add(WebDavSource(account))
+                    MediaSource.Kind.SMB -> list.add(SmbSource(account))
+                    MediaSource.Kind.QUARK -> Unit
+                }
             }
+        } catch (e: Exception) {
+            android.util.Log.w("SourceRegistry", "读外部源失败，按空处理：${e.message}", e)
         }
         return list
     }

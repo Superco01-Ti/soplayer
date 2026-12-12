@@ -51,9 +51,19 @@ class DevMode(context: Context) {
         get() = prefs.getBoolean(KEY_PERSIST, false)
         set(v) = prefs.edit().putBoolean(KEY_PERSIST, v).apply()
 
-    /** 强制下次同步走全量（验证增量判断用）。 */
+    /**
+     * 刮削模式：全量同步。
+     *
+     * ## 默认全量（2026-12-12）
+     *
+     * 模式选择已从开发者选项搬到设置主页「影视识别（刮削）」，
+     * 是普通用户可见可选的功能，不再是调试开关。默认全量 =
+     * 第一次刮削稳稳重建完整索引；用户想要快，自己切到增量。
+     *
+     * 与 forceIncremental 互斥（见 applySwitch）：一个开另一个自动关。
+     */
     var forceFullSync: Boolean
-        get() = prefs.getBoolean(KEY_FORCE_FULL, false)
+        get() = prefs.getBoolean(KEY_FORCE_FULL, true)
         set(v) = prefs.edit().putBoolean(KEY_FORCE_FULL, v).apply()
 
     /** 强制下次同步走增量（即使快照为空，用来验证增量分支）。 */

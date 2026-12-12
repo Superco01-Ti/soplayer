@@ -963,6 +963,66 @@
     <!-- ===== 影视识别（刮削）：TMDB + AI 配置 ===== -->
     <div class="label-sec">影视识别（刮削）</div>
 
+    <!-- 刮削模式：全量 / 增量（从开发者选项搬来，普通用户可见） -->
+    <div class="fold auto-open">
+      <input type="checkbox" id="fd-scrape-mode" class="hid-ctrl fold-inp">
+      <label class="fold-sum" for="fd-scrape-mode">
+        <div class="sum-body">
+          <div class="sum-title-line">
+            <span class="sum-t">刮削模式</span>
+          </div>
+          <div class="sum-s" id="scrape-mode-sum">全量刮削 · 完整重建索引，稳妥但较慢</div>
+        </div>
+        <svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="m6 9 6 6 6-6"/>
+        </svg>
+      </label>
+      <div class="fold-body">
+        <div class="field-grp">
+          <div class="field-lbl">刮削时如何扫描网盘</div>
+          <div class="seg-row">
+            <input type="radio" name="scrape_mode" id="scrape-full" class="hid-ctrl seg-inp" checked>
+            <label class="seg-pill" for="scrape-full">全量刮削</label>
+            <input type="radio" name="scrape_mode" id="scrape-inc" class="hid-ctrl seg-inp">
+            <label class="seg-pill" for="scrape-inc">增量刮削</label>
+          </div>
+          <div class="hint-box">
+            全量：每次重新列全部目录、重建索引，最稳妥但较慢。增量：只列有变动的目录，快很多；网盘结构有累计漂移时可用全量校正。
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 识别方式：原生 / AI（从媒体库刮削面板搬来） -->
+    <div class="fold auto-open">
+      <input type="checkbox" id="fd-recognize" class="hid-ctrl fold-inp">
+      <label class="fold-sum" for="fd-recognize">
+        <div class="sum-body">
+          <div class="sum-title-line">
+            <span class="sum-t">识别方式</span>
+          </div>
+          <div class="sum-s" id="recognize-sum">原生刮削 · 按文件名识别，快且省额度</div>
+        </div>
+        <svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="m6 9 6 6 6-6"/>
+        </svg>
+      </label>
+      <div class="fold-body">
+        <div class="field-grp">
+          <div class="field-lbl">用什么方式识别影视作品</div>
+          <div class="seg-row">
+            <input type="radio" name="recognize_mode" id="rec-native" class="hid-ctrl seg-inp" checked>
+            <label class="seg-pill" for="rec-native">原生刮削</label>
+            <input type="radio" name="recognize_mode" id="rec-ai" class="hid-ctrl seg-inp">
+            <label class="seg-pill" for="rec-ai">AI 刮削</label>
+          </div>
+          <div class="hint-box">
+            原生：按文件名和目录名识别，快、省额度，适合名字规范的资源。AI：读目录树综合判断，擅长混装目录和带推广词的文件名，但消耗模型额度、较慢。
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- TMDB 凭证 -->
     <div class="fold auto-open">
       <input type="checkbox" id="fd-tmdb" class="hid-ctrl fold-inp">

@@ -610,26 +610,10 @@
           </div>
         </div>
 
-        <div class="dev-card">
-          <div class="c-head" style="margin-bottom:6px"><span>强制同步方式</span></div>
-          <label class="sync-opt" for="sync-full">
-            <span style="font-size:var(--fs-label)">强制全量同步</span>
-            <input type="checkbox" id="sync-full" class="hid-ctrl sw-inp">
-            <span class="sw"></span>
-          </label>
-          <label class="sync-opt" for="sync-inc">
-            <span style="font-size:var(--fs-label)">强制增量同步</span>
-            <input type="checkbox" id="sync-inc" class="hid-ctrl sw-inp">
-            <span class="sw"></span>
-          </label>
-        </div>
-
-        <div class="dev-card">
-          <div class="c-head"><span>说明</span></div>
-          <p class="c-desc">
-            增量同步默认携带上次记录的 updated_at 与 include_items 参数向夸克拉取目录变更；开启「强制全量同步」可绕过游标重建完整本地索引。
-          </p>
-        </div>
+        <!--
+          刮削模式（全量 / 增量）已移至设置主页「影视识别（刮削）」栏，
+          那里是普通用户可见的选项，不再放在开发者调试页。
+        -->
       </div>
 
     </div>

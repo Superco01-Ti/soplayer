@@ -413,14 +413,27 @@
           document.documentElement.setAttribute('data-state', 'tmdb-missing');
           return;
         }
-        /* 读选中的模式 radio（设计稿已按 ScrapeMode 的两种做好） */
-        var mode = 'native';
-        var aiInp = B.q('#mode-ai');
-        if (aiInp && aiInp.checked) mode = 'ai';
+        /*
+         * 识别方式已从本面板迁到设置页 —— 不再读这里的 radio
+         * （元素已删），后端会从 ScrapeMode 持久化值读取用户的选择。
+         * 传空串仅为兼容旧签名，后端忽略它。
+         */
         document.documentElement.setAttribute('data-state', 'running');
-        try { AndroidBridge.startScrape(mode); } catch (e) {}
+        try { AndroidBridge.startScrape(''); } catch (e) {}
       });
     }
+
+    /* 面板里显示当前识别方式（从设置页的持久化值读） */
+    (function () {
+      var label = B.q('[data-slot="scrape-mode-label"]');
+      if (!label) return;
+      var mode = '';
+      try {
+        var st = JSON.parse(AndroidBridge.settings());
+        mode = (st && st.scrapeMode) || '';
+      } catch (e) {}
+      label.textContent = mode === 'ai' ? 'AI 刮削' : '原生刮削';
+    })();
 
     /*
      * 刮削面板的「取消」与遮罩：关掉面板回到常态。

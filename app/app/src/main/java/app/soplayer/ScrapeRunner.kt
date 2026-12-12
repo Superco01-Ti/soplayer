@@ -539,9 +539,14 @@ class ScrapeRunner(
          * 用途：验证「增量到底生效没有」。自动判断出错时，
          * 靠它把两条路径分别跑一遍，才能确定问题在判断逻辑还是增量本身。
          */
+        /*
+         * 刮削模式（全量 / 增量）从开发者选项搬到了设置主页，
+         * 是普通用户可见的功能 —— 所以**不再要求 dev.enabled**：
+         * 不开开发者模式，用户选的模式照样生效。
+         */
         val dev = DevMode(components.app)
-        val forceFull = dev.enabled && dev.forceFullSync
-        val forceInc = dev.enabled && dev.forceIncremental
+        val forceFull = dev.forceFullSync
+        val forceInc = dev.forceIncremental
 
         /*
          * 绑定表为空 → 强制全量。
@@ -562,15 +567,31 @@ class ScrapeRunner(
         val noBindings = components.store.allSeries().isEmpty() &&
             components.store.allFiles().isEmpty()
 
-        if (!hasSnapshot || tooOld || !canIncremental || forceFull || noBindings) {
+        /*
+         * 用户显式选了「增量」→ 覆盖所有自动的全量兜底，强制走增量。
+         *
+         * ## 为什么需要 forceInc 真正参与判断
+         *
+         * 这里原来定义了 forceInc 却没用 —— 用户选了增量，
+         * 只要快照稍旧(>12h)或绑定为空，仍被自动打回全量，
+         * 表现是"选了增量没反应"。
+         *
+         * forceInc 与 forceFull 互斥（DevMode.applySwitch 保证），
+         * 所以这里不会两者同时为真。
+         *
+         * 仍需 canIncremental：外部源没有指纹接口，物理上无法增量。
+         */
+        val autoFull = !hasSnapshot || tooOld || noBindings
+        if (autoFull && !forceInc || !canIncremental || forceFull) {
             /*
              * 这条日志是排查「为什么又走全量」的唯一证据。
              *
-             * 四个值分别对应四个可能原因，缺一个就不知道到底卡在哪：
+             * 几个值分别对应几个可能原因，缺一个就不知道到底卡在哪：
              * · hasSnapshot=false  → 索引没建（首次 / 被清）
              * · tooOld=true        → 距上次同步超 12 小时
              * · canIncremental=false → 不是夸克源，或没注入指纹能力
-             * · forceFull=true     → 开发者模式强制
+             * · forceFull=true     → 用户在设置页选了「全量刮削」
+             * · forceInc=true 却仍进这支 → 外部源无法增量（canIncremental=false）
              */
             DevLog.i(
                 "Sync",

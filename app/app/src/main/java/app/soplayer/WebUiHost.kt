@@ -565,6 +565,7 @@ fun WebUiHost(
             },
             onAckScrape = { mainHandler.post { onAckScrape() } },
             onSaveTmdbKey = { key -> data?.saveTmdbKey(key) ?: "{}" },
+            onSetScrapeMode = { id -> data?.saveScrapeMode(id) ?: "{}" },
             onDoSave = { onDoSaveRequest { json -> evalCallback("__onSaveResult", json) } },
             onListShare = { url, fid ->
                 onListShareRequest(url, fid) { json -> evalCallback("__onShareListing", json) }
@@ -927,6 +928,8 @@ class WebBridge(
     private val onSubscribeScrape: () -> Unit = {},
     private val onAckScrape: () -> Unit = {},
     private val onSaveTmdbKey: (String) -> String = { "{}" },
+    /** 设置识别方式（原生 / AI）。 */
+    private val onSetScrapeMode: (String) -> String = { "{}" },
     /** 执行转存：异步，结果推给 window.__onSaveResult。 */
     private val onDoSave: () -> Unit = {},
     /** 浏览分享目录：异步，结果推给 window.__onShareListing。 */
@@ -1230,6 +1233,15 @@ class WebBridge(
     /** 保存 TMDB 凭证（设置页输入框提交）。返回 `{"ok":…}`。 */
     @JavascriptInterface
     fun saveTmdbKey(key: String): String = onSaveTmdbKey(key)
+
+    /**
+     * 设置识别方式（原生 native / AI ai）。
+     *
+     * 模式选择已从媒体库刮削面板搬到设置页 —— 那里选中后写到
+     * ScrapeMode 持久化，媒体库点刮削时读同一个值。
+     */
+    @JavascriptInterface
+    fun setScrapeMode(id: String): String = onSetScrapeMode(id)
 
     /**
      * 设置「启动时清理旧解压副本」。

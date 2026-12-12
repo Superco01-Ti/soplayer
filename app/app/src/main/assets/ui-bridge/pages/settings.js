@@ -159,6 +159,105 @@
       eState.textContent = dv.snapshot.devMode ? '\u5df2\u5f00\u542f' : '\u5df2\u5173\u95ed';
     }
 
+    /* ============================================================
+       刮削模式（全量 / 增量）—— 从开发者选项搬来
+
+       后端就两个互斥的 prefs：forceFullSync / forceIncremental，
+       DevMode.applySwitch 保证开一个自动关另一个。这里做成单选：
+       · 进页面按真实快照初始化（默认全量来自后端默认值）
+       · change 写 setDevSwitch，用回读值同步两个 radio（互斥结果）
+       · 写失败回滚，不让界面显示没落盘的假状态
+       · 摘要文字跟着变，收起时也能看出当前选的什么
+       ============================================================ */
+    (function () {
+      var full = document.getElementById('scrape-full');
+      var inc = document.getElementById('scrape-inc');
+      var sum = document.getElementById('scrape-mode-sum');
+      if (!full || !inc) return;
+
+      var snap = (dv && dv.ok && dv.snapshot) ? dv.snapshot : null;
+      /* forceFull 默认 true（后端）；快照缺也按全量显示，和后端默认一致 */
+      var useFull = !snap || snap.forceFull !== false;
+      full.checked = useFull;
+      inc.checked = !useFull;
+
+      function reflect(r) {
+        var f = (r && r.forceFullSync !== undefined) ? !!r.forceFullSync : full.checked;
+        var i = (r && r.forceIncremental !== undefined) ? !!r.forceIncremental : inc.checked;
+        full.checked = f;
+        inc.checked = i;
+        if (sum) {
+          sum.textContent = i
+            ? '\u589e\u91cf\u522e\u524a \u00b7 \u53ea\u5217\u6709\u53d8\u52a8\u7684\u76ee\u5f55\uff0c\u5feb'
+            : '\u5168\u91cf\u522e\u524a \u00b7 \u5b8c\u6574\u91cd\u5efa\u7d22\u5f15\uff0c\u7a33\u59a5\u4f46\u8f83\u6162';
+        }
+      }
+      reflect(null);
+
+      function onPick(key, self) {
+        self.addEventListener('change', function () {
+          if (!self.checked) return;
+          var r = null;
+          try {
+            r = JSON.parse(AndroidBridge.setDevSwitch(key, true));
+          } catch (e) {}
+          if (!r || !r.ok) {
+            /* 写失败：回到另一个（原来是它） */
+            self.checked = false;
+            (key === 'forceFullSync' ? inc : full).checked = true;
+            return;
+          }
+          reflect(r);
+        });
+      }
+      onPick('forceFullSync', full);
+      onPick('forceIncremental', inc);
+    })();
+
+    /* ============================================================
+       识别方式（原生 / AI）—— 从媒体库刮削面板搬来
+
+       设置页选中后写 ScrapeMode 持久化；媒体库点刮削时后端读
+       同一个值（ScrapeMode.load），不再用面板里的 radio 传参。
+       ============================================================ */
+    (function () {
+      var native = document.getElementById('rec-native');
+      var ai = document.getElementById('rec-ai');
+      var sum = document.getElementById('recognize-sum');
+      if (!native || !ai) return;
+
+      function reflect(mode) {
+        var isAi = mode === 'ai';
+        native.checked = !isAi;
+        ai.checked = isAi;
+        if (sum) {
+          sum.textContent = isAi
+            ? 'AI 刮削 · 读目录树综合判断，擅长混装目录'
+            : '原生刮削 · 按文件名识别，快且省额度';
+        }
+      }
+      /* st 来自 AndroidBridge.settings()，含 scrapeMode；缺失按原生（与后端默认一致） */
+      reflect(st && st.scrapeMode ? st.scrapeMode : 'native');
+
+      function bind(mode, el) {
+        if (el.dataset.bound) return;
+        el.dataset.bound = '1';
+        el.addEventListener('change', function () {
+          if (!el.checked) return;
+          var r = null;
+          try { r = JSON.parse(AndroidBridge.setScrapeMode(mode)); } catch (e) {}
+          if (r && r.ok) {
+            reflect(r.mode || mode);
+          } else {
+            /* 写失败回滚到另一个 */
+            reflect(mode === 'ai' ? 'native' : 'ai');
+          }
+        });
+      }
+      bind('native', native);
+      bind('ai', ai);
+    })();
+
   /* ============================================================
      AI 配置（设置页）
 
@@ -640,14 +739,11 @@
     document.documentElement.setAttribute('data-state', want ? 'status' : 'off');
   });
   bindDevSwitch('log-disk', 'persistLogs', sn.persistLogs);
-  bindDevSwitch('sync-full', 'forceFullSync', sn.forceFull, function (want, r) {
-    var inc = document.getElementById('sync-inc');
-    if (inc && r.forceIncremental !== undefined) inc.checked = !!r.forceIncremental;
-  });
-  bindDevSwitch('sync-inc', 'forceIncremental', sn.forceIncremental, function (want, r) {
-    var full = document.getElementById('sync-full');
-    if (full && r.forceFullSync !== undefined) full.checked = !!r.forceFullSync;
-  });
+  /*
+   * 刮削模式（sync-full / sync-inc）已从本调试页移到设置主页
+   * 「影视识别（刮削）」栏 —— 那里是普通用户可见的选项，
+   * 绑定代码在 settings.html 分支里，这里不再重复绑定。
+   */
 
   var spDev = B.query();
   var reqState = spDev.get('state');

@@ -1286,7 +1286,16 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                         val cfg = ScrapeConfig(context)
                         cfg.looksValid(cfg.tmdbApiKey)
                     },
-                    onStartScrape = { modeId ->
+                    onStartScrape = { _ ->
+                        /*
+                         * 识别方式（原生 / AI）已从媒体库刮削面板迁到
+                         * 设置页「影视识别（刮削）」—— 这里不再信前端传参，
+                         * 一律读设置页持久化的 ScrapeMode。
+                         *
+                         * 这样用户在设置页选一次，之后任何入口点刮削
+                         * 都按同一个选择走，不会出现"面板选原生、
+                         * 设置页选了 AI 却仍跑原生"的错位。
+                         */
                         val cookie = store.cookie
                         if (cookie.isBlank()) {
                             transientError = "请先连接夸克网盘"
@@ -1300,7 +1309,7 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                                 listDir = { fid -> quark.listDrive(cookie, fid) },
                                 pathList = { paths -> quark.pathList(cookie, paths) },
                             )
-                            viewModel.scrapeRunner.start(ScrapeMode.of(modeId))
+                            viewModel.scrapeRunner.start(ScrapeMode.load(viewModel.getApplication()))
                         }
                     },
                     onCancelScrape = { viewModel.scrapeRunner.cancel() },

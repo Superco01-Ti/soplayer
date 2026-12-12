@@ -863,6 +863,25 @@ class WebData(
                 put("autoCleanOnStart", archiveCfg.autoCleanOnStart)
                 put("dirName", ArchiveConfig.DIR_NAME)
             })
+
+            /*
+             * 识别方式（原生 / AI）。
+             *
+             * 从媒体库刮削面板搬到设置页后，这里是它的权威读数。
+             * 媒体库点刮削时读同一个持久化值（ScrapeMode.load），
+             * 两处不会出现"设置选了 AI、刮削还是原生"的错位。
+             */
+            put("scrapeMode", ScrapeMode.load(ctx).id)
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /** 设置识别方式（原生 native / AI ai）。设置页单选调用。 */
+    fun saveScrapeMode(id: String): String = runCatching {
+        val mode = ScrapeMode.of(id)
+        ScrapeMode.save(viewModel.getApplication(), mode)
+        JSONObject().apply {
+            put("ok", true)
+            put("mode", mode.id)
         }.toString()
     }.getOrElse { err(it) }
 

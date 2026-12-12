@@ -555,6 +555,21 @@
     background: var(--surface-high); color: var(--text-dim);
     margin-left: 6px;
   }
+  /* 识别方式摘要（模式选择已迁到设置页，这里只显示当前值） */
+  .mode-summary {
+    margin: var(--sp-3) var(--gutter) 0;
+    padding: var(--sp-3) 12px;
+    background: var(--surface);
+    border-radius: var(--radius-md);
+    display: flex; align-items: center; gap: var(--sp-2);
+    font-size: var(--fs-caption); color: var(--text-dim);
+  }
+  .mode-summary b { color: var(--accent); font-weight: var(--fw-semibold); }
+  .mode-summary a {
+    margin-left: auto; color: var(--accent); text-decoration: none;
+    min-height: 44px; display: flex; align-items: center;
+  }
+
   .sheet-actions { padding: var(--sp-3) var(--gutter) 0; }
 
   /* 贴底进度条：刮削中不遮内容 */
@@ -1035,28 +1050,14 @@
       <p>把网盘里的视频匹配成带海报、集数和演职员的作品。</p>
     </div>
 
-    <div class="mode-list">
-      <!--
-        两种模式，后端 ScrapeMode 的原样：
-        NATIVE 快、省额度；AI 慢、耗 token。
-        注释明确「不是 AI 一定更好，让用户选」。
-      -->
-      <input type="radio" name="scrape-mode" id="mode-native" class="mode-inp" checked>
-      <label class="mode" for="mode-native">
-        <span class="radio"></span>
-        <div class="body">
-          <div class="t">原生刮削<span class="cost">快 · 省额度</span></div>
-          <div class="hint">按文件名和目录名识别</div>
-        </div>
-      </label>
-      <input type="radio" name="scrape-mode" id="mode-ai" class="mode-inp">
-      <label class="mode" for="mode-ai">
-        <span class="radio"></span>
-        <div class="body">
-          <div class="t">AI 刮削<span class="cost">耗模型额度</span></div>
-          <div class="hint">AI 读目录树后判断，擅长混装目录</div>
-        </div>
-      </label>
+    <!--
+      识别方式（原生 / AI）已迁到设置页「影视识别（刮削）」。
+      这里只显示当前选择，不再放 radio —— 点刮削按设置页的选择走。
+    -->
+    <div class="mode-summary">
+      <span>识别方式</span>
+      <b data-slot="scrape-mode-label">原生刮削</b>
+      <a href="settings.html">在设置中更改 ›</a>
     </div>
 
     <div class="sheet-actions">

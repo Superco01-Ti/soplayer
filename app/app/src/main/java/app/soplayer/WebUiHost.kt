@@ -144,6 +144,8 @@ fun WebUiHost(
     onLogin: () -> Unit = {},
     /** 退出网盘登录。返回 JSON（ok / error），同步返回。 */
     onLogout: () -> String = { "{}" },
+    /** 重新加载当前页（原生 loadPage，避免 location.reload 走网络出错页）。 */
+    onReloadPage: () -> Unit = {},
     /**
      * 启动/取消刮削。mode 用 `ScrapeMode` 的字符串名。
      * 进度由 [onScrapeState] 推给页面。
@@ -539,6 +541,18 @@ fun WebUiHost(
              * 不像登录那样弹 Activity，所以不 post 到主线程。
              */
             onLogoutRequest = onLogout,
+            /*
+             * 重载必须走原生 loadPage（主线程），不能用 location.reload ——
+             * 页面是 loadDataWithBaseURL 加载的内存数据，JS 重载会去请求
+             * baseURL，落到 Android WebView 的通用网络错误页。
+             */
+            onReloadPage = {
+                mainHandler.post {
+                    val key = activeKey.value
+                    val wv = activeWv() ?: return@post
+                    loadPage(wv, buildStartUrl(key, null), null)
+                }
+            },
             onStartScrapeRequest = { mode -> mainHandler.post { onStartScrape(mode) } },
             onTmdbReady = onTmdbReady,
             onCancelScrapeRequest = { mainHandler.post { onCancelScrape() } },
@@ -905,6 +919,8 @@ class WebBridge(
     private val onLoginRequest: () -> Unit = {},
     /** 退出网盘登录。返回 JSON（ok / error），与其它写操作同口径。 */
     private val onLogoutRequest: () -> String = { "{}" },
+    /** 重新加载当前页（走原生 loadPage，不走 WebView 的 location.reload）。 */
+    private val onReloadPage: () -> Unit = {},
     private val onStartScrapeRequest: (String) -> Unit = {},
     private val onCancelScrapeRequest: () -> Unit = {},
     private val onBeginSaveRequest: (String, String, Long) -> Unit = { _, _, _ -> },
@@ -1159,6 +1175,21 @@ class WebBridge(
      */
     @JavascriptInterface
     fun logout(): String = onLogoutRequest()
+
+    /**
+     * 重新加载当前页（走原生 loadPage，从 assets 重新内联注入）。
+     *
+     * ## 为什么页面不能自己 location.reload()
+     *
+     * 页面是 `loadDataWithBaseURL` 加载的内存数据，不是真 URL。
+     * JS 里 location.reload() 会去请求那个 baseURL，结果是 Android
+     * WebView 的通用「网页无法打开」页 —— 真机：点退出后看到的不是
+     * App 的未登录态，而是系统错误页，得重启 App 才恢复。
+     *
+     * 原生这里按当前 key 重新走一遍 loadPage，才是正确的重载姿势。
+     */
+    @JavascriptInterface
+    fun reloadPage() = onReloadPage()
 
     /**
      * TMDB 凭证是否可用。

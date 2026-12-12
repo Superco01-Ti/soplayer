@@ -287,6 +287,11 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
         val cat = scrape.library.buildCatalog(
             bindings = scrape.store.allSeries(),
             files = scrape.store.allFiles(),
+            /*
+             * 刻意不传 excludeSourceIds：纠错/重扫要能定位到所有作品，
+             * 包括当前登录态下隐藏的源（否则退出登录就连纠错都做不了）。
+             * 展示层隐藏只作用于 WebData 的几个读接口。
+             */
         )
         return (cat.movies + cat.tvShows + cat.variety + cat.others)
             .firstOrNull { it.tmdbId == tmdbId }

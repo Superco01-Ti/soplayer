@@ -32,6 +32,7 @@ class MediaLibraryTest {
         tmdbId: Int,
         mediaType: Int = 3,
         confidence: Float = 1f,
+        sourceId: String = SourceRegistry.QUARK_ID,
     ) = ScrapeStore.SeriesBinding(
         dirFid = dirFid,
         dirName = dirName,
@@ -42,6 +43,7 @@ class MediaLibraryTest {
         confidence = confidence,
         manual = false,
         updatedAt = 1L,
+        sourceId = sourceId,
     )
 
     private fun meta(
@@ -343,5 +345,69 @@ class MediaLibraryTest {
             "https://image.tmdb.org/t/p/w500/abc123.jpg",
             m.posterUrl,
         )
+    }
+
+    // ============================================================ 展示层临时排除
+    /*
+     * 真机需求：退出夸克登录后媒体库不显示夸克作品，
+     * 不删数据、重新登录自动恢复。
+     *
+     * 实现走 buildCatalog 的 excludeSourceIds（独立参数），
+     * 不碰 aliveSourceIds / countWorks / SourceRegistry。
+     * 这里钉住三件事：排除生效、其他源不受影响、数据还在。
+     */
+    @Test
+    fun `排除 quark 后夸克作品不显示 但 WebDAV 作品照常显示`() {
+        val (lib, _) = library()
+        lib.putMeta(meta(100, "夸克剧"))
+        lib.putMeta(meta(200, "群晖剧"))
+        val bindings = listOf(
+            binding("q1", "夸克剧", 100, sourceId = SourceRegistry.QUARK_ID),
+            binding("w1", "群晖剧", 200, sourceId = "webdav:1"),
+        )
+
+        val catalog = lib.buildCatalog(
+            bindings = bindings,
+            excludeSourceIds = setOf(SourceRegistry.QUARK_ID),
+        )
+
+        assertEquals("夸克剧应被排除", 0, catalog.tvShows.count { it.tmdbId == 100 })
+        assertEquals("WebDAV 剧应保留", 1, catalog.tvShows.count { it.tmdbId == 200 })
+    }
+
+    @Test
+    fun `排除只是展示层 不传时作品还在 数据未删`() {
+        val (lib, _) = library()
+        lib.putMeta(meta(100, "夸克剧"))
+        val bindings = listOf(binding("q1", "夸克剧", 100))
+
+        /* 传排除 → 不显示 */
+        val hidden = lib.buildCatalog(bindings, excludeSourceIds = setOf(SourceRegistry.QUARK_ID))
+        assertEquals(0, hidden.tvShows.size)
+
+        /* 不传（重新登录的场景）→ 原样回来，证明数据没删 */
+        val shown = lib.buildCatalog(bindings)
+        assertEquals(1, shown.tvShows.size)
+    }
+
+    @Test
+    fun `混合源作品排除 quark 后仍保留 webdav 源`() {
+        val (lib, _) = library()
+        lib.putMeta(meta(100, "混合剧"))
+        /* 同一部剧同时有夸克目录和 WebDAV 目录 */
+        val bindings = listOf(
+            binding("q1", "混合剧", 100, sourceId = SourceRegistry.QUARK_ID),
+            binding("/nas/混合剧", "混合剧", 100, sourceId = "webdav:1"),
+        )
+
+        val catalog = lib.buildCatalog(
+            bindings = bindings,
+            excludeSourceIds = setOf(SourceRegistry.QUARK_ID),
+        )
+
+        assertEquals("作品本身应保留（靠 webdav 源）", 1, catalog.tvShows.size)
+        val work = catalog.tvShows[0]
+        assertEquals("只剩一个来源", 1, work.sourceCount)
+        assertEquals("剩下的应是 webdav", "webdav:1", work.sources[0].provider)
     }
 }

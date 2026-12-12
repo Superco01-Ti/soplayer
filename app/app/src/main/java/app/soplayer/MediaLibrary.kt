@@ -727,6 +727,24 @@ class MediaLibrary(
          * 显式传 null 才关闭过滤。
          */
         aliveSourceIds: Set<String>? = this.aliveSourceIds,
+        /**
+         * 本次展示要额外排除的源 id。
+         *
+         * ## 为什么单独加一个参数，而不是塞进 aliveSourceIds
+         *
+         * aliveSourceIds 是「源还在不在」的**持久口径**，由刮削流程
+         * countWorks 每次重算并写入，语义是"删掉的源不显示"。
+         *
+         * 而「退出登录后不显示这个源的作品」是**展示层临时口径**：
+         * 凭据清了但源还在、数据也在，重新登录就该原样回来。
+         * 两者生命周期不同（前者跟着源配置、后者跟着登录态），
+         * 混在一起会被 countWorks 下次重算时覆盖掉 —— 表现为
+         * "退出后藏起来、刮一次又冒出来"。
+         *
+         * 所以显示层过滤单走这个参数，只在 WebView 的几个读接口传，
+         * 不碰 aliveSourceIds / countWorks / SourceRegistry。
+         */
+        excludeSourceIds: Set<String> = emptySet(),
     ): Catalog {
         ensureMetaLoaded()
 
@@ -749,6 +767,8 @@ class MediaLibrary(
              * 显示出来用户点了也播不了。
              */
             if (aliveSourceIds != null && b.sourceId !in aliveSourceIds) continue
+            /* 展示层临时排除（退出登录的源）——数据保留，只是本次不显示 */
+            if (b.sourceId in excludeSourceIds) continue
 
             grouped.getOrPut(b.tmdbId) { ArrayList() }.add(
                 Source(
@@ -840,6 +860,8 @@ class MediaLibrary(
             if (f.tmdbId <= 0) continue
             // 同目录级绑定：源已删除的不显示
             if (aliveSourceIds != null && f.sourceId !in aliveSourceIds) continue
+            // 同目录级绑定：展示层临时排除的源也不显示
+            if (f.sourceId in excludeSourceIds) continue
             /*
              * 已被目录级绑定收录 → 跳过。
              *

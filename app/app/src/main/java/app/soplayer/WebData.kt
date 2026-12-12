@@ -92,6 +92,7 @@ class WebData(
         val cat = scrape.library.buildCatalog(
             bindings = scrape.store.allSeries(),
             files = scrape.store.allFiles(),
+            excludeSourceIds = hiddenSourceIds(),
         )
         JSONObject().apply {
             put("ok", true)
@@ -113,6 +114,7 @@ class WebData(
         val cat = scrape.library.buildCatalog(
             bindings = scrape.store.allSeries(),
             files = scrape.store.allFiles(),
+            excludeSourceIds = hiddenSourceIds(),
         )
         val all = cat.movies + cat.tvShows + cat.variety + cat.others
         val w = all.firstOrNull { it.tmdbId == tmdbId }
@@ -216,6 +218,7 @@ class WebData(
         val cat = scrape.library.buildCatalog(
             bindings = scrape.store.allSeries(),
             files = scrape.store.allFiles(),
+            excludeSourceIds = hiddenSourceIds(),
         )
         JSONObject().apply {
             put("ok", true)
@@ -267,7 +270,8 @@ class WebData(
      *
      * 用户能在「其他视频」里长按某条 → 认领成影视（见 CorrectService.claimFromOther）。
      */
-    fun otherMedia(): String = runCatching {        val scrape = viewModel.scrape
+    fun otherMedia(): String = runCatching {
+        val scrape = viewModel.scrape
         val store = scrape.otherMedia
         if (!store.hasPersistedFile() && !scrape.driveIndex.isEmpty()) {
             LibraryScanner.rebuildOtherFromIndex(
@@ -278,8 +282,15 @@ class WebData(
             )
         }
         val alive = scrape.library.aliveSourceIds
+        /*
+         * 这个接口不走 buildCatalog，所以拿不到它的 excludeSourceIds ——
+         * 这里得自己叠加同一份隐藏口径，否则首页「其他」rail 里的
+         * 夸克条目在退出登录后照样显示（catalog 藏了、这里没藏）。
+         * 数据一条不删，重新登录 visible 自然恢复。
+         */
+        val hidden = hiddenSourceIds()
         val visible = store.all().let { list ->
-            if (alive == null) list else list.filter { it.sourceId in alive }
+            list.filter { (alive == null || it.sourceId in alive) && it.sourceId !in hidden }
         }
         JSONObject().apply {
             put("ok", true)
@@ -338,6 +349,7 @@ class WebData(
         val cat = scrape.library.buildCatalog(
             bindings = scrape.store.allSeries(),
             files = scrape.store.allFiles(),
+            excludeSourceIds = hiddenSourceIds(),
         )
         val app: android.content.Context = viewModel.getApplication()
         val all = cat.tvShows + cat.movies + cat.variety
@@ -1452,6 +1464,35 @@ class WebData(
         put("ok", false)
         put("error", t.message ?: t::class.java.simpleName)
     }.toString()
+
+    /**
+     * 当前登录态下，展示层要额外隐藏哪些源的作品。
+     *
+     * ## 为什么在这里算（真实运行时判据，不靠事件回调）
+     *
+     * Master 需求：退出网盘登录后，媒体库不显示对应网盘的作品；
+     * 不删数据，重新登录后自动恢复。
+     *
+     * 判据取 CookieStore.hasCookie —— 那是登录态的唯一权威快照
+     * （account() 也读它）。**每次调用现算**，不用事件回调维护：
+     * App 冷启动、系统回收、cookie 过期都会让内存态丢失，
+     * 只有"读的时候现看 login 态"不会漏。
+     *
+     * ## 为什么只排除 quark，不是清空集合
+     *
+     * 需求是"对应网盘"（退出的是夸克）不显示，WebDAV/SMB 是
+     * 独立账号，不受夸克登录态影响，必须照常显示。
+     * 所以返回 setOf(quark) 而不是全部源。
+     *
+     * ## 这是展示层口径，不碰持久数据
+     *
+     * 只传给 buildCatalog 的 excludeSourceIds，不写 aliveSourceIds、
+     * 不动刮削计数 —— 数据一条没删，重新登录自然全部回来。
+     */
+    private fun hiddenSourceIds(): Set<String> {
+        val store = CookieStore(viewModel.getApplication())
+        return if (store.hasCookie) emptySet() else setOf(SourceRegistry.QUARK_ID)
+    }
 }
 
 /** 目录条目 → JSON。字段名对齐 `drive-files.html` 里用到的那些。 */

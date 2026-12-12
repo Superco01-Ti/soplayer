@@ -1421,6 +1421,16 @@ class WebData(
     }.getOrElse { err(it) }
 
     /**
+     * 主动读一次当前刮削状态。
+     *
+     * 页面初始化完成后调，补上「订阅推送在 __onScrapeState 定义前
+     * 就发出、结果静默丢失」的那个缺口。语义与推送完全一致，
+     * 前端复用同一个处理函数即可。
+     */
+    fun scrapeStateNow(): String =
+        scrapeState(viewModel.scrapeRunner.state.value)
+
+    /**
      * 刮削状态 → JSON（推给 pages/home.js 的进度面板）。
      *
      * 设计稿的刮削弹层有 setup / running / done 三个态，

@@ -847,6 +847,13 @@ class ScrapeRunner(
             bindingLookup = { fid ->
                 components.store.loadSeries(fid)?.let { b -> b.tmdbName to b.tmdbId }
             },
+            /*
+             * 网页核验（别名/译名）。
+             *
+             * DeepSeek 官方搜索优先（复用用户 key，按次计费），
+             * 不通或非 DeepSeek 时降级免费搜索。见 WebSearchClient。
+             */
+            webSearch = WebSearchClient(aiConfig),
         ).withBudget(ScrapeTools.Budget())
 
         val orch = AiScrapeOrchestrator(

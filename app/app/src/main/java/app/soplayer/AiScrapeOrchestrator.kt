@@ -418,6 +418,7 @@ class AiScrapeOrchestrator(
                     when (a) {
                         is Action.Look -> "LOOK"
                         is Action.Search -> "SEARCH"
+                        is Action.WebSearch -> "WEBSEARCH"
                         is Action.Detail -> "DETAIL"
                         is Action.Group -> "GROUP"
                         is Action.Ungroup -> "UNGROUP"
@@ -554,6 +555,14 @@ class AiScrapeOrchestrator(
     internal sealed interface Action {
         data class Look(val fid: String) : Action
         data class Search(val query: String, val isTv: Boolean, val year: Int?) : Action
+
+        /**
+         * 网页搜索：TMDB 搜不到别名/译名时再用。
+         *
+         * 顺序：先 SEARCH TMDB → 搜不到 → WEBSEARCH 查正确片名/别名 → 再 SEARCH TMDB 确认条目。
+         */
+        data class WebSearch(val query: String) : Action
+
         data class Detail(val tmdbId: Int, val mediaType: Int) : Action
         data class Group(
             val name: String,
@@ -686,6 +695,38 @@ class AiScrapeOrchestrator(
                 }
             } else {
                 r.error ?: "搜索失败"
+            }
+        }
+
+        is Action.WebSearch -> {
+            /*
+             * 网页核验：TMDB 搜不到别名/译名时用。
+             *
+             * 拿到网页结果后，AI 应从标题/摘要里找正确片名（中文名/原名），
+             * 再用 SEARCH 回 TMDB 确认条目。网页本身不直接写绑定。
+             */
+            val r = tools.webSearch(a.query)
+            if (r.isOk) {
+                @Suppress("UNCHECKED_CAST")
+                val list = r.data as List<Map<String, Any?>>
+                if (list.isEmpty()) {
+                    "网页搜索「${a.query}」没有结果"
+                } else {
+                    buildString {
+                        append("网页搜索「").append(a.query).append("」结果（请从中找正确片名/别名，再用 SEARCH 回 TMDB 确认）：\n")
+                        list.take(5).forEach { it2 ->
+                            append("  [").append(it2["source"]).append("] ")
+                                .append(it2["title"]).append('\n')
+                            val snip = it2["snippet"]?.toString().orEmpty()
+                            if (snip.isNotBlank()) append("    摘要：").append(snip.take(220)).append('\n')
+                            val summ = it2["summary"]?.toString().orEmpty()
+                            if (summ.isNotBlank()) append("    说明：").append(summ.take(300)).append('\n')
+                            append("    ").append(it2["url"]).append('\n')
+                        }
+                    }
+                }
+            } else {
+                r.error ?: "网页搜索失败"
             }
         }
 
@@ -828,6 +869,11 @@ class AiScrapeOrchestrator(
                         val fid = line.removePrefix("LOOK").removePrefix("look")
                             .trim().trim(':', '：').trim()
                         if (fid.isNotBlank()) out.add(Action.Look(fid))
+                    }
+
+                    line.startsWith("WEBSEARCH", ignoreCase = true) -> {
+                        val q = line.substringAfter("WEBSEARCH").trim().trim(':', '：').trim()
+                        if (q.isNotBlank()) out.add(Action.WebSearch(q))
                     }
 
                     line.startsWith("SEARCH", ignoreCase = true) -> {
@@ -997,6 +1043,13 @@ SEARCH <关键词> | tv 或 movie | <年份或留空>
   那是过滤条件，不是关键词的一部分。
   中文名和英文名都值得试：有把握时两个语言各搜一次。
 
+WEBSEARCH <关键词>
+  网页搜索（核验用）。**只在 TMDB 搜不到时再用**——比如片名是外文、
+  译名与登记名对不上、或 TMDB 没收录时，先查网页找正确片名/别名，
+  再用 SEARCH 回 TMDB 确认条目。关键词同样只用片名本身，不要加修饰词。
+  返回里带来源标注（deepseek-search / duckduckgo / bing）和链接，
+  标题与摘要里通常就有正确片名。
+
   返回里会给你多个候选（id / 名称 / 原名 / 年份 / 类型 / 热度 / genre / 有无海报）。
   **由你自行判断每个目录到底属于哪一部**：结合目录名里的年份线索、
   文件数/总大小、当前绑定、候选的年份与类型来选；同名多版本（年份不同）
@@ -1080,6 +1133,8 @@ SEARCH 和 DETAIL 的失败分几种，**必须按错误原文区分，不要混
    搜 TMDB 比凭记忆猜准。搜的时候**只用片名本身**做关键词，
    年份只填第三段做过滤；结果回来后结合年份/类型/原名/热度自行判断
    属于哪一部，必要时拉 DETAIL 用简介和演职员再核实一遍。
+   **TMDB 搜不到时用 WEBSEARCH 查片名/别名/译名**，拿到正确片名后再
+   用 SEARCH 回 TMDB 确认；网页结果本身不能直接当 tmdbId 用。
    但如果搜索真不可用（错误信息写明网络/限流/凭证问题），
    就靠文件名结构判断，不要硬编 tmdbId。
 

@@ -58,6 +58,16 @@ class ScrapeTools(
      */
     private val bindingLookup: ((String) -> Pair<String, Int>?)? = null,
     private val log: ((String) -> Unit)? = null,
+    /**
+     * 网页搜索客户端。
+     *
+     * ## 为什么注入而不是在工具里 new
+     *
+     * 它需要当前 AiConfig（判断是不是 DeepSeek、拿 key），
+     * 而 ScrapeTools 本身不持有 AiConfig —— 和 TMDB 同样靠注入。
+     * JVM 单测里不传就是没这个工具，返回明确的未启用错误。
+     */
+    private val webSearch: WebSearchClient? = null,
 ) {
 
     /** 查目录的当前绑定；没绑或没注入返回 null。 */
@@ -89,6 +99,20 @@ class ScrapeTools(
     class Budget(
         var searchesLeft: Int = DEFAULT_SEARCHES,
         var detailsLeft: Int = DEFAULT_DETAILS,
+        /**
+         * 网页搜索次数。
+         *
+         * ## 为什么单独立项（不能和 TMDB 搜索共用一个计数）
+         *
+         * DeepSeek 官方搜索按次计费（5 元/1000 次），
+         * 免费源虽不花钱但会被限流。两种来源的成本和限流完全不同，
+         * 混在一起就没法单独熔断。
+         *
+         * 一轮刮削里网页核验主要用于「TMDB 搜不到的别名/译名」，
+         * 量级远小于 TMDB 搜索。给 40 次足够覆盖，
+         * 又不会因为 AI 反复查同一片名把额度打光。
+         */
+        var webSearchesLeft: Int = DEFAULT_WEB_SEARCHES,
     ) {
         val exhausted: Boolean get() = searchesLeft <= 0 && detailsLeft <= 0
 
@@ -104,9 +128,16 @@ class ScrapeTools(
             return true
         }
 
+        fun useWebSearch(): Boolean {
+            if (webSearchesLeft <= 0) return false
+            webSearchesLeft--
+            return true
+        }
+
         companion object {
             const val DEFAULT_SEARCHES = 200
             const val DEFAULT_DETAILS = 60
+            const val DEFAULT_WEB_SEARCHES = 40
         }
     }
 
@@ -208,6 +239,49 @@ class ScrapeTools(
                 if (f != null) "搜索失败：${f.describe()}。${searchHint(f)}"
                 else "搜索失败：${e.message ?: e::class.java.simpleName}"
             )
+        }
+    }
+
+    /**
+     * 网页搜索：核验别名/译名/年份。
+     *
+     * ## 什么时候用（提示词也会写）
+     *
+     * TMDB 搜不到时再用——查这片的中文名、英文名、别名是什么，
+     * 拿到正确片名后回 TMDB 用 SEARCH 重新查条目。
+     * 直接用片名搜，不要带年份画质等修饰词。
+     *
+     * ## 来源标注
+     *
+     * 每条结果带 `source`（deepseek-search / duckduckgo / bing），
+     * AI 和日志能看出这次核验走了哪条路。
+     */
+    suspend fun webSearch(query: String, count: Int = 5): ToolResult {
+        val client = webSearch ?: return ToolResult.Err("网页搜索未启用")
+        val b = budget ?: return ToolResult.Err("没有预算")
+        if (!b.useWebSearch()) {
+            return ToolResult.Err("网页搜索次数已用完（上限 ${Budget.DEFAULT_WEB_SEARCHES}）")
+        }
+        return try {
+            when (val r = client.search(query, count)) {
+                is WebSearchClient.WebOutcome.Ok -> ToolResult.Ok(
+                    r.hits.map {
+                        mapOf(
+                            "title" to it.title,
+                            "url" to it.url,
+                            "snippet" to it.snippet,
+                            "summary" to it.summary,
+                            "source" to it.source,
+                        )
+                    }
+                )
+                is WebSearchClient.WebOutcome.Failed ->
+                    ToolResult.Err("网页搜索失败：${r.message}")
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ToolResult.Err("网页搜索失败：${e.message ?: e::class.java.simpleName}")
         }
     }
 

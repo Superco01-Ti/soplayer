@@ -2,6 +2,7 @@ package app.soplayer
 
 import android.os.Handler
 import android.os.Looper
+import android.view.WindowManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -285,6 +286,39 @@ fun VlcPlayerScreen(
     var durationMs by remember(session.fid) { mutableLongStateOf(0L) }
     var isPlaying by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
+
+    /*
+     * 播放中强制常亮。
+     *
+     * ## 为什么（Master 2026-12-12）
+     *
+     * 之前没申请任何 WakeLock / KEEP_SCREEN_ON：
+     * 全仓 grep 无命中 —— 播放时屏幕会按系统息屏时长（默认 30s~2min）
+     * 自己暗下去。正常播放器（VLC 官方、B 站、腾讯视频）播放中都常亮。
+     *
+     * ## 做法
+     *
+     * 跟随 isPlaying 同步窗口标志：播放中加 FLAG_KEEP_SCREEN_ON，
+     * 暂停/停止时清掉。页面离开（DisposableEffect）兜底清除，
+     * 不会把主界面也常亮。
+     *
+     * 只用窗口标志，不额外持有 WakeLock 锁：
+     * 标志随窗口生命周期走，Activity 销毁自动失效，不会忘释放耗电。
+     */
+    val playerActivity = remember(context) { context.findActivity() }
+    LaunchedEffect(isPlaying) {
+        val window = playerActivity?.window ?: return@LaunchedEffect
+        if (isPlaying) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+    DisposableEffect(playerActivity) {
+        onDispose {
+            playerActivity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     /*
      * ## 屏幕锁定

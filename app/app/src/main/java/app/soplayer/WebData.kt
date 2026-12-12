@@ -1612,15 +1612,38 @@ class WebData(
                  */
                 ScrapeTools.GroupProposal.Kind.UNGROUP -> {
                     for (fid in p.memberFids) {
-                        val old = store.loadSeries(fid) ?: continue
-                        store.removeSeries(fid)
-                        applied++
-                        changed.put(JSONObject().apply {
-                            put("fid", fid)
-                            put("action", "ungroup")
-                            put("from", old.tmdbName)
-                            put("to", "")
-                        })
+                        /*
+                         * 目录级和文件级都拆。
+                         *
+                         * ## 为什么必须两个都删（真机踩到）
+                         *
+                         * `09-10.zip` 是文件级绑定（`files` 表里那条），
+                         * 只删目录级 `loadSeries` 永远删不到它 ——
+                         * AI 提了拆开、用户勾了，库里还躺着假片。
+                         */
+                        val oldSeries = store.loadSeries(fid)
+                        if (oldSeries != null) {
+                            store.removeSeries(fid)
+                            applied++
+                            changed.put(JSONObject().apply {
+                                put("fid", fid)
+                                put("action", "ungroup")
+                                put("from", oldSeries.tmdbName)
+                                put("to", "")
+                            })
+                            continue
+                        }
+                        val oldFile = store.loadFile(fid)
+                        if (oldFile != null) {
+                            store.removeFile(fid)
+                            applied++
+                            changed.put(JSONObject().apply {
+                                put("fid", fid)
+                                put("action", "ungroup")
+                                put("from", oldFile.tmdbName)
+                                put("to", "")
+                            })
+                        }
                     }
                 }
 

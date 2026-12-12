@@ -171,18 +171,73 @@ class AiScrapeOrchestrator(
     private fun collectCandidates(): List<DirSummary> {
         val out = ArrayList<DirSummary>()
 
+        /*
+         * 预计算每个目录的「有效单集」：
+         * 本层直接视频 + 本层压缩包单集（zip/rar/7z）。
+         *
+         * ## 为什么候选口径要放宽（真机踩到）
+         *
+         * 早先只看「本层直接视频」：
+         * - `喜剧之王（2026）` 本层全是 zip 分集（01-02.zip … 09-10.zip …），
+         *   直接视频数为 0 → 整目录进不了候选，`09-10.zip` 误绑成假片
+         *   AI 从头到尾没见过，自然拆不掉；
+         * - `J 疾凤勁愺` 视频在子目录里，本层也为 0 → 同样看不见。
+         *
+         * 压缩包分集是真实存在的影视资源形态（大文件分卷），
+         * 本层 zip 按视频单集同等对待；纯安装包 zip 靠后面
+         * isStructuralDir + AI 判断过滤，不会因为口径放宽就乱推。
+         */
+        val archiveExt = setOf("zip", "rar", "7z")
+        fun isArchive(name: String): Boolean =
+            name.substringAfterLast('.', "").lowercase() in archiveExt
+
         for (node in tools.driveIndex.all()) {
             if (node.kind != DriveIndex.NodeKind.Dir) continue
             val children = tools.driveIndex.children(node.fid)
             val media = children.filter { it.isMedia }
-            if (media.isEmpty()) continue
-
+            val archives = children.filter {
+                it.kind == DriveIndex.NodeKind.File && isArchive(it.name)
+            }
+            val effective = media + archives
             /*
-             * 只看「本层直接有视频」的目录。
-             *
-             * 视频全在子目录里的（`剧名/4K SDR/01.mkv`）是正常结构，
-             * 交给传统识别的目录级逻辑。
+             * 本层既无视频也无压缩单集，但子树有视频的目录也要进候选——
+             * `J 疾凤勁愺` 这类「视频在子目录」结构正是 AI 要认的片名目录，
+             * 不能因为视频不在本层就看不见。
+             * 用 DriveIndex 实时口径找子树文件，避免旧索引 isMedia 快照。
              */
+            val subtreeHasMedia = if (effective.isEmpty()) {
+                tools.driveIndex.allMediaFiles().any { f ->
+                    var cur = f.parentFid
+                    var depth = 0
+                    var found = false
+                    while (cur.isNotBlank() && cur != "0" && depth < 8) {
+                        if (cur == node.fid) { found = true; break }
+                        cur = tools.driveIndex.node(cur)?.parentFid.orEmpty()
+                        depth++
+                    }
+                    found
+                }
+            } else false
+            if (effective.isEmpty() && !subtreeHasMedia) continue
+            val sampleNames = if (effective.isNotEmpty()) {
+                effective.take(MAX_NAMES_PER_DIR).map { it.name }
+            } else {
+                // 子树样本：深处视频文件名里通常带片名（如 第1季/01.mkv 的父路径）
+                tools.driveIndex.allMediaFiles()
+                    .filter { f ->
+                        var cur = f.parentFid
+                        var depth = 0
+                        var found = false
+                        while (cur.isNotBlank() && cur != "0" && depth < 8) {
+                            if (cur == node.fid) { found = true; break }
+                            cur = tools.driveIndex.node(cur)?.parentFid.orEmpty()
+                            depth++
+                        }
+                        found
+                    }
+                    .take(MAX_NAMES_PER_DIR)
+                    .map { it.name }
+            }
             /*
              * 带上**当前绑定状态** —— 这是 AI 能提议「改/删」的前提。
              *
@@ -204,13 +259,13 @@ class AiScrapeOrchestrator(
                 DirSummary(
                     fid = node.fid,
                     name = node.name,
-                    videoNames = media.take(MAX_NAMES_PER_DIR).map { it.name },
-                    videoCount = media.size,
+                    videoNames = sampleNames,
+                    videoCount = effective.size.coerceAtLeast(sampleNames.size),
                     boundTitle = bound?.first ?: "",
                     boundTmdbId = bound?.second ?: 0,
                     parentName = parentName,
-                    /* 本层视频总大小：剧集单集几百 MB，电影通常几 GB */
-                    totalBytes = media.sumOf { it.size },
+                    /* 本层视频+压缩单集总大小：剧集单集几百 MB，电影通常几 GB */
+                    totalBytes = effective.sumOf { it.size },
                 )
             )
         }

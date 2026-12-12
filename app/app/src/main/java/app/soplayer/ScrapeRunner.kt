@@ -448,6 +448,21 @@ class ScrapeRunner(
 
         currentSource = null
 
+        /*
+         * 还有待确认的 AI 提议时，不要覆盖成 Done。
+         *
+         * ## 真机 bug（2026-12-12）
+         *
+         * runAi() 结束时已正确设 State.Proposing（9 组提议），
+         * 但这里无条件 _state = Done，前端还没来得及弹面板
+         * 就被完成态冲掉，用户只看到「刮削完成」。
+         *
+         * 提议态必须存活到用户确认/忽略为止（见 clearProposals）。
+         */
+        if (_state.value is State.Proposing) {
+            return
+        }
+
         val works = countWorks()
         _state.value = State.Done(
             mode = mode,

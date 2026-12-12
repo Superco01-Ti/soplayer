@@ -797,6 +797,13 @@ class ScrapeRunner(
         val tools = ScrapeTools(
             driveIndex = components.driveIndex,
             tmdb = tmdb,
+            /*
+             * 让 AI 知道每个目录当前认成了什么 —— 它才能提议改绑/拆开。
+             * 返回 (作品名, tmdbId)，没绑返回 null。
+             */
+            bindingLookup = { fid ->
+                components.store.loadSeries(fid)?.let { b -> b.tmdbName to b.tmdbId }
+            },
         ).withBudget(ScrapeTools.Budget())
 
         val orch = AiScrapeOrchestrator(

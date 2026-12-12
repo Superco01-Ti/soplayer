@@ -1492,6 +1492,16 @@ class WebData(
                             put("verified", p.isVerified)
                             put("reason", p.reason)
                             put("confidence", p.confidence.toDouble())
+                            /*
+                             * 提议类型：merge 合并 / ungroup 拆开 / rebind 改绑。
+                             * 界面要按它分组显示并说清「这一步会做什么」——
+                             * 拆开和改绑都是破坏性的，用户必须看得出区别。
+                             */
+                            put("kind", when (p.kind) {
+                                ScrapeTools.GroupProposal.Kind.MERGE -> "merge"
+                                ScrapeTools.GroupProposal.Kind.UNGROUP -> "ungroup"
+                                ScrapeTools.GroupProposal.Kind.REBIND -> "rebind"
+                            })
                             put("members", JSONArray().also { ma ->
                                 p.memberFids.forEach { fid ->
                                     val node = index.node(fid)
@@ -1571,31 +1581,64 @@ class WebData(
 
         for (i in picked) {
             val p = pending.getOrNull(i) ?: continue
-            if (p.tmdbId <= 0) continue   /* 未验证的提议不落盘，避免写错 tmdbId */
-            for (fid in p.memberFids) {
-                val old = store.loadSeries(fid)
-                if (old != null && old.tmdbId == p.tmdbId) continue   /* 已经是它，不动 */
-                store.saveSeries(
-                    ScrapeStore.SeriesBinding(
-                        dirFid = fid,
-                        dirName = old?.dirName ?: (scrape.driveIndex.node(fid)?.name ?: fid),
-                        mediaType = p.mediaType,
-                        tmdbId = p.tmdbId,
-                        tmdbName = p.groupName,
-                        season = old?.season,
-                        confidence = p.confidence,
-                        manual = true,          /* 用户确认过 = 手动绑定，别再被自动流程覆盖 */
-                        updatedAt = now,
-                        sourceId = old?.sourceId ?: SourceRegistry.QUARK_ID,
-                        episodes = old?.episodes ?: emptyList(),
-                    )
-                )
-                applied++
-                changed.put(JSONObject().apply {
-                    put("fid", fid)
-                    put("to", p.groupName)
-                    put("from", old?.tmdbName ?: "")
-                })
+
+            when (p.kind) {
+                /*
+                 * 拆开：把成员目录的绑定删掉。
+                 *
+                 * 这是破坏性的 —— 删了之后这些目录要重新识别。
+                 * 所以只在用户逐条勾选确认后才走到这里，
+                 * 并且返回里如实记录删了哪几个，供界面回显。
+                 */
+                ScrapeTools.GroupProposal.Kind.UNGROUP -> {
+                    for (fid in p.memberFids) {
+                        val old = store.loadSeries(fid) ?: continue
+                        store.removeSeries(fid)
+                        applied++
+                        changed.put(JSONObject().apply {
+                            put("fid", fid)
+                            put("action", "ungroup")
+                            put("from", old.tmdbName)
+                            put("to", "")
+                        })
+                    }
+                }
+
+                /*
+                 * 合并 / 改绑：两者落盘动作相同（把目录写到目标 tmdbId），
+                 * 差别只在语义与界面展示 —— merge 是新建聚合，
+                 * rebind 是从别处改过来。
+                 */
+                ScrapeTools.GroupProposal.Kind.MERGE,
+                ScrapeTools.GroupProposal.Kind.REBIND -> {
+                    if (p.tmdbId <= 0) continue   /* 未验证的提议不落盘 */
+                    for (fid in p.memberFids) {
+                        val old = store.loadSeries(fid)
+                        if (old != null && old.tmdbId == p.tmdbId) continue   /* 已经是它 */
+                        store.saveSeries(
+                            ScrapeStore.SeriesBinding(
+                                dirFid = fid,
+                                dirName = old?.dirName ?: (scrape.driveIndex.node(fid)?.name ?: fid),
+                                mediaType = p.mediaType,
+                                tmdbId = p.tmdbId,
+                                tmdbName = p.groupName,
+                                season = old?.season,
+                                confidence = p.confidence,
+                                manual = true,   /* 用户确认过 = 手动绑定，别被自动流程覆盖 */
+                                updatedAt = now,
+                                sourceId = old?.sourceId ?: SourceRegistry.QUARK_ID,
+                                episodes = old?.episodes ?: emptyList(),
+                            )
+                        )
+                        applied++
+                        changed.put(JSONObject().apply {
+                            put("fid", fid)
+                            put("action", if (p.kind == ScrapeTools.GroupProposal.Kind.REBIND) "rebind" else "merge")
+                            put("to", p.groupName)
+                            put("from", old?.tmdbName ?: "")
+                        })
+                    }
+                }
             }
         }
 

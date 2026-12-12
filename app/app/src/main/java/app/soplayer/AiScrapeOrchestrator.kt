@@ -130,12 +130,26 @@ class AiScrapeOrchestrator(
              * 视频全在子目录里的（`剧名/4K SDR/01.mkv`）是正常结构，
              * 交给传统识别的目录级逻辑。
              */
+            /*
+             * 带上**当前绑定状态** —— 这是 AI 能提议「改/删」的前提。
+             *
+             * ## 为什么必须给（真机缺口）
+             *
+             * 早先只给目录名和视频名。AI 不知道这个目录已经被认成什么，
+             * 所以它永远无法判断「原生认错了」—— 只能提议合并新的，
+             * 对已经错写的绑定无能为力。
+             *
+             * Master 的原话：AI 得能提议删增改，否则永远是盲人摸象。
+             */
+            val bound = tools.bindingOf(node.fid)
             out.add(
                 DirSummary(
                     fid = node.fid,
                     name = node.name,
                     videoNames = media.take(MAX_NAMES_PER_DIR).map { it.name },
                     videoCount = media.size,
+                    boundTitle = bound?.first ?: "",
+                    boundTmdbId = bound?.second ?: 0,
                 )
             )
         }
@@ -157,6 +171,10 @@ class AiScrapeOrchestrator(
         val name: String,
         val videoNames: List<String>,
         val videoCount: Int,
+        /** 当前已绑定的作品名（空 = 还没认过）。 */
+        val boundTitle: String = "",
+        /** 当前已绑定的 tmdbId（0 = 没绑）。 */
+        val boundTmdbId: Int = 0,
     )
 
     /**
@@ -225,19 +243,30 @@ class AiScrapeOrchestrator(
 
     private fun buildBatchPrompt(batch: List<DirSummary>): String = buildString {
         appendLine("下面是网盘里的 ${batch.size} 个目录，每个都直接包含视频文件。")
-        appendLine("请判断它们分别是什么影视作品，并把属于同一部的目录归为一组。")
+        appendLine("请判断它们分别是什么影视作品。注意有的目录**已经被识别过**，")
+        appendLine("标注为「当前绑定」的就是规则识别的结论 —— 如果那个结论是错的，")
+        appendLine("你要指出来（用 REBIND 改绑，或用 UNGROUP 拆开），而不只是合并。")
         appendLine()
         for (d in batch) {
             appendLine("--- 目录 fid=${d.fid}")
             appendLine("目录名：${d.name}")
             appendLine("视频数：${d.videoCount}")
+            /*
+             * 当前绑定状态：AI 判断「认错了没有」的唯一依据。
+             * 没给这行之前，AI 只看得到名字，无法提议改/删。
+             */
+            if (d.boundTmdbId > 0) {
+                appendLine("当前绑定：${d.boundTitle} (TMDB ${d.boundTmdbId})")
+            } else {
+                appendLine("当前绑定：尚未识别")
+            }
             if (d.videoNames.isNotEmpty()) {
                 appendLine("视频样本：")
                 d.videoNames.forEach { appendLine("  · $it") }
             }
             appendLine()
         }
-        append("现在开始。可以先用 SEARCH 查证，再输出 GROUP。")
+        append("现在开始。可以先用 SEARCH 查证，再输出 GROUP / REBIND / UNGROUP。")
     }
 
     // ============================================================ 解析
@@ -261,6 +290,34 @@ class AiScrapeOrchestrator(
             val confidence: Float,
             val reason: String,
         ) : Action
+
+        /**
+         * 提议拆开：原生把不该在一起的目录并成了一部。
+         *
+         * 只提议，不执行 —— 用户确认后才动绑定。
+         */
+        data class Ungroup(
+            val fids: List<String>,
+            val confidence: Float,
+            val reason: String,
+        ) : Action
+
+        /**
+         * 提议改绑：某目录被认成了别的作品。
+         *
+         * 与 Group 的区别：Group 是「把几个目录并成一部」，
+         * Rebind 是「这一个是认错了，应该改成另一个」。
+         * 差别体现在界面文案和落盘语义上（改绑要显示 from→to）。
+         */
+        data class Rebind(
+            val fid: String,
+            val name: String,
+            val tmdbId: Int,
+            val mediaType: Int,
+            val confidence: Float,
+            val reason: String,
+        ) : Action
+
         data object Done : Action
     }
 
@@ -333,9 +390,46 @@ class AiScrapeOrchestrator(
                     mediaType = a.mediaType,
                     reason = a.reason,
                     confidence = a.confidence,
+                    kind = ScrapeTools.GroupProposal.Kind.MERGE,
                 )
             )
             if (r.isOk) "已记录：${a.name}（${a.fids.size} 个目录）" else (r.error ?: "记录失败")
+        }
+
+        /*
+         * 拆开 / 改绑：同样只记提议，不碰绑定。
+         *
+         * 这里回报给 AI 的是「已记录提议」，让它知道自己提过什么，
+         * 后续不要重复提（重复提会被 proposeGroup 的去重逻辑覆盖）。
+         */
+        is Action.Ungroup -> {
+            val r = tools.proposeGroup(
+                ScrapeTools.GroupProposal(
+                    groupName = "拆开 ${a.fids.size} 个目录",
+                    memberFids = a.fids,
+                    tmdbId = 0,      /* 拆开不需要 TMDB 目标 */
+                    mediaType = 3,
+                    reason = a.reason,
+                    confidence = a.confidence,
+                    kind = ScrapeTools.GroupProposal.Kind.UNGROUP,
+                )
+            )
+            if (r.isOk) "已记录拆开提议（${a.fids.size} 个目录）" else (r.error ?: "记录失败")
+        }
+
+        is Action.Rebind -> {
+            val r = tools.proposeGroup(
+                ScrapeTools.GroupProposal(
+                    groupName = a.name.ifBlank { "TMDB ${a.tmdbId}" },
+                    memberFids = listOf(a.fid),
+                    tmdbId = a.tmdbId,
+                    mediaType = a.mediaType,
+                    reason = a.reason,
+                    confidence = a.confidence,
+                    kind = ScrapeTools.GroupProposal.Kind.REBIND,
+                )
+            )
+            if (r.isOk) "已记录改绑提议：${a.name}" else (r.error ?: "记录失败")
         }
 
         Action.Done -> "完成"
@@ -440,6 +534,45 @@ class AiScrapeOrchestrator(
                             }
                         }
                     }
+
+                    /* UNGROUP <fid1,fid2> | <把握度> | <理由> */
+                    line.startsWith("UNGROUP", ignoreCase = true) -> {
+                        val body = line.substringAfter("UNGROUP").trim().trim(':', '：').trim()
+                        val parts = body.split('|').map { it.trim() }
+                        val fids = parts.getOrNull(0).orEmpty().split(',')
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() }
+                        if (fids.isNotEmpty()) {
+                            out.add(
+                                Action.Ungroup(
+                                    fids = fids,
+                                    confidence = parts.getOrNull(1)?.toFloatOrNull() ?: 0.6f,
+                                    reason = parts.getOrNull(2).orEmpty(),
+                                )
+                            )
+                        }
+                    }
+
+                    /* REBIND <fid> | <规范名> | <tmdbId> | <2或3> | <把握度> | <理由> */
+                    line.startsWith("REBIND", ignoreCase = true) -> {
+                        val body = line.substringAfter("REBIND").trim().trim(':', '：').trim()
+                        val parts = body.split('|').map { it.trim() }
+                        val fid = parts.getOrNull(0).orEmpty()
+                        val id = parts.getOrNull(2)?.toIntOrNull()
+                        /* 同 GROUP：id 必须是数字，0 表示未验证，null 表示垃圾输出 */
+                        if (fid.isNotBlank() && id != null && id > 0 && parts.size >= 3) {
+                            out.add(
+                                Action.Rebind(
+                                    fid = fid,
+                                    name = parts.getOrNull(1).orEmpty(),
+                                    tmdbId = id,
+                                    mediaType = parts.getOrNull(3)?.toIntOrNull() ?: 3,
+                                    confidence = parts.getOrNull(4)?.toFloatOrNull() ?: 0.6f,
+                                    reason = parts.getOrNull(5).orEmpty(),
+                                )
+                            )
+                        }
+                    }
                 }
             }
 
@@ -479,8 +612,27 @@ DETAIL <tmdbId> | <2=电影 3=剧集>
 GROUP <规范名> | <tmdbId> | <2或3> | <fid1,fid2> | <把握度0-1> | <理由>
   提议把这些目录归为一部
 
+REBIND <fid> | <规范名> | <tmdbId> | <2或3> | <把握度0-1> | <理由>
+  提议把一个目录改绑到另一部作品。
+  用于「当前绑定」明显错了的情况 —— 例如目录叫「火旺 4K 修复版」，
+  当前绑定却是《火旺 旧版》，而你知道它是 2026 年那部《火旺》。
+
+UNGROUP <fid1,fid2,...> | <把握度0-1> | <理由>
+  提议把这些目录从当前作品里拆出来（原绑定作废）。
+  用于「原生把不相干的几个目录并成了一部」的情况。
+
 DONE
   判断完了
+
+## 三种提议怎么选
+
+| 情况 | 用哪个 |
+|---|---|
+| 几个目录本该是同一部，但还没绑在一起 | GROUP |
+| 某个目录**认错了**，应该是另一部 | REBIND |
+| 几个目录**被错误地并成了一部**，实际互不相干 | UNGROUP |
+
+**注意：你只是提议，不会直接改动任何数据。** 用户会逐条看过再决定接受哪些。
 
 ## 重要：TMDB 可能不可用
 

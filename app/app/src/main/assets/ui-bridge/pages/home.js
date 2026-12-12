@@ -591,10 +591,10 @@
         '<div class="ico">' +
         '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
         '<path d="m5 12 5 5L20 7"/></svg></div>' +
-        '<h3>没有需要合并的目录</h3>' +
-        '<p>规则识别已经处理完当前范围的资源，AI 没找到需要额外整理的目录。</p>' +
+        '<h3>没有需要整理的目录</h3>' +
+        '<p>规则识别已经处理完当前范围的资源，AI 没找到需要合并、改绑或拆开的目录。</p>' +
         '</div>';
-      if (sum) sum.textContent = '本次 AI 没有找到需要合并的目录。';
+      if (sum) sum.textContent = '本次 AI 没有找到需要整理的目录。';
       root.setAttribute('data-propose-empty', '1');
       return;
     }
@@ -602,43 +602,60 @@
 
     var verifiedN = 0;
     pendingProposals.forEach(function (p, i) {
-      var ok = p.verified && (p.confidence >= 0.6);
+      var kind = p.kind || 'merge';
+      /*
+       * 默认勾选：
+       * · 合并（merge）—— 已验证且把握度高才默认勾
+       * · 改绑 / 拆开是**破坏性**的，一律默认不勾，让用户逐条确认
+       */
+      var ok = kind === 'merge' && p.verified && (p.confidence >= 0.6);
       if (ok) verifiedN++;
 
       var members = (p.members || []).map(function (m) {
         /* 当前绑定状态：未绑 / 已绑同一部 / 已绑别的（会改绑） */
         var from = '';
-        var cls = '';
         if (!m.currentTmdbId) {
           from = '未绑定';
         } else if (m.currentTmdbId === p.tmdbId) {
           from = '已绑定';
         } else {
           from = '已绑：' + (m.currentTitle || ('TMDB ' + m.currentTmdbId));
-          cls = ' warn-src';
         }
         return '<div class="pp-mem"><i>·</i><b>' + esc2(m.name) + '</b>' +
-          '<span class="pp-from' + cls + '">' + esc2(from) + '</span></div>';
+          '<span class="pp-from">' + esc2(from) + '</span></div>';
       }).join('');
 
-      /* 会不会改绑：有成员已经绑在别的作品下 */
       var willRebind = (p.members || []).some(function (m) {
         return m.currentTmdbId > 0 && m.currentTmdbId !== p.tmdbId;
       });
       var conf = Math.round((p.confidence || 0) * 100);
       var lowConf = conf < 60;
 
+      /* 动作类型徽章 + 标题：三种提议的语义完全不同，必须一眼分清 */
+      var kindBadge = '';
+      var title = p.groupName;
+      if (kind === 'rebind') {
+        kindBadge = '<span class="pp-badge act-rebind">改绑</span>';
+      } else if (kind === 'ungroup') {
+        kindBadge = '<span class="pp-badge act-ungroup">拆开</span>';
+        title = '拆开 ' + (p.members || []).length + ' 个目录';
+      } else {
+        kindBadge = '<span class="pp-badge">合并 ' + (p.members || []).length + ' 个目录</span>';
+      }
+
       box.insertAdjacentHTML('beforeend',
         '<div class="pp-item' + (ok ? ' on' : '') + '" data-idx="' + i + '">' +
         '<div class="pp-chk"></div>' +
         '<div class="pp-body">' +
         '<div class="pp-head">' +
-        '<span class="pp-name">' + esc2(p.groupName) + '</span>' +
-        (p.verified
-          ? '<span class="pp-badge ok">TMDB 已验证</span>'
-          : '<span class="pp-badge">未验证</span>') +
-        (willRebind ? '<span class="pp-badge warn">会改绑</span>' : '') +
-        '<span class="pp-badge">收 ' + (p.members || []).length + ' 个目录</span>' +
+        '<span class="pp-name">' + esc2(title) + '</span>' +
+        kindBadge +
+        (kind === 'ungroup'
+          ? ''
+          : (p.verified
+              ? '<span class="pp-badge ok">TMDB 已验证</span>'
+              : '<span class="pp-badge">未验证</span>')) +
+        (willRebind && kind === 'merge' ? '<span class="pp-badge warn">会改绑</span>' : '') +
         '</div>' +
         '<div class="pp-members">' + members + '</div>' +
         '<div class="pp-reason">' + esc2(p.reason || '') +
@@ -649,7 +666,7 @@
 
     if (sum) {
       sum.textContent = '找到了 ' + pendingProposals.length +
-        ' 组可合并的目录。确认后写入媒体库，不删任何文件。';
+        ' 组可整理的目录。确认后写入媒体库，不删任何文件。';
     }
     refreshAcceptLabel();
   }

@@ -42,8 +42,26 @@ class ScrapeTools(
      */
     val driveIndex: DriveIndex,
     private val tmdb: TmdbClient?,
+    /**
+     * 查某个目录当前绑到了哪部作品（作品名, tmdbId）。
+     *
+     * ## 为什么要注入而不是直接 new ScrapeStore
+     *
+     * `ScrapeStore` 要 Context/目录，而 ScrapeTools 在 JVM 单测里也要能构造。
+     * 用闭包注入：线上传真实 store 查询，单测传个 lambda 就行。
+     *
+     * ## 为什么 AI 需要它（关键）
+     *
+     * AI 要能提议「改绑 / 拆开」，前提是知道**当前认成了什么**。
+     * 不给这个信息，它看到 `火旺` 目录只知道名字，无法判断
+     * 原生把它认成了《火旺》还是《火旺 旧版》—— 也就无从纠正。
+     */
+    private val bindingLookup: ((String) -> Pair<String, Int>?)? = null,
     private val log: ((String) -> Unit)? = null,
 ) {
+
+    /** 查目录的当前绑定；没绑或没注入返回 null。 */
+    fun bindingOf(dirFid: String): Pair<String, Int>? = bindingLookup?.invoke(dirFid)
 
     /**
      * 请求预算。
@@ -259,7 +277,30 @@ class ScrapeTools(
         val reason: String,
         /** AI 自评的把握程度 0..1。低于 0.6 的不该自动应用。 */
         val confidence: Float,
+        /**
+         * 这条提议要做什么。
+         *
+         * ## 为什么需要区分类型（Master 要求：AI 能提议删增改）
+         *
+         * 早先只有「合并」一种 —— 但原生识别会出错，AI 的价值恰恰在
+         * 于能指出「这个认错了」。只有合并的话，认错的作品 AI 动不了。
+         *
+         * 三种动作都**只是提议**，用户确认后才写绑定：
+         * · [Kind.MERGE]  几个目录本该是同一部 → 合并
+         * · [Kind.UNGROUP] 一个目录被拆错了 → 拆开（丢弃该作品的绑定）
+         * · [Kind.REBIND] 认成了别的作品 → 改绑到正确的
+         */
+        val kind: Kind = Kind.MERGE,
     ) {
+        enum class Kind {
+            /** 合并：把几个目录归成一部作品。 */
+            MERGE,
+            /** 拆开：原生把本该分属不同作品的目录并成了一部，提议拆散。 */
+            UNGROUP,
+            /** 改绑：认成了 A，实际是 B。 */
+            REBIND,
+        }
+
         /**
          * 这条提议有没有 TMDB 验证。
          *

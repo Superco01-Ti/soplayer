@@ -251,4 +251,79 @@ class AiScrapeOrchestratorTest {
         val a = actions[0] as AiScrapeOrchestrator.Action.Group
         assertEquals(listOf("d1", "d2", "d3"), a.fids)
     }
+
+    // ============================================================ 改绑 / 拆开
+    /*
+     * Master 要求：AI 不仅提议合并，还要能提议「删」和「改」。
+     *
+     * 这两个动作是破坏性的（会动已有绑定），解析错一条，
+     * 用户可能就被引导着接受一条错误的拆散 —— 必须钉住。
+     */
+
+    @Test
+    fun `解析 REBIND 完整`() {
+        val actions = parse(
+            "REBIND d1 | 火旺 (2026) | 261305 | 3 | 0.83 | 认成旧版了，按年份应是 2026 这部"
+        )
+        val a = actions[0] as AiScrapeOrchestrator.Action.Rebind
+        assertEquals("d1", a.fid)
+        assertEquals("火旺 (2026)", a.name)
+        assertEquals(261305, a.tmdbId)
+        assertEquals(3, a.mediaType)
+        assertEquals(0.83f, a.confidence, 0.001f)
+        assertTrue(a.reason.contains("旧版"))
+    }
+
+    @Test
+    fun `REBIND 的 tmdbId 必须是有效正数`() {
+        /*
+         * 与 GROUP 不同：GROUP 允许 tmdbId=0（表示未验证）。
+         * 但 REBIND 的语义就是「改到某个确定的作品」——
+         * tmdbId=0 或非法都没有意义，必须整条丢弃。
+         */
+        assertTrue(parse("REBIND d1 | 某剧 | 0 | 3 | 0.8 | 理由").isEmpty())
+        assertTrue(parse("REBIND d1 | 某剧 | abc | 3 | 0.8 | 理由").isEmpty())
+        assertTrue(parse("REBIND | 某剧 | 123 | 3 | 0.8 | 理由").isEmpty())  /* fid 空 */
+    }
+
+    @Test
+    fun `解析 UNGROUP 完整`() {
+        val actions = parse("UNGROUP d1,d2 | 0.91 | 这两部是不同的剧，被并成了一部")
+        val a = actions[0] as AiScrapeOrchestrator.Action.Ungroup
+        assertEquals(listOf("d1", "d2"), a.fids)
+        assertEquals(0.91f, a.confidence, 0.001f)
+        assertTrue(a.reason.contains("不同的剧"))
+    }
+
+    @Test
+    fun `UNGROUP 缺把握度用默认值`() {
+        // 模型可能只给 fid 和理由，把握度缺省不该整条丢掉
+        val actions = parse("UNGROUP d1 | 拆开")
+        val a = actions[0] as AiScrapeOrchestrator.Action.Ungroup
+        assertEquals(listOf("d1"), a.fids)
+        assertEquals(0.6f, a.confidence, 0.001f)
+    }
+
+    @Test
+    fun `UNGROUP 空成员被丢弃`() {
+        assertTrue(parse("UNGROUP  | 0.9 | 理由").isEmpty())
+        assertTrue(parse("UNGROUP , , | 0.9 | 理由").isEmpty())
+    }
+
+    @Test
+    fun `三种动作能在同一回复里共存`() {
+        val actions = parse(
+            """
+            GROUP 某剧 (2024) | 100 | 3 | d1,d2 | 0.8 | 合并
+            REBIND d3 | 另一部 | 200 | 3 | 0.9 | 认错了
+            UNGROUP d4,d5 | 0.7 | 不该并在一起
+            DONE
+            """.trimIndent()
+        )
+        assertEquals(4, actions.size)
+        assertTrue(actions[0] is AiScrapeOrchestrator.Action.Group)
+        assertTrue(actions[1] is AiScrapeOrchestrator.Action.Rebind)
+        assertTrue(actions[2] is AiScrapeOrchestrator.Action.Ungroup)
+        assertTrue(actions[3] is AiScrapeOrchestrator.Action.Done)
+    }
 }

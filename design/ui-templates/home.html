@@ -451,6 +451,9 @@
     z-index: 19;
     display: grid;
     grid-template-rows: auto auto minmax(0, 1fr) auto;  /* grabber / 标题 / 列表 / 按钮 */
+    /* 固定高度：max-height 配 grid 时 1fr 行算的是「上限内高度」，
+       内容一多会先撑满再挤歪标题/按钮（设计检查实测叠字） */
+    height: 74vh;
     overflow: hidden;
   }
   .propose-list {
@@ -501,6 +504,12 @@
   .pp-badge.ok { background: var(--accent-solid); color: #fff; }
   /* 会改绑已有作品：暖色实心，最需要用户注意的一类 */
   .pp-badge.warn { background: #B23C0A; color: #fff; }
+  /*
+   * 动作类型徽章：让用户一眼看出这条提议要「做什么」。
+   * 合并是常规操作（中性灰）；改绑/拆开会动已有绑定，用暖色。
+   */
+  .pp-badge.act-rebind { background: #B23C0A; color: #fff; }
+  .pp-badge.act-ungroup { background: #8A1F1F; color: #fff; }
   /* 成员目录：用户判断的关键。颜色走真实变量，不叠 opacity */
   .pp-members {
     margin-top: var(--sp-2);
@@ -554,6 +563,30 @@
   html[data-propose-empty] [data-action="propose-reject"] { display: none; }
   .propose-empty-close { display: none; }
   html[data-propose-empty] .propose-empty-close {
+    display: flex; align-items: center; justify-content: center;
+    min-height: 44px; border-radius: var(--radius-md);
+    color: var(--text-dim); font-size: var(--fs-label);
+    text-decoration: none;
+  }
+  /*
+   * 只给提议面板的按钮区加背景 —— 全局 .sheet-actions 是给刮削面板用的，
+   * 不能改（会影响那一处）。这里列表滚到底时最后一条会贴到边界，
+   * 没有不透明背景就会在缝隙里透出来，看着像叠字。
+   */
+  .propose-sheet .sheet-actions {
+    padding: var(--sp-3) var(--gutter) 0;
+    display: flex; flex-direction: column; gap: var(--sp-2);
+    background: var(--surface);
+    position: relative; z-index: 1;
+  }
+  .propose-sheet .btn-fill {
+    display: flex; align-items: center; justify-content: center;
+    min-height: 46px; border-radius: var(--radius-md);
+    background: var(--accent-solid); color: #fff;
+    font-size: var(--fs-label); font-weight: var(--fw-semibold);
+    text-decoration: none;
+  }
+  .propose-sheet .btn-sub {
     display: flex; align-items: center; justify-content: center;
     min-height: 44px; border-radius: var(--radius-md);
     color: var(--text-dim); font-size: var(--fs-label);

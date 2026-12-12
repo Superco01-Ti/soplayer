@@ -563,6 +563,7 @@ fun WebUiHost(
             onSubscribeScrape = {
                 subscribeScrapeState { json -> evalCallback("__onScrapeState", json) }
             },
+            onScrapeStateNow = { data?.scrapeStateNow() ?: "{}" },
             onAckScrape = { mainHandler.post { onAckScrape() } },
             onSaveTmdbKey = { key -> data?.saveTmdbKey(key) ?: "{}" },
             onSetScrapeMode = { id -> data?.saveScrapeMode(id) ?: "{}" },
@@ -928,6 +929,8 @@ class WebBridge(
     private val onCancelScrapeRequest: () -> Unit = {},
     private val onBeginSaveRequest: (String, String, Long) -> Unit = { _, _, _ -> },
     private val onSubscribeScrape: () -> Unit = {},
+    /** 主动读当前刮削状态（补推送丢失）。 */
+    private val onScrapeStateNow: () -> String = { "{}" },
     private val onAckScrape: () -> Unit = {},
     private val onSaveTmdbKey: (String) -> String = { "{}" },
     /** 设置识别方式（原生 / AI）。 */
@@ -1228,6 +1231,24 @@ class WebBridge(
     /** 订阅刮削状态：订阅后每次变化推给 `window.__onScrapeState`。 */
     @JavascriptInterface
     fun subscribeScrape() = onSubscribeScrape()
+
+    /**
+     * 主动读一次当前刮削状态（同步返回）。
+     *
+     * ## 为什么需要它（真机 bug）
+     *
+     * 页面里 `subscribeScrape()` 的调用点在 `window.__onScrapeState`
+     * 定义**之前** —— 后端收到订阅后立刻推送当前状态，
+     * 此时 `evalCallback("__onScrapeState", …)` 找不到函数，
+     * 那次推送就静默丢了。
+     *
+     * 后果：刮削中途失败，后端已进 Failed 态，页面却永远停在
+     * 「正在识别文件 57/126」不动 —— 用户以为还在跑，实际早结束了。
+     *
+     * 页面初始化完成后调一次这个补上，不依赖推送时序。
+     */
+    @JavascriptInterface
+    fun scrapeStateNow(): String = onScrapeStateNow()
 
     /**
      * 确认终态已展示完（Done/Failed/Cancelled），让后端清回 Idle。

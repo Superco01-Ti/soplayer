@@ -456,13 +456,32 @@ object NameParser {
      * | S01（只有季） | `Show.S01.2160p` |
      */
     private fun findEpisodeMark(s: String): Mark? {
-        // S01E02 / s1e2
-        Regex("""(?i)\bS(\d{1,2})\s*E(\d{1,3})\b""").find(s)?.let {
+        /*
+         * S01E02 / s1e2
+         *
+         * ## 尾部不能用 \b（真机 bug：火旺一集都识别不出）
+         *
+         * `\b` 的词边界里，`_` 算 **word character**（[A-Za-z0-9_]）。
+         * 所以 `S01E01_4K.mp4` 里 `E01` 后面紧贴 `_`，`1` 与 `_` 之间
+         * 没有边界 → `\bS(\d+)E(\d+)\b` 整个不匹配。
+         *
+         * 实测（2026-12-12，真机火旺目录）：
+         *   S01E01.mp4          ✅ 匹配
+         *   S01E01_4K.mp4       ❌ 不匹配   ← 三个文件全挂
+         *   Show.S01E01.1080p   ✅ 匹配
+         *
+         * 目录里 3 个文件全带 `_4K` 后缀，于是 `解析出 0 集`，
+         * 详情页选集空白、卡片显示 18 集却一集都播不了。
+         *
+         * 改成「后面不是数字」——数字才是真正要防的
+         * （S01E011 不该被切成 E01），下划线/字母/点/横杠都该放行。
+         */
+        Regex("""(?i)\bS(\d{1,2})\s*E(\d{1,3})(?!\d)""").find(s)?.let {
             return Mark(it.range.first, it.groupValues[1].toInt(), it.groupValues[2].toInt())
         }
 
         // 1x02
-        Regex("""\b(\d{1,2})x(\d{1,3})\b""").find(s)?.let {
+        Regex("""\b(\d{1,2})x(\d{1,3})(?!\d)""").find(s)?.let {
             return Mark(it.range.first, it.groupValues[1].toInt(), it.groupValues[2].toInt())
         }
 
@@ -477,12 +496,14 @@ object NameParser {
         }
 
         // EP02 / E02
-        Regex("""(?i)\bEP?\s*(\d{1,3})\b""").find(s)?.let {
+        // 同上：尾部 \b 遇到下划线不成立（`E02_4K`），改成「后面不是数字」
+        Regex("""(?i)\bEP?\s*(\d{1,3})(?!\d)""").find(s)?.let {
             return Mark(it.range.first, null, it.groupValues[1].toInt())
         }
 
         // S01 单独出现（季标记，无集号）
-        Regex("""(?i)\bS(\d{1,2})\b""").find(s)?.let {
+        // 同上：`S01_4K` 这种带下划线后缀的也要认出来
+        Regex("""(?i)\bS(\d{1,2})(?!\d)""").find(s)?.let {
             return Mark(it.range.first, it.groupValues[1].toInt(), null)
         }
 

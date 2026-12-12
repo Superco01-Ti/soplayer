@@ -472,4 +472,53 @@ class NameParserTest {
             }
         }
     }
+
+    // ============================================================ 下划线后缀
+    /*
+     * SxxExx 后面紧贴下划线（真机：火旺 3 集全识别不出）。
+     *
+     * ## 为什么原来的正则会挂
+     *
+     * 尾部 `\b` 的词边界里，`_` 算 word character（[A-Za-z0-9_]）。
+     * 所以 `S01E01_4K.mp4` 中 `E01` 与 `_` 之间**没有边界**，
+     * `(?i)\bS(\d+)E(\d+)\b` 整个不匹配 → 解析出 0 集 →
+     * 详情页选集空白，卡片显示 18 集却一集都播不了。
+     *
+     * 实测：S01E01.mp4 能匹配，S01E01_4K.mp4 不能。
+     * 差别只在那一个下划线。
+     */
+    @Test
+    fun `SxxExx 后面跟下划线也能解析出集号`() {
+        listOf(
+            "S01E01_4K.mp4" to 1,
+            "S01E02_4K.mp4" to 2,
+            "S01E03_4K.mp4" to 3,
+            "S01E12_1080p_HDR.mkv" to 12,
+        ).forEach { (name, ep) ->
+            val p = NameParser.parseFile(name)
+            assertTrue("「$name」应识别出集号", p.hasEpisodeMark)
+            assertEquals("「$name」集号错", ep, p.episode)
+            assertEquals("「$name」季号错", 1, p.season)
+        }
+    }
+
+    @Test
+    fun `下划线后缀不影响原有写法`() {
+        // 不带下划线的老写法不能因为这次改动失效
+        listOf(
+            "S01E01.mp4" to 1,
+            "Show.S02E05.1080p.mkv" to 5,
+        ).forEach { (name, ep) ->
+            val p = NameParser.parseFile(name)
+            assertTrue("「$name」应识别出集号", p.hasEpisodeMark)
+            assertEquals("「$name」集号错", ep, p.episode)
+        }
+    }
+
+    @Test
+    fun `集号后面紧跟数字不算集号`() {
+        // 防止 `(?!\d)` 的副作用：E011 是三位数集号，不该被截成 E01
+        val p = NameParser.parseFile("Show.S01E011.mkv")
+        assertEquals("三位数集号应整体识别", 11, p.episode)
+    }
 }

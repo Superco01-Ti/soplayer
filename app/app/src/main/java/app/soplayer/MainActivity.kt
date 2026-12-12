@@ -1573,14 +1573,37 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             if (work == null) {
                                 deliver(correctError("找不到这部作品"))
                             } else {
-                                viewModel.scrapeRunner.rescanWork(work) { ok ->
-                                    deliver(
-                                        org.json.JSONObject().apply {
-                                            put("ok", ok)
-                                            if (!ok) put("error", "重新识别失败")
-                                        else put("text", "已重新识别")
-                                        }.toString()
+                                /*
+                                 * 重扫前必须先绑 listDir（真机 bug：火旺补集永远 0 集）。
+                                 *
+                                 * scrapeRunner 的 listDir 是
+                                 *   `{ fid -> scrapeListDir?.invoke(fid) ?: emptyList() }`
+                                 * —— 没绑就静默返回空列表，不报错。
+                                 *
+                                 * 而 bindScrapeRunner 原先只在「开始刮削」里调。
+                                 * 用户没点过刮削、直接用长按菜单补全时，
+                                 * scrapeListDir 是 null → 列目录拿 0 个文件 →
+                                 * 日志「补集分配 [火旺] 本层=0 合计=0」→ 集数永远 0。
+                                 *
+                                 * 这里补上绑定，和 onStartScrape 保持同一口径。
+                                 */
+                                val cookie = store.cookie
+                                if (cookie.isBlank()) {
+                                    deliver(correctError("请先连接夸克网盘"))
+                                } else {
+                                    viewModel.bindScrapeRunner(
+                                        listDir = { fid -> quark.listDrive(cookie, fid) },
+                                        pathList = { paths -> quark.pathList(cookie, paths) },
                                     )
+                                    viewModel.scrapeRunner.rescanWork(work) { ok ->
+                                        deliver(
+                                            org.json.JSONObject().apply {
+                                                put("ok", ok)
+                                                if (!ok) put("error", "重新识别失败")
+                                                else put("text", "已重新识别")
+                                            }.toString()
+                                        )
+                                    }
                                 }
                             }
                         }

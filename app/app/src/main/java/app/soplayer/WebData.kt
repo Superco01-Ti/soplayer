@@ -1426,7 +1426,12 @@ class WebData(
      * 设计稿的刮削弹层有 setup / running / done 三个态，
      * 页面按这里的 `phase` 切；`percent` 只在有明确进度时给。
      */
-    fun scrapeState(state: ScrapeRunner.State): String = JSONObject().apply {
+    fun scrapeState(state: ScrapeRunner.State): String {
+        /* 提议序列化要查目录名和当前绑定，先把这两样取到手 */
+        val scrape = viewModel.scrape
+        val index = scrape.driveIndex
+        val store = scrape.store
+        return JSONObject().apply {
         put("ok", true)
         when (state) {
             is ScrapeRunner.State.Idle -> {
@@ -1461,6 +1466,48 @@ class WebData(
                 put("phase", "proposing")
                 put("count", state.proposals.size)
                 put("text", "有 ${state.proposals.size} 组需要确认")
+                /*
+                 * 提议的**完整内容**必须传给页面。
+                 *
+                 * ## 为什么（真机缺口）
+                 *
+                 * 早先这里只传 count + 一句话，页面拿不到任何细节，
+                 * 用户看到的就是「AI 跑完了、面板弹回来」——
+                 * 不知道 AI 想干什么，自然无从判断该不该接受。
+                 * 提议只活在内存里，下次刮削就被清掉，等于白跑。
+                 *
+                 * 每条带上：组名 / tmdbId / 是否验证 / 理由 / 置信度 /
+                 * 成员（fid + 目录名 + 当前绑定情况）。
+                 *
+                 * 「当前绑定情况」是关键：用户要能看出这条提议
+                 * 是**新增**（目录还没绑）、**改绑**（已绑到别的作品）、
+                 * 还是**合并**（几个目录各绑各的）。没有它就只能盲接受。
+                 */
+                put("proposals", JSONArray().also { arr ->
+                    state.proposals.forEach { p ->
+                        arr.put(JSONObject().apply {
+                            put("groupName", p.groupName)
+                            put("tmdbId", p.tmdbId)
+                            put("mediaType", p.mediaType)
+                            put("verified", p.isVerified)
+                            put("reason", p.reason)
+                            put("confidence", p.confidence.toDouble())
+                            put("members", JSONArray().also { ma ->
+                                p.memberFids.forEach { fid ->
+                                    val node = index.node(fid)
+                                    val bound = store.loadSeries(fid)
+                                    ma.put(JSONObject().apply {
+                                        put("fid", fid)
+                                        put("name", node?.name ?: bound?.dirName ?: fid)
+                                        /* 当前已绑到哪部作品（0 = 还没绑） */
+                                        put("currentTmdbId", bound?.tmdbId ?: 0)
+                                        put("currentTitle", bound?.tmdbName ?: "")
+                                    })
+                                }
+                            })
+                        })
+                    }
+                })
             }
             is ScrapeRunner.State.Done -> {
                 put("phase", "done")
@@ -1477,7 +1524,109 @@ class WebData(
                 put("text", "已取消")
             }
         }
-    }.toString()
+        }.toString()
+    }
+
+    /**
+     * 应用 AI 提议：把选中的组写成真实绑定。
+     *
+     * ## 为什么必须走 ScrapeStore，不是 DriveIndex.rebuildGroups
+     *
+     * 媒体库的聚合口径是 `buildCatalog(bindings = store.allSeries())` ——
+     * 按 **tmdbId** 把多个目录并成一部作品。`DriveIndex` 里那套虚拟
+     * 分组（Group 节点）只服务文件浏览页，**不参与媒体库聚合**，
+     * 而且 `rebuildGroups` 全仓零调用方。
+     *
+     * 所以要让 AI 的合并真正出现在海报墙上，唯一正确的做法是：
+     * 把成员目录都写成同一个 tmdbId 的 SeriesBinding ——
+     * buildCatalog 自然会把它们聚成一部作品、多个资源。
+     *
+     * ## 已有绑定怎么办
+     *
+     * · 目录还没绑 → 新建
+     * · 已绑到同一部 → 跳过（无变化）
+     * · 已绑到别的作品 → **改绑**，并把原 tmdbId/title 记进结果里，
+     *   让页面能显示「从 X 改成 Y」，用户才知道自己改了什么
+     *
+     * 只动绑定表，不删网盘、不动文件、不清索引。
+     *
+     * @param indices 用户勾选的提议序号，逗号分隔（对应 proposals 数组下标）
+     * @return JSON：applied / skipped / changed 明细
+     */
+    fun acceptProposals(indices: String): String = runCatching {
+        val picked = indices.split(',')
+            .mapNotNull { it.trim().toIntOrNull() }
+        val scrape = viewModel.scrape
+        val store = scrape.store
+        val state = viewModel.scrapeRunner.state.value
+        val pending = (state as? ScrapeRunner.State.Proposing)?.proposals
+            ?: return@runCatching JSONObject().apply {
+                put("ok", false)
+                put("error", "没有待确认的提议")
+            }.toString()
+
+        var applied = 0
+        val changed = JSONArray()
+        val now = System.currentTimeMillis()
+
+        for (i in picked) {
+            val p = pending.getOrNull(i) ?: continue
+            if (p.tmdbId <= 0) continue   /* 未验证的提议不落盘，避免写错 tmdbId */
+            for (fid in p.memberFids) {
+                val old = store.loadSeries(fid)
+                if (old != null && old.tmdbId == p.tmdbId) continue   /* 已经是它，不动 */
+                store.saveSeries(
+                    ScrapeStore.SeriesBinding(
+                        dirFid = fid,
+                        dirName = old?.dirName ?: (scrape.driveIndex.node(fid)?.name ?: fid),
+                        mediaType = p.mediaType,
+                        tmdbId = p.tmdbId,
+                        tmdbName = p.groupName,
+                        season = old?.season,
+                        confidence = p.confidence,
+                        manual = true,          /* 用户确认过 = 手动绑定，别再被自动流程覆盖 */
+                        updatedAt = now,
+                        sourceId = old?.sourceId ?: SourceRegistry.QUARK_ID,
+                        episodes = old?.episodes ?: emptyList(),
+                    )
+                )
+                applied++
+                changed.put(JSONObject().apply {
+                    put("fid", fid)
+                    put("to", p.groupName)
+                    put("from", old?.tmdbName ?: "")
+                })
+            }
+        }
+
+        /*
+         * 应用后清掉提议态，回到完成态。
+         *
+         * 注意位置：只在**成功路径**走到这里。上面任何一步抛异常会
+         * 走 getOrElse 返回错误，提议原样保留，用户可以重试 ——
+         * 不能让一次失败把 AI 这一轮的成果丢掉。
+         */
+        viewModel.scrapeRunner.clearProposals()
+
+        JSONObject().apply {
+            put("ok", true)
+            put("applied", applied)
+            put("changed", changed)
+            /*
+             * 未勾选的组数。用户只勾了一部分时，剩下这些随提议一起
+             * 被清掉 —— 如实告诉前端，免得他以为「全部都处理了」。
+             */
+            put("ignored", (pending.size - picked.size).coerceAtLeast(0))
+        }.toString()
+    }.getOrElse { err(it) }
+
+    /** 忽略全部 AI 提议：丢掉内存里的提议态，什么都不写。 */
+    fun rejectProposals(): String = runCatching {
+        viewModel.scrapeRunner.clearProposals()
+        JSONObject().apply {
+            put("ok", true)
+        }.toString()
+    }.getOrElse { err(it) }
 
     private fun err(t: Throwable): String = JSONObject().apply {
         put("ok", false)

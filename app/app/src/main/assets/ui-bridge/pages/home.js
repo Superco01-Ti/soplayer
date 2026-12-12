@@ -555,6 +555,184 @@
     try { AndroidBridge.ackScrape(); } catch (e) {}
   }
 
+  /* ==================== AI 提议确认面板 ====================
+   *
+   * AI 刮削跑完会推 proposing 状态，带一组「哪几个目录该合并成一部作品」
+   * 的提议。这里渲染成可勾选的列表，用户接受后写绑定。
+   *
+   * ## 默认勾选规则
+   *
+   * · TMDB 已验证（tmdbId>0）且把握度 ≥ 0.6 → 默认勾选
+   * · 未验证 / 低把握 → 默认不勾，让用户自己看
+   *
+   * 未验证的提议后端不会落盘（tmdbId 为 0 没东西可写），
+   * 所以"勾了也无害"，但仍默认不勾，避免误导。
+   */
+  var pendingProposals = [];
+
+  function esc2(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function renderProposals(list) {
+    pendingProposals = list || [];
+    var box = B.q('[data-slot="propose-list"]');
+    var sum = B.q('[data-slot="propose-sum"]');
+    if (!box) return;
+
+    var root = document.documentElement;
+    /* 没有提议 → 直接走空态，连面板都不用开 */
+    if (!pendingProposals.length) {
+      box.innerHTML = '<div class="propose-empty">' +
+        '<div class="ico">' +
+        '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
+        '<path d="m5 12 5 5L20 7"/></svg></div>' +
+        '<h3>没有需要合并的目录</h3>' +
+        '<p>规则识别已经处理完当前范围的资源，AI 没找到需要额外整理的目录。</p>' +
+        '</div>';
+      if (sum) sum.textContent = '本次 AI 没有找到需要合并的目录。';
+      root.setAttribute('data-propose-empty', '1');
+      return;
+    }
+    root.removeAttribute('data-propose-empty');
+
+    var verifiedN = 0;
+    pendingProposals.forEach(function (p, i) {
+      var ok = p.verified && (p.confidence >= 0.6);
+      if (ok) verifiedN++;
+
+      var members = (p.members || []).map(function (m) {
+        /* 当前绑定状态：未绑 / 已绑同一部 / 已绑别的（会改绑） */
+        var from = '';
+        var cls = '';
+        if (!m.currentTmdbId) {
+          from = '未绑定';
+        } else if (m.currentTmdbId === p.tmdbId) {
+          from = '已绑定';
+        } else {
+          from = '已绑：' + (m.currentTitle || ('TMDB ' + m.currentTmdbId));
+          cls = ' warn-src';
+        }
+        return '<div class="pp-mem"><i>·</i><b>' + esc2(m.name) + '</b>' +
+          '<span class="pp-from' + cls + '">' + esc2(from) + '</span></div>';
+      }).join('');
+
+      /* 会不会改绑：有成员已经绑在别的作品下 */
+      var willRebind = (p.members || []).some(function (m) {
+        return m.currentTmdbId > 0 && m.currentTmdbId !== p.tmdbId;
+      });
+      var conf = Math.round((p.confidence || 0) * 100);
+      var lowConf = conf < 60;
+
+      box.insertAdjacentHTML('beforeend',
+        '<div class="pp-item' + (ok ? ' on' : '') + '" data-idx="' + i + '">' +
+        '<div class="pp-chk"></div>' +
+        '<div class="pp-body">' +
+        '<div class="pp-head">' +
+        '<span class="pp-name">' + esc2(p.groupName) + '</span>' +
+        (p.verified
+          ? '<span class="pp-badge ok">TMDB 已验证</span>'
+          : '<span class="pp-badge">未验证</span>') +
+        (willRebind ? '<span class="pp-badge warn">会改绑</span>' : '') +
+        '<span class="pp-badge">收 ' + (p.members || []).length + ' 个目录</span>' +
+        '</div>' +
+        '<div class="pp-members">' + members + '</div>' +
+        '<div class="pp-reason">' + esc2(p.reason || '') +
+        ' 把握度<span class="pp-conf' + (lowConf ? ' low' : '') + '">' + conf + '%</span>' +
+        (ok ? '' : '，默认不勾选') +
+        '</div></div></div>');
+    });
+
+    if (sum) {
+      sum.textContent = '找到了 ' + pendingProposals.length +
+        ' 组可合并的目录。确认后写入媒体库，不删任何文件。';
+    }
+    refreshAcceptLabel();
+  }
+
+  /* 勾选交互（事件委托，重绘后依然有效） */
+  (function () {
+    var list = B.q('[data-slot="propose-list"]');
+    if (!list || list.dataset.bound) return;
+    list.dataset.bound = '1';
+    list.addEventListener('click', function (ev) {
+      var item = ev.target.closest ? ev.target.closest('.pp-item') : null;
+      if (!item) return;
+      item.classList.toggle('on');
+      refreshAcceptLabel();
+    });
+  })();
+
+  function selectedIdx() {
+    var out = [];
+    B.qa('.pp-item.on').forEach(function (el) {
+      var i = parseInt(el.getAttribute('data-idx'), 10);
+      if (!isNaN(i)) out.push(i);
+    });
+    return out;
+  }
+
+  function refreshAcceptLabel() {
+    var btn = B.q('[data-action="propose-accept"]');
+    if (!btn) return;
+    var n = selectedIdx().length;
+    btn.textContent = n > 0 ? ('\u63a5\u53d7\u9009\u4e2d\u9879\uff08' + n + '\uff09') : '\u6ca1\u6709\u9009\u4e2d\u9879';
+    btn.style.opacity = n > 0 ? '' : '.5';
+  }
+
+  /* 接受 / 忽略 / 关闭 */
+  (function () {
+    var accept = B.q('[data-action="propose-accept"]');
+    if (accept && !accept.dataset.bound) {
+      accept.dataset.bound = '1';
+      accept.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        var idx = selectedIdx();
+        if (!idx.length) return;
+        var r = null;
+        try { r = JSON.parse(AndroidBridge.acceptProposals(idx.join(','))); } catch (e) {}
+        closePropose();
+        if (r && r.ok) {
+          /* 写完了 → 让媒体库按新绑定重绘 */
+          renderHomeRails();
+          renderAllGrid();
+        }
+      });
+    }
+
+    var reject = B.q('[data-action="propose-reject"]');
+    if (reject && !reject.dataset.bound) {
+      reject.dataset.bound = '1';
+      reject.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        try { AndroidBridge.rejectProposals(); } catch (e) {}
+        closePropose();
+      });
+    }
+
+    var mask = B.q('[data-action="propose-close"]');
+    if (mask && !mask.dataset.bound) {
+      mask.dataset.bound = '1';
+      mask.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        /* 点遮罩等同忽略：不写任何东西，但也别让用户以为已接受 */
+        try { AndroidBridge.rejectProposals(); } catch (e) {}
+        closePropose();
+      });
+    }
+  })();
+
+  function closePropose() {
+    document.documentElement.setAttribute('data-state', 'idle');
+    pendingProposals = [];
+    var box = B.q('[data-slot="propose-list"]');
+    if (box) box.innerHTML = '';
+  }
+
   /* 刮削状态回调：原生推进度，页面照实渲染 */
   window.__onScrapeState = function (json) {
     var d;
@@ -617,8 +795,26 @@
       return;
     }
 
-    /* running / proposing */
-    root.setAttribute('data-state', d.phase === 'proposing' ? 'setup' : 'running');
+    /*
+     * AI 提议态：独立分支渲染确认面板。
+     *
+     * ## 为什么不能像早先那样直接切回 setup
+     *
+     * 早先这里写的是 `proposing ? 'setup' : 'running'` —— 收到提议
+     * 就把刮削面板弹回去，提议内容一个字不展示、也没有确认动作。
+     * 用户看到的现象是「AI 跑了很久，然后什么都没有」，
+     * 提议只活在内存里，下次刮削就被清掉，那一轮等于白跑。
+     *
+     * 现在单独进 proposing 态，把每条提议画出来让用户勾选。
+     */
+    if (d.phase === 'proposing') {
+      root.setAttribute('data-state', 'proposing');
+      renderProposals(d.proposals || []);
+      return;
+    }
+
+    /* running */
+    root.setAttribute('data-state', 'running');
     /*
      * 流式输出：刮削进行中就按已拿到的数据重绘。
      *

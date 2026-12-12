@@ -566,6 +566,8 @@ fun WebUiHost(
             onAckScrape = { mainHandler.post { onAckScrape() } },
             onSaveTmdbKey = { key -> data?.saveTmdbKey(key) ?: "{}" },
             onSetScrapeMode = { id -> data?.saveScrapeMode(id) ?: "{}" },
+            onAcceptProposals = { idx -> data?.acceptProposals(idx) ?: "{}" },
+            onRejectProposals = { data?.rejectProposals() ?: "{}" },
             onDoSave = { onDoSaveRequest { json -> evalCallback("__onSaveResult", json) } },
             onListShare = { url, fid ->
                 onListShareRequest(url, fid) { json -> evalCallback("__onShareListing", json) }
@@ -930,6 +932,10 @@ class WebBridge(
     private val onSaveTmdbKey: (String) -> String = { "{}" },
     /** 设置识别方式（原生 / AI）。 */
     private val onSetScrapeMode: (String) -> String = { "{}" },
+    /** 应用 AI 提议（indices 逗号分隔）。 */
+    private val onAcceptProposals: (String) -> String = { "{}" },
+    /** 忽略全部提议。 */
+    private val onRejectProposals: () -> String = { "{}" },
     /** 执行转存：异步，结果推给 window.__onSaveResult。 */
     private val onDoSave: () -> Unit = {},
     /** 浏览分享目录：异步，结果推给 window.__onShareListing。 */
@@ -1242,6 +1248,25 @@ class WebBridge(
      */
     @JavascriptInterface
     fun setScrapeMode(id: String): String = onSetScrapeMode(id)
+
+    /**
+     * 应用 AI 提议：把用户勾选的那几组写成真实绑定。
+     *
+     * ## 为什么必须有（真机缺口）
+     *
+     * AI 刮削跑完只把提议放在内存里，早先的前端只拿到一个
+     * `count`，既看不到内容、也没有「接受」这个动作 ——
+     * 提议下次刮削就被清掉，AI 那一轮的成果等于白跑。
+     *
+     * @param indices 勾选的提议下标，逗号分隔（对应 proposals 数组）
+     * @return JSON：applied 条数 + 每条改绑明细
+     */
+    @JavascriptInterface
+    fun acceptProposals(indices: String): String = onAcceptProposals(indices)
+
+    /** 忽略全部提议（不落盘）。 */
+    @JavascriptInterface
+    fun rejectProposals(): String = onRejectProposals()
 
     /**
      * 设置「启动时清理旧解压副本」。

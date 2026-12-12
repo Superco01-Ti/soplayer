@@ -1,0 +1,52 @@
+# 统一换行符策略
+#
+# ## 为什么需要（2026-12-12 踩到）
+#
+# Windows 工作区里检出的是 CRLF，但用 GitHub API 提交文件时
+# 传的是原始字节 —— 于是远端变成 LF、本地是 CRLF，
+# 两边内容相同却 diff 出「整文件重写」（插入数 == 删除数）。
+#
+# 加这份规则后 git 始终以 LF 存库、按平台检出，
+# 不会再出现「内容没变但 diff 几千行」的假改动。
+#
+# ## 为什么源码强制 LF
+#
+# Kotlin / JS / HTML 这些在 Android 构建链里都按 LF 解析。
+# 强制 LF 能保证：本地、远端、CI 三处字节一致，
+# 用 API 提交也不会引入差异。
+
+* text=auto
+
+# 源码：强制 LF
+*.kt      text eol=lf
+*.kts     text eol=lf
+*.java    text eol=lf
+*.js      text eol=lf
+*.html    text eol=lf
+*.css     text eol=lf
+*.json    text eol=lf
+*.md      text eol=lf
+*.xml     text eol=lf
+*.gradle  text eol=lf
+*.pro     text eol=lf
+
+# 二进制：不做任何转换
+*.png     binary
+*.jpg     binary
+*.jpeg    binary
+*.webp    binary
+*.gif     binary
+*.ico     binary
+*.apk     binary
+*.jar     binary
+*.aar     binary
+*.so      binary
+*.ttf     binary
+*.otf     binary
+*.woff    binary
+*.woff2   binary
+
+# Windows 脚本保留 CRLF
+*.bat     text eol=crlf
+*.cmd     text eol=crlf
+*.ps1     text eol=crlf

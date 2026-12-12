@@ -192,7 +192,21 @@
 
   function loadHistory() {
     try {
-      var raw = sessionStorage.getItem(histKey);
+      /*
+       * 搜索历史必须用 localStorage，不能用 sessionStorage。
+       *
+       * ## 真机 bug（Master 报「用这么久了搜索历史一直是空的」）
+       *
+       * 上面 stateKey 那套用 sessionStorage 是对的 —— 它存的是"页面重建时
+       * 恢复现场"的临时状态，生命周期就该跟着会话走。
+       *
+       * 但搜索历史是**跨会话**的东西：用户今天搜过的词，明天打开还要在。
+       * 存 sessionStorage 的后果是切个 tab、退个后台、重启 App 就全没了，
+       * 表现就是"永远是空的"。
+       *
+       * 判据：这份数据该不该在 App 重启后还在？该 → localStorage。
+       */
+      var raw = localStorage.getItem(histKey);
       if (raw) {
         var parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) return parsed;
@@ -206,7 +220,7 @@
     var list = loadHistory().filter(function (item) { return item !== kw; });
     list.unshift(kw);
     if (list.length > 8) list = list.slice(0, 8);
-    try { sessionStorage.setItem(histKey, JSON.stringify(list)); } catch (e) {}
+    try { localStorage.setItem(histKey, JSON.stringify(list)); } catch (e) {}
     renderHistory(list);
   }
 
@@ -239,7 +253,7 @@
       del.textContent = '\u00d7';
       del.addEventListener('click', function () {
         var next = loadHistory().filter(function (_, i) { return i !== idx; });
-        try { sessionStorage.setItem(histKey, JSON.stringify(next)); } catch (e) {}
+        try { localStorage.setItem(histKey, JSON.stringify(next)); } catch (e) {}
         renderHistory(next);
       });
       chip.appendChild(a);
@@ -254,14 +268,14 @@
    * 设计稿用 #hist-clear checkbox + CSS 切换（.hist 隐藏、.hist-empty 显示），
    * 但**没有真的清数据** —— 之前那个 checkbox 只切了样式，历史还在。
    *
-   * 这里补上真清：前端 sessionStorage + 后端搜索结果缓存。
+   * 这里补上真清：前端 localStorage + 后端搜索结果缓存。
    * 两者都清 —— 用户点了「清空」，下次搜同一个词就不该再秒出旧结果。
    */
   var histClearChk = document.getElementById('hist-clear');
   if (histClearChk) {
     histClearChk.addEventListener('change', function () {
       if (!histClearChk.checked) return;
-      try { sessionStorage.removeItem(histKey); } catch (e) {}
+      try { localStorage.removeItem(histKey); } catch (e) {}
       try { AndroidBridge.clearSearchHistory(); } catch (e) {}
       renderHistory([]);
     });
@@ -421,7 +435,9 @@
   if (actClear) {
     actClear.addEventListener('click', function (ev) {
       ev.preventDefault();
-      try { sessionStorage.setItem(histKey, '[]'); } catch (e) {}
+      /* 和 #hist-clear 走同一套：前端历史 + 后端结果缓存一起清 */
+      try { localStorage.removeItem(histKey); } catch (e) {}
+      try { AndroidBridge.clearSearchHistory(); } catch (e) {}
       renderHistory([]);
     });
   }

@@ -528,7 +528,23 @@ class MediaLibrary(
 
     // ============================================================ 元信息缓存
 
-    private val metaCache = HashMap<Int, Meta>()
+    /**
+     * 元信息缓存。
+     *
+     * ## 为什么必须是并发容器（真机 bug 根因）
+     *
+     * `fillMissingMeta` 是 **6 路并发**（META_CONCURRENCY）拉详情的，
+     * 每条回来都调 [putMeta] → 写这里 + 遍历 `values` 落盘。
+     *
+     * 早先这里是普通 `HashMap` —— 6 个线程同时写、同时遍历，
+     * 直接抛 `ConcurrentModificationException`。而那个异常的
+     * message 是 null，日志里只剩「刮削失败：null」，
+     * 排查时完全看不出是并发写崩的。
+     *
+     * 换成 ConcurrentHashMap 后，单个操作线程安全；
+     * 落盘那段仍要锁（见 [persistLock]），因为要拿到一致快照。
+     */
+    private val metaCache = java.util.concurrent.ConcurrentHashMap<Int, Meta>()
     private var metaLoaded = false
 
     /*
@@ -583,14 +599,29 @@ class MediaLibrary(
      */
     fun putMeta(m: Meta) {
         ensureMetaLoaded()
-        val old = metaCache[m.tmdbId]
-        metaCache[m.tmdbId] = if (old != null && old.manualCategory != null && m.manualCategory == null) {
-            m.copy(manualCategory = old.manualCategory)
-        } else {
-            m
+        /*
+         * 加锁覆盖「读旧值 → 写新值 → 落盘」整个过程。
+         *
+         * 只把容器换成 ConcurrentHashMap 还不够：落盘要遍历
+         * `values` 拿一份快照，若此刻别的线程还在写，写出来的
+         * 文件就是半截的（下次启动读回残缺元信息）。
+         *
+         * 锁粒度按条算 —— 6 路并发拉详情仍然并行，只有落盘这一
+         * 小段串行。相对 TMDB 网络耗时（几百毫秒）可以忽略。
+         */
+        synchronized(persistLock) {
+            val old = metaCache[m.tmdbId]
+            metaCache[m.tmdbId] = if (old != null && old.manualCategory != null && m.manualCategory == null) {
+                m.copy(manualCategory = old.manualCategory)
+            } else {
+                m
+            }
+            persistMeta()
         }
-        persistMeta()
     }
+
+    /** 元信息落盘锁（见 [putMeta]）。 */
+    private val persistLock = Any()
 
     /**
      * 手动指定作品分类（纠错时用）。
@@ -621,9 +652,12 @@ class MediaLibrary(
          * 但**不再依赖它**：Meta 里没有这部作品也照样生效。
          */
         ensureMetaLoaded()
-        metaCache[tmdbId]?.let { m ->
-            metaCache[tmdbId] = m.copy(manualCategory = category)
-            persistMeta()
+        /* 与 putMeta 共用一把锁：两者都会「写 metaCache + 落盘」 */
+        synchronized(persistLock) {
+            metaCache[tmdbId]?.let { m ->
+                metaCache[tmdbId] = m.copy(manualCategory = category)
+                persistMeta()
+            }
         }
     }
 
@@ -1103,9 +1137,46 @@ class MediaLibrary(
     // ============================================================ 存储
 
     private fun ensureMetaLoaded() {
+        /*
+         * 双检锁：metaCache 是普通 HashMap，并发写会抛
+         * ConcurrentModificationException（message 常为 null，
+         * 表现就是「刮削中断，原因未知」）。
+         *
+         * ## 为什么会并发（真机踩到）
+         *
+         * 刮削收尾时 countWorks() 在 IO 线程调 buildCatalog →
+         * 这里；同一时刻 UI 线程也在调 catalog() 读海报墙。
+         * 两个线程同时进 ensureMetaLoaded，都会往 metaCache
+         * 里塞数据 —— 一边写一边读，HashMap 直接崩。
+         *
+         * 加锁后只让第一个线程真正加载，其余等待。
+         */
         if (metaLoaded) return
-        metaLoaded = true
-        try {
+        synchronized(metaLock) {
+            if (metaLoaded) return
+            metaLoaded = true
+            try {
+                loadMetaFromDisk()
+            } catch (e: Exception) {
+                /*
+                 * 加载失败不能让整个刮削挂掉 —— 元信息只是展示层，
+                 * 缺了最多海报空着，作品本身还在。
+                 *
+                 * 用可空回调而不是 android.util.Log：JVM 单测里
+                 * Log 没被 mock，直接调会抛 RuntimeException，
+                 * 反而把「损坏文件不崩溃」这条测试搞挂。
+                 */
+                log?.invoke("读媒体元信息失败：${e.message}")
+            }
+        }
+    }
+
+    /** 元信息加载锁。 */
+    private val metaLock = Any()
+
+    /** 真正的磁盘加载（在 [metaLock] 内执行）。 */
+    private fun loadMetaFromDisk() {
+        run {
             val f = File(dir, "media_meta.json")
             if (!f.exists()) return
             val root = JSONObject(f.readText())
@@ -1149,8 +1220,6 @@ class MediaLibrary(
                     cast = parseCastArray(o.optJSONArray("cast")),
                 )
             }
-        } catch (e: Exception) {
-            log?.invoke("读媒体元信息失败：${e.message}")
         }
     }
 

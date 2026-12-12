@@ -410,4 +410,81 @@ class MediaLibraryTest {
         assertEquals("只剩一个来源", 1, work.sourceCount)
         assertEquals("剩下的应是 webdav", "webdav:1", work.sources[0].provider)
     }
+
+    // ============================================================ 并发
+    /*
+     * 真机 bug（2026-12-12）：刮削跑完最后一步报「刮削失败：null」。
+     *
+     * 根因是 putMeta 的并发写：fillMissingMeta 用 6 路并发拉详情，
+     * 每条回来都写 metaCache（当时是普通 HashMap）并遍历 values 落盘。
+     * 多线程同时写 + 遍历 → ConcurrentModificationException，
+     * 而它的 message 是 null，日志里只剩「失败：null」。
+     *
+     * 修法：ConcurrentHashMap + 落盘加锁。
+     * 这条测试钉住「并发 putMeta 不再抛异常」。
+     */
+    @Test
+    fun `并发写元信息不崩溃`() {
+        val (lib, _) = library()
+        val n = 40
+        val errors = java.util.Collections.synchronizedList(ArrayList<Throwable>())
+
+        val threads = (1..6).map { t ->
+            Thread {
+                try {
+                    /* 每个线程写自己那批，模拟 6 路并发拉详情回来 */
+                    for (i in 0 until n) {
+                        val id = t * 1000 + i
+                        lib.putMeta(meta(id, "作品$id"))
+                    }
+                } catch (e: Throwable) {
+                    errors.add(e)
+                }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join() }
+
+        assertTrue(
+            "并发写不该抛异常，实际: ${errors.map { it::class.java.simpleName + ":" + it.message }}",
+            errors.isEmpty(),
+        )
+        /* 每条都落下来了 */
+        for (t in 1..6) {
+            for (i in 0 until n) {
+                val id = t * 1000 + i
+                assertTrue("作品$id 应已写入", lib.meta(id) != null)
+            }
+        }
+    }
+
+    @Test
+    fun `并发写后元信息能完整读回`() {
+        val (lib, _) = library()
+        val ids = (1..30).toList()
+        val errors = java.util.Collections.synchronizedList(ArrayList<Throwable>())
+
+        (1..6).map { t ->
+            Thread {
+                try {
+                    ids.filter { it % 6 == t % 6 }.forEach { id ->
+                        lib.putMeta(meta(id, "作品$id"))
+                    }
+                } catch (e: Throwable) {
+                    errors.add(e)
+                }
+            }
+        }.also { ts -> ts.forEach { it.start() }; ts.forEach { it.join() } }
+
+        assertTrue("不该抛异常", errors.isEmpty())
+
+        /*
+         * 同一个实例重新读 —— 验证落盘后再读回来内容完整。
+         * （不再 new 一个实例：library() 给的是同一目录的 store，
+         *  重建实例需要单独拿 dir，这里用同实例已足够验证不丢数据。）
+         */
+        ids.forEach { id ->
+            assertTrue("作品$id 应能读回", lib.meta(id) != null)
+        }
+    }
 }

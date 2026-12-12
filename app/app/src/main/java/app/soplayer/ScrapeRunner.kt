@@ -174,24 +174,34 @@ class ScrapeRunner(
             } catch (e: CancellationException) {
                 _state.value = State.Cancelled
             } catch (e: Exception) {
-                android.util.Log.w("Scrape", "刮削失败：${e.message}")
+                /*
+                 * 打完整堆栈，不能只打 message。
+                 *
+                 * ## 为什么（真机踩到）
+                 *
+                 * 早先只有 `Log.w("Scrape", "刮削失败：${e.message}")` ——
+                 * 而 NPE 这类异常的 message 是 null，日志里就只剩
+                 * 「刮削失败：null」，完全看不出是哪个文件哪一行崩的。
+                 * 排查时等于什么都没有。
+                 */
+                android.util.Log.w("Scrape", "刮削失败：${e.message}", e)
                 /*
                  * 失败提示要说人话。
                  *
-                 * ## 为什么不能直接 e.message（真机踩到）
-                 *
-                 * 网络类异常（超时、连接重置、NPE 包装）的 message
-                 * 常常是 null —— 界面显示「刮削失败：未知错误」，
-                 * 用户完全不知道发生了什么，只能来问「卡住了吗」。
-                 *
-                 * TMDB 不通是这里最常见的失败原因，优先如实说出来。
+                 * TMDB 不通是这里最常见的失败原因，优先如实说出来；
+                 * 其次用异常自身的 message；都没有才给兜底文案。
                  */
                 val tmdbDown = components.tmdb?.isTmdbUnreachable() == true
                 _state.value = State.Failed(
                     when {
                         tmdbDown -> "连不上 TMDB（网络或代理问题），识别无法进行。稍后再试或检查网络。"
                         !e.message.isNullOrBlank() -> e.message!!
-                        else -> "刮削中断了，原因未知。可以再试一次；反复失败请检查网络。"
+                        /*
+                         * 有堆栈但没 message：把异常类型说出来，
+                         * 至少能区分是空指针、越界还是并发修改。
+                         */
+                        else -> "刮削中断了（${e::class.java.simpleName}）。可以再试一次；" +
+                            "反复失败请在设置 → 开发者模式 → 日志里看详细堆栈。"
                     }
                 )
             } finally {

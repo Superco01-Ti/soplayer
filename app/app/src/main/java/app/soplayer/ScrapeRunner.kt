@@ -891,6 +891,9 @@ class ScrapeRunner(
              * · 全部成功但没提议 → 才是真的「没什么可整理」。
              */
             val msg = when {
+                outcome.truncatedBatches > 0 && outcome.proposals.isEmpty() ->
+                    "规则识别 $nativeCount 条；AI 有 ${outcome.truncatedBatches} 批被截断" +
+                        "（模型推理占满上限），已续问补救仍未产出，见开发者日志"
                 outcome.failedBatches > 0 && outcome.rounds == 0 ->
                     "规则识别 $nativeCount 条；AI 全部 ${outcome.failedBatches} 批都失败了，" +
                         "没拿到结果（检查 AI 配置或网络）"

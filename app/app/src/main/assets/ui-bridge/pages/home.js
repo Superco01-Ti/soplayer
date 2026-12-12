@@ -565,8 +565,10 @@
    * · TMDB 已验证（tmdbId>0）且把握度 ≥ 0.6 → 默认勾选
    * · 未验证 / 低把握 → 默认不勾，让用户自己看
    *
-   * 未验证的提议后端不会落盘（tmdbId 为 0 没东西可写），
-   * 所以"勾了也无害"，但仍默认不勾，避免误导。
+   * 未验证的合并/改绑（tmdbId 为 0）**不能落盘**：全库约定
+   * tmdbId<=0 = 未识别、不会进媒体库。早先让它能勾、点了接受
+   * 后端又静默跳过，是假接受。现改成禁用勾选并明示原因；
+   * 拆开（ungroup）不需要目标 TMDB，照常可勾。
    */
   var pendingProposals = [];
 
@@ -630,6 +632,7 @@
       });
       var conf = Math.round((p.confidence || 0) * 100);
       var lowConf = conf < 60;
+      var cannotApply = kind !== 'ungroup' && !p.verified;
 
       /* 动作类型徽章 + 标题：三种提议的语义完全不同，必须一眼分清 */
       var kindBadge = '';
@@ -644,7 +647,7 @@
       }
 
       box.insertAdjacentHTML('beforeend',
-        '<div class="pp-item' + (ok ? ' on' : '') + '" data-idx="' + i + '">' +
+        '<div class="pp-item' + (ok ? ' on' : '') + (cannotApply ? ' disabled' : '') + '" data-idx="' + i + '"' + (cannotApply ? ' aria-disabled="true"' : '') + '>' +
         '<div class="pp-chk"></div>' +
         '<div class="pp-body">' +
         '<div class="pp-head">' +
@@ -654,13 +657,15 @@
           ? ''
           : (p.verified
               ? '<span class="pp-badge ok">TMDB 已验证</span>'
-              : '<span class="pp-badge">未验证</span>')) +
+              : '<span class="pp-badge warn">未验证 · 不能落盘</span>')) +
         (willRebind && kind === 'merge' ? '<span class="pp-badge warn">会改绑</span>' : '') +
         '</div>' +
         '<div class="pp-members">' + members + '</div>' +
         '<div class="pp-reason">' + esc2(p.reason || '') +
         ' 把握度<span class="pp-conf' + (lowConf ? ' low' : '') + '">' + conf + '%</span>' +
-        (ok ? '' : '，默认不勾选') +
+        (cannotApply
+          ? '。这条没有 TMDB 条目，无法写入媒体库，仅供参考。'
+          : (ok ? '' : '，默认不勾选')) +
         '</div></div></div>');
     });
 
@@ -679,6 +684,8 @@
     list.addEventListener('click', function (ev) {
       var item = ev.target.closest ? ev.target.closest('.pp-item') : null;
       if (!item) return;
+      /* 未验证的合并/改绑不能落盘：点了也不勾，免得假接受 */
+      if (item.classList.contains('disabled')) return;
       item.classList.toggle('on');
       refreshAcceptLabel();
     });

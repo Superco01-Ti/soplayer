@@ -68,6 +68,21 @@ class AiClient(
         val outputTokens: Int,
         /** 推理过程（如果模型返回了）。 */
         val reasoning: String? = null,
+        /**
+         * 为什么停下来。
+         *
+         * OpenAI 兼容：`stop` / `length` / `tool_calls` …
+         * Anthropic：`end_turn` / `max_tokens` …
+         *
+         * ## 为什么必须带回来（真机 bug 2026-12-12）
+         *
+         * 模型先在 reasoning 里烧 token，正文还没输出就撞上
+         * max_tokens 上限时，`content` 是空字符串，
+         * 但 `finish_reason=length` 能明确证明「这是截断，
+         * 不是模型没话说」。没有这个字段，调用方分不清该重试
+         * 还是该放弃，只能看到一片空白。
+         */
+        val finishReason: String? = null,
     )
 
     /** 连通性测试结果。 */
@@ -346,7 +361,8 @@ class AiClient(
     private fun parseOpenAi(json: String): Completion {
         val root = JSONObject(json)
         val choices = root.optJSONArray("choices")
-        val msg = choices?.optJSONObject(0)?.optJSONObject("message")
+        val choice = choices?.optJSONObject(0)
+        val msg = choice?.optJSONObject("message")
         val content = msg?.optString("content").orEmpty()
 
         val usage = root.optJSONObject("usage")
@@ -355,6 +371,7 @@ class AiClient(
             inputTokens = usage?.optInt("prompt_tokens", 0) ?: 0,
             outputTokens = usage?.optInt("completion_tokens", 0) ?: 0,
             reasoning = msg?.optString("reasoning_content")?.takeIf { it.isNotBlank() },
+            finishReason = choice?.optString("finish_reason")?.takeIf { it.isNotBlank() },
         )
     }
 
@@ -490,6 +507,7 @@ class AiClient(
             inputTokens = usage?.optInt("input_tokens", 0) ?: 0,
             outputTokens = usage?.optInt("output_tokens", 0) ?: 0,
             reasoning = reasoning.toString().takeIf { it.isNotBlank() },
+            finishReason = root.optString("stop_reason")?.takeIf { it.isNotBlank() },
         )
     }
 

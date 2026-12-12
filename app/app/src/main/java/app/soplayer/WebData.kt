@@ -1595,6 +1595,7 @@ class WebData(
             }.toString()
 
         var applied = 0
+        var skippedUnverified = 0
         val changed = JSONArray()
         val now = System.currentTimeMillis()
 
@@ -1630,7 +1631,15 @@ class WebData(
                  */
                 ScrapeTools.GroupProposal.Kind.MERGE,
                 ScrapeTools.GroupProposal.Kind.REBIND -> {
-                    if (p.tmdbId <= 0) continue   /* 未验证的提议不落盘 */
+                    if (p.tmdbId <= 0) {
+                        /*
+                         * 未验证不能落盘 —— 全库约定 tmdbId<=0 = 未识别。
+                         * 前端已禁用勾选，这里是第二道防线；
+                         * 必须记账返回，不能静默跳过让用户以为接受了。
+                         */
+                        skippedUnverified++
+                        continue
+                    }
                     for (fid in p.memberFids) {
                         val old = store.loadSeries(fid)
                         if (old != null && old.tmdbId == p.tmdbId) continue   /* 已经是它 */
@@ -1674,6 +1683,7 @@ class WebData(
             put("ok", true)
             put("applied", applied)
             put("changed", changed)
+            put("skippedUnverified", skippedUnverified)
             /*
              * 未勾选的组数。用户只勾了一部分时，剩下这些随提议一起
              * 被清掉 —— 如实告诉前端，免得他以为「全部都处理了」。

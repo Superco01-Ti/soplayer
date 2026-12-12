@@ -476,6 +476,9 @@
     border-color: var(--accent);
     background: color-mix(in srgb, var(--accent) 5%, var(--surface));
   }
+  /* 未验证不可落盘：视觉弱化且不可勾 */
+  .pp-item.disabled { opacity: .55; cursor: not-allowed; }
+  .pp-item.disabled .pp-chk { border-style: dashed; }
   .pp-chk {
     flex: 0 0 19px; height: 19px; margin-top: 1px;
     border-radius: 50%; border: 1.5px solid var(--divider);

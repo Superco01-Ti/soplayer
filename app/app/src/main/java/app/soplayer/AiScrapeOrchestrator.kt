@@ -57,6 +57,16 @@ class AiScrapeOrchestrator(
         val failedBatches: Int,
         /** 是否被取消。 */
         val cancelled: Boolean = false,
+        /**
+         * 被 token 上限截断的批次。
+         *
+         * ## 为什么必须单列（真机 bug 2026-12-12）
+         *
+         * `finish_reason=length` 时 content 常为空或半句。
+         * 它既不是网络失败，也不是「AI 判断完了」。
+         * 混进 failed 或 rounds 都看不出来。
+         */
+        val truncatedBatches: Int = 0,
     )
 
     /**
@@ -98,12 +108,15 @@ class AiScrapeOrchestrator(
         val batches = candidates.chunked(BATCH_SIZE)
         var rounds = 0
         var failed = 0
+        var truncated = 0
 
         for ((i, batch) in batches.withIndex()) {
             try {
-                rounds += converse(batch)
+                val out = converse(batch)
+                rounds += out.rounds
+                if (out.truncated) truncated++
             } catch (e: CancellationException) {
-                return Outcome(tools.proposals(), rounds, failed, cancelled = true)
+                return Outcome(tools.proposals(), rounds, failed, cancelled = true, truncatedBatches = truncated)
             } catch (e: Exception) {
                 /*
                  * 打异常类型 + message，并带堆栈。
@@ -121,7 +134,11 @@ class AiScrapeOrchestrator(
             onProgress(i + 1, batches.size, "第 ${i + 1}/${batches.size} 批")
         }
 
-        return Outcome(tools.proposals(), rounds, failed)
+        log?.invoke(
+            "AI 结束：提议 ${tools.proposals().size} 组，总轮次 $rounds，" +
+                "失败 $failed 批，截断 $truncated 批"
+        )
+        return Outcome(tools.proposals(), rounds, failed, truncatedBatches = truncated)
     }
 
     /**
@@ -300,12 +317,30 @@ class AiScrapeOrchestrator(
         val totalBytes: Long = 0,
     )
 
+    /** converse() 的结账：用掉的轮数 + 是否出现过截断。 */
+    private data class ConverseOutcome(
+        val rounds: Int,
+        /**
+         * 是否出现过 `finishReason=length`（或等价截断）。
+         *
+         * ## 为什么必须单列（真机 bug 2026-12-12）
+         *
+         * 模型先在 reasoning 里烧 token，正文还没输出就撞上上限时，
+         * `content` 为空、`finish_reason=length`。
+         * 这不是「模型没话说」，是「预算被推理吃完了」。
+         *
+         * 不单列的话最终只能报「AI 没找到需要整理的目录」，
+         * 把失败伪装成正常完成。
+         */
+        val truncated: Boolean = false,
+    )
+
     /**
      * 对一批目录跑一轮多轮对话。
      *
-     * @return 用掉的轮数
+     * @return 用掉的轮数与截断标记
      */
-    private suspend fun converse(batch: List<DirSummary>): Int {
+    private suspend fun converse(batch: List<DirSummary>): ConverseOutcome {
         val messages = ArrayList<AiClient.Message>()
         messages.add(AiClient.Message(AiClient.Message.Role.SYSTEM, SYSTEM_PROMPT))
         messages.add(
@@ -316,6 +351,8 @@ class AiScrapeOrchestrator(
         )
 
         var rounds = 0
+        var truncated = false
+        var continuationUsed = false
         while (rounds < MAX_ROUNDS) {
             rounds++
 
@@ -336,14 +373,63 @@ class AiScrapeOrchestrator(
                 maxTokens = RESPONSE_TOKENS,
             )
             val reply = completion.text.trim()
+            val isLengthFinish = completion.finishReason.equals("length", ignoreCase = true) ||
+                completion.finishReason.equals("max_tokens", ignoreCase = true)
+            if (isLengthFinish) truncated = true
             log?.invoke(
                 "第 ${rounds} 轮回复 ${reply.length} 字" +
-                    "（输入 ${completion.inputTokens} / 输出 ${completion.outputTokens} token）"
+                    "（输入 ${completion.inputTokens} / 输出 ${completion.outputTokens} token" +
+                    (if (isLengthFinish) "，已截断 finish=${completion.finishReason}" else "") +
+                    "）"
             )
-            if (reply.isBlank()) break
+
+            /*
+             * 空回复分两种，别混为一谈（真机根因）。
+             *
+             * - finish=length：推理吃满预算、正文还没开始就被截断。
+             *   此时续问一次「直接输出动作，不要解释」往往能救回来；
+             *   再不行就明确记账为截断失败，而不是静默 break。
+             * - 真正的 stop 且内容为空：模型确实没产出，结束本批。
+             */
+            if (reply.isBlank()) {
+                if (isLengthFinish && !continuationUsed) {
+                    continuationUsed = true
+                    log?.invoke("第 ${rounds} 轮被截断且正文为空，续问一次（只输出动作行）")
+                    messages.add(
+                        AiClient.Message(
+                            AiClient.Message.Role.USER,
+                            "上一条回复在输出前被截断了。请不要解释、不要推理复述，" +
+                                "直接只输出可执行的动作行（SEARCH/GROUP/REBIND/UNGROUP/DONE），" +
+                                "每行一个，拿不准的目录宁可跳过。",
+                        )
+                    )
+                    continue
+                }
+                if (isLengthFinish) {
+                    log?.invoke("第 ${rounds} 轮续问后仍为空，本批按截断失败收尾")
+                }
+                break
+            }
 
             val actions = parseActions(reply)
             log?.invoke("第 ${rounds} 轮解析出 ${actions.size} 个动作")
+            if (actions.isNotEmpty()) {
+                val kinds = actions.groupingBy { a ->
+                    when (a) {
+                        is Action.Look -> "LOOK"
+                        is Action.Search -> "SEARCH"
+                        is Action.Detail -> "DETAIL"
+                        is Action.Group -> "GROUP"
+                        is Action.Ungroup -> "UNGROUP"
+                        is Action.Rebind -> "REBIND"
+                        Action.Done -> "DONE"
+                    }
+                }.eachCount()
+                log?.invoke("第 ${rounds} 轮动作构成：$kinds")
+            }
+            if (reply.isBlank() || isLengthFinish) {
+                log?.invoke("第 ${rounds} 轮原文前300字：${reply.take(300).replace("\n", "⏎")}")
+            }
 
             /*
              * 没有工具调用 → AI 判断完了。
@@ -351,7 +437,26 @@ class AiScrapeOrchestrator(
              * 不强制要求 DONE —— 有些模型会省略，那时只要没动作
              * 就当结束，避免死循环。
              */
-            if (actions.isEmpty()) break
+            if (actions.isEmpty()) {
+                /*
+                 * 有正文但解析不出动作，多半也是被截断在半行。
+                 * 同样续问一次，而不是直接把整批判死。
+                 */
+                if (isLengthFinish && !continuationUsed) {
+                    continuationUsed = true
+                    log?.invoke("第 ${rounds} 轮回复被截断且无完整动作，续问一次")
+                    messages.add(AiClient.Message(AiClient.Message.Role.ASSISTANT, reply))
+                    messages.add(
+                        AiClient.Message(
+                            AiClient.Message.Role.USER,
+                            "上一条回复在中途被截断了。请从没说完的地方继续，仍然只输出动作行，" +
+                                "不要重复已经完整输出过的行。",
+                        )
+                    )
+                    continue
+                }
+                break
+            }
 
             messages.add(AiClient.Message(AiClient.Message.Role.ASSISTANT, reply))
 
@@ -368,15 +473,24 @@ class AiScrapeOrchestrator(
             if (askedDone) break
             if (results.isBlank()) break
 
+            /*
+             * 本轮如果被截断，把「已得结果 + 请续完」一起喂回去，
+             * 而不是把已解析出的 GROUP/REBIND/UNGROUP 连同搜索结果一起丢掉。
+             */
+            val tail = if (isLengthFinish) {
+                "\n注意：上一条回复被截断了。已记录的提议会保留；请直接输出剩余的动作或 DONE，不要重复已输出过的行。"
+            } else {
+                "\n继续，或输出 DONE 结束。"
+            }
             messages.add(
                 AiClient.Message(
                     AiClient.Message.Role.USER,
-                    "工具结果：\n$results\n\n继续，或输出 DONE 结束。",
+                    "工具结果：\n$results$tail",
                 )
             )
         }
 
-        return rounds
+        return ConverseOutcome(rounds, truncated)
     }
 
     // ============================================================ 提示词
@@ -819,8 +933,19 @@ class AiScrapeOrchestrator(
         /** 单批最多几轮对话。防止 AI 陷入死循环。 */
         private const val MAX_ROUNDS = 6
 
-        /** 回复的 token 上限。 */
-        private const val RESPONSE_TOKENS = 1200
+        /**
+         * 回复的 token 上限。Master 2026-12-12 定调：拉满。
+         *
+         * ## 为什么不能小（真机实测）
+         *
+         * deepseek-flash 的 reasoning 与 content 共用 max_tokens。
+         * 1200 时多次出现 finish=length + content 空，
+         * GROUP 还没输出就被截断，正文 0 字。
+         *
+         * 拉到 8192 给推理和正文都留足空间；
+         * 代价是极端情况下单轮慢一点，但远胜整批白跑。
+         */
+        private const val RESPONSE_TOKENS = 8192
 
         private val SYSTEM_PROMPT = """
 你是影视资源识别助手。任务：从混乱的网盘目录名判断影视作品，并把属于同一部的目录归为一组。

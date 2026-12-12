@@ -91,7 +91,17 @@ class AiScrapeOrchestrator(
             } catch (e: CancellationException) {
                 return Outcome(tools.proposals(), rounds, failed, cancelled = true)
             } catch (e: Exception) {
-                log?.invoke("第 ${i + 1} 批失败：${e.message}")
+                /*
+                 * 打异常类型 + message，并带堆栈。
+                 *
+                 * 网络类异常（超时、连接重置）的 message 常为 null，
+                 * 只打 message 会变成「第 N 批失败：null」——
+                 * 和刮削崩溃那次一模一样的信息黑洞。
+                 */
+                val why = e.message?.takeIf { it.isNotBlank() }
+                    ?: e::class.java.simpleName
+                log?.invoke("第 ${i + 1} 批失败：$why")
+                android.util.Log.w("ScrapeAI", "第 ${i + 1} 批失败", e)
                 failed++
             }
             onProgress(i + 1, batches.size, "第 ${i + 1}/${batches.size} 批")
@@ -155,14 +165,90 @@ class AiScrapeOrchestrator(
         }
 
         /*
-         * 按名字长度排序 —— 名字越短越可能是规范的片名，
-         * 那些交给传统识别更省。长的（带一堆推广词）才是 AI 的活。
+         * 挑出真正值得交给 AI 的目录。
          *
-         * 只取前 MAX_DIRS 个，防止一次跑几千个目录把额度打光。
+         * ## 早先的排序是错的（真机数据推翻）
+         *
+         * 原代码 `sortedByDescending { it.name.length }` —— 长名字优先，
+         * 注释却写着「名字越短越可能规范」。两者自相矛盾。
+         *
+         * 实测后果（109 个候选取前 120，等于全取，但排序仍有影响）：
+         * 排在最前的是
+         *   `第 1 季 - 2160p WEB-DL HDR DV H265 DDP 5.1`
+         *   `4K EDR60fps 10bit（中码率）`
+         *   `2026年徐光华刑法先修（9月28号）【法考备考必看！】完结`
+         * —— 画质标签目录、法考课程，全都不是「待合并的影视作品」。
+         * 真正的作品（`不速来客 (2021)`、`VisionQuest`）被挤在后面。
+         *
+         * ## 现在的取舍（按优先级）
+         *
+         * 1. **排除画质/季标签目录** —— `第 1 季 - 2160p…` 这种是剧的内部
+         *    结构，归它爹管，给 AI 只会制造噪音。
+         * 2. **排除已绑定的** —— 原生已经认对的不需要 AI 再看；
+         *    但**保留「已绑定且可能有错」的**，判据见下。
+         * 3. 剩下的按「视频数多的优先」—— 混装目录通常视频多，
+         *    那才是真需要判断的对象。
+         *
+         * 只取前 [MAX_DIRS] 个，防止一次跑几千个目录把额度打光。
          */
-        return out
-            .sortedByDescending { it.name.length }
+        val filtered = out.filter { !isStructuralDir(it.name) }
+
+        /*
+         * 已绑定的排在后面：原生认过的先信它，AI 的精力留给没认过的。
+         *
+         * 但仍保留在列表里 —— AI 要能提议「改绑」（这个认错了），
+         * 所以不能直接丢掉，只是优先级降低。
+         */
+        return filtered
+            .sortedWith(
+                compareBy<DirSummary> { it.boundTmdbId > 0 }   // false(未绑) 排前
+                    .thenByDescending { it.videoCount }         // 视频多的排前
+            )
             .take(MAX_DIRS)
+    }
+
+    /**
+     * 这个目录名是不是「结构性目录」—— 画质/季/语言标签，不是作品名。
+     *
+     * 判据：以这些词开头或高度符合 `第 N 季 - 2160p…` 这类形态。
+     * 这类目录的内容属于它爹（剧名目录），单独交给 AI 只会让它
+     * 提议一堆毫无意义的合并。
+     */
+    private fun isStructuralDir(name: String): Boolean {
+        val n = name.trim()
+        if (n.isEmpty()) return true
+
+        /* 「第 1 季 - 2160p ...」 */
+        if (Regex("""^第\s*\d+\s*季""").containsMatchIn(n)) return true
+
+        /* 纯季号：「S01」「S02 [全10集]…」「S01 4K」 */
+        if (Regex("""^S\d{1,2}\b""", RegexOption.IGNORE_CASE).containsMatchIn(n)) return true
+
+        /* 纯数字/编号残留：「177-」「20261026」「01-02_3553b73c」 */
+        if (Regex("""^[\d\-_.,\s]+$""").matches(n)) return true
+
+        /*
+         * 整名几乎只有画质/编码词 —— 允许带括号后缀。
+         *
+         * 覆盖真机见过的形态：
+         *   `4K HDR 高码率 60帧`
+         *   `HDR(1)`
+         *   `4K EDR60fps 10bit（中码率）`
+         *   `第 1 季 - 2160p WEB-DL HDR DV H265 DDP 5.1`
+         *
+         * 判据：把画质词、数字、分隔符全部剔掉后，剩不下两个汉字/字母，
+         * 就认为它不是作品名。
+         */
+        val stripped = n
+            .replace(
+                Regex(
+                    """(?i)\d{3,4}[pi]|[248]K|HDR|DV|SDR|WEB-?DL|BluRay|REMUX|HEVC|H\.?26[45]|AVC|AAC|DDP?5|Atmos|60fps|10bit|EDR|高码率?|中码率|低码率|高帧|中英双语|字幕|全\d+集|完结|更至第\d+节""",
+                ),
+                "",
+            )
+            .replace(Regex("""[\d\-_.·（）()\[\]\s]+"""), "")
+        /* 剩下不足 2 个字符 → 只是画质标签，不是作品名 */
+        return stripped.length < 2
     }
 
     /** 一个目录的摘要，给 AI 看。 */

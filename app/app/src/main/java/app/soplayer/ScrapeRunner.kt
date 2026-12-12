@@ -838,6 +838,19 @@ class ScrapeRunner(
             client = AiClient(aiConfig),
             tools = tools,
             config = aiConfig,
+            /*
+             * 必须注入 log —— 否则 AI 阶段完全静默。
+             *
+             * ## 真机踩到（2026-12-12）
+             *
+             * 这里早先没传 log，而 AiScrapeOrchestrator 里所有失败
+             * 都是 `log?.invoke(...)`：log 为 null 时一行都不打。
+             *
+             * 后果：AI 每批都失败（网络、模型拒绝、解析不出来），
+             * 用户看到的是「AI 跑完了但一个提议都没有」，
+             * 日志里也干干净净，完全查不出发生了什么。
+             */
+            log = { msg -> DevLog.w("ScrapeAI", msg) },
         )
 
         val outcome = orch.run { done, total, note ->
@@ -868,15 +881,30 @@ class ScrapeRunner(
         val works = countWorks()
 
         if (outcome.proposals.isEmpty()) {
+            /*
+             * 措辞要区分三种情况 —— 都是「没提议」，但原因完全不同：
+             *
+             * · 全部批次都失败 → 是**出错了**，不是「没什么可整理」。
+             *   早先一律说「AI 没找到需要合并的目录」，用户会以为
+             *   AI 看过并认为无需调整，实际是它压根没跑通。
+             * · 有部分批次失败 → 结果不完整，要如实说。
+             * · 全部成功但没提议 → 才是真的「没什么可整理」。
+             */
+            val msg = when {
+                outcome.failedBatches > 0 && outcome.rounds == 0 ->
+                    "规则识别 $nativeCount 条；AI 全部 ${outcome.failedBatches} 批都失败了，" +
+                        "没拿到结果（检查 AI 配置或网络）"
+                outcome.failedBatches > 0 ->
+                    "规则识别 $nativeCount 条；AI 有 ${outcome.failedBatches} 批出错，" +
+                        "结果可能不完整"
+                else ->
+                    "规则识别 $nativeCount 条；AI 检查过，没有需要整理的目录"
+            }
             _state.value = State.Done(
                 mode = ScrapeMode.AI,
                 dirs = 0,
                 works = works,
-                message = if (outcome.failedBatches > 0) {
-                    "规则识别 $nativeCount 条；AI 有 ${outcome.failedBatches} 批出错"
-                } else {
-                    "规则识别 $nativeCount 条；AI 没找到需要额外合并的目录"
-                },
+                message = msg,
             )
         } else {
             _state.value = State.Proposing(outcome.proposals, nativeCount)

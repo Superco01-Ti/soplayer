@@ -63,6 +63,9 @@ class ScrapeTools(
     /** 查目录的当前绑定；没绑或没注入返回 null。 */
     fun bindingOf(dirFid: String): Pair<String, Int>? = bindingLookup?.invoke(dirFid)
 
+    /** 最近一次 TMDB 失败的人话版（无失败返回 null）。供编排层校验 AI 理由。 */
+    fun lastTmdbFailureDescribe(): String? = tmdb?.lastFailure?.describe()
+
     /**
      * 请求预算。
      *

@@ -750,6 +750,29 @@
     if (box) box.innerHTML = '';
   }
 
+  /*
+   * 补一次「主动拉取」—— 修推送丢失。
+   *
+   * ## 为什么需要（真机 bug）
+   *
+   * subscribeScrape() 的调用点在前面（面板初始化那段），
+   * 而 window.__onScrapeState 是在**这之后**才定义的。
+   * 后端收到订阅会立刻推当前状态，那时函数还不存在，
+   * evalCallback 找不到目标 → 这次推送静默丢掉。
+   *
+   * 后果：刮削中途失败，后端早已进 Failed 态，页面却一直停在
+   * 「正在识别文件 57/126」不动 —— 用户以为还在跑，其实早结束了。
+   *
+   * 这里在函数定义好之后主动拉一次当前状态，补上那一次。
+   * 语义与推送完全一致，复用同一个处理函数。
+   */
+  function pullScrapeStateOnce() {
+    try {
+      var json = AndroidBridge.scrapeStateNow();
+      if (json && window.__onScrapeState) window.__onScrapeState(json);
+    } catch (e) {}
+  }
+
   /* 刮削状态回调：原生推进度，页面照实渲染 */
   window.__onScrapeState = function (json) {
     var d;
@@ -773,11 +796,30 @@
       return;
     }
     if (d.phase === 'failed' || d.phase === 'cancelled') {
-      root.setAttribute('data-state', 'idle');
-      if (d.text) {
-        var note = B.q('.scrape-bar .s');
-        if (note) note.textContent = d.text;
+      /*
+       * 失败/取消：**复用 done 态的可见进度条**来显示原因。
+       *
+       * ## 为什么不能设 idle（真机 bug）
+       *
+       * 早先这里直接 `data-state = idle`，而 .scrape-bar 只在
+       * running / done 下 display:block —— 设 idle 等于把提示条
+       * 整个藏起来。下一行写进 .s 的失败原因根本没人看得见，
+       * 用户只看到进度条突然消失，不知道是成功还是失败。
+       *
+       * 现在走 done 态的可见条，文案换成失败原因，4 秒后自动收起。
+       */
+      root.setAttribute('data-state', 'done');
+      var tF = B.q('.scrape-bar .lbl-done');
+      if (tF) {
+        tF.textContent = d.phase === 'cancelled' ? '\u5df2\u53d6\u6d88\u522e\u524a' : '\u522e\u524a\u6ca1\u5b8c\u6210';
       }
+      var sF = B.q('.scrape-bar .lbl-run.done-sub, .scrape-bar .s.lbl-done');
+      if (sF) sF.textContent = d.text || '\u53ef\u4ee5\u518d\u8bd5\u4e00\u6b21';
+      /* 隐藏进度条轨道：失败没有「进度」可言，留着像卡住 */
+      var trackF = B.q('.scrape-bar .track');
+      if (trackF) trackF.style.display = 'none';
+      if (window.__scrapeDoneTimer) clearTimeout(window.__scrapeDoneTimer);
+      window.__scrapeDoneTimer = setTimeout(dismissScrapeBar, 6000);
       return;
     }
     if (d.phase === 'done') {
@@ -842,6 +884,11 @@
      * 节流 600ms：一轮刮削可能推上百次，不节流会卡。
      */
     if (d.phase === 'running') scheduleRailRefresh();
+    /* 开跑时恢复进度轨道 —— 上一轮失败时把它隐藏过 */
+    (function () {
+      var tr = B.q('.scrape-bar .track');
+      if (tr) tr.style.display = '';
+    })();
     /* 重新开跑时取消上一轮的「完成自动收起」 */
     if (window.__scrapeDoneTimer) {
       clearTimeout(window.__scrapeDoneTimer);
@@ -1312,5 +1359,14 @@
   }
 
   B.cleanFakes();
+
+  /*
+   * 所有函数都定义好了，补拉一次刮削状态。
+   *
+   * 放在最后是有意的：pullScrapeStateOnce 会调用
+   * window.__onScrapeState，必须等它和它依赖的
+   * renderHomeRails / renderAllGrid / dismissScrapeBar 全部就绪。
+   */
+  pullScrapeStateOnce();
 })();
 

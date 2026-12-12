@@ -266,6 +266,17 @@
         btn.disabled = true;
         btn.textContent = '\u6b63\u5728\u9000\u51fa\u2026';
 
+        /*
+         * 兜底重载。
+         *
+         * 万一桥接调用卡住（线程问题 / 原生侧没返回），
+         * 也不能让用户永远停在「正在退出…」—— 凭据通常已经清了，
+         * 重载一次就能看到真实状态。
+         */
+        var reloadTimer = setTimeout(function () {
+          try { location.reload(); } catch (e) {}
+        }, 1500);
+
         var res = null;
         try {
           res = JSON.parse(AndroidBridge.logout());
@@ -275,16 +286,26 @@
 
         if (res && res.ok) {
           /*
-           * 退出成功 → 整页重载。
+           * 退出成功 → 重新加载本页。
            *
-           * 不就地改 DOM：账号卡、存储源、影视资产统计、快捷操作
-           * 全都是「已登录」形态，逐块擦容易漏（漏掉的那块就是假数据）。
-           * 重载一次让页面按未登录态重新渲染，最干净。
+           * ## 为什么用 reload 而不是 navigate('drive.html')
+           *
+           * navigate 对 root tab 走的是 showView(page)，而当前**已经在**
+           * drive.html 这个 tab 上 —— showView 不会重新加载页面，
+           * 于是 DOM 原封不动、按钮还停在「正在退出…」。
+           * 真机表现就是「点完卡住」（实际凭据已经清掉了）。
+           *
+           * location.reload() 让页面按未登录态整个重渲染，最干净：
+           * 账号卡、存储源、影视资产统计、快捷操作全是「已登录」形态，
+           * 逐块擦容易漏一块。
            */
+          clearTimeout(reloadTimer);
           try {
-            AndroidBridge.navigate('drive.html');
-          } catch (e2) {
             location.reload();
+          } catch (e2) {
+            /* reload 失败（极少见）→ 至少把按钮恢复，别让用户卡死 */
+            btn.disabled = false;
+            btn.textContent = ORIGINAL;
           }
         } else {
           btn.disabled = false;

@@ -649,6 +649,11 @@ class AiScrapeOrchestrator(
         }
 
         is Action.Search -> {
+            /*
+             * SEARCH 只用片名本身去搜；年份只用于在结果里消歧，
+             * 不进关键词。结果全字段回给 AI，由它结合年代/类型/
+             * 海报/热度自行判断属于哪一部（Master 2026-12-12 定调）。
+             */
             val r = tools.searchTmdb(a.query, a.isTv, a.year)
             if (r.isOk) {
                 @Suppress("UNCHECKED_CAST")
@@ -656,8 +661,27 @@ class AiScrapeOrchestrator(
                 if (list.isEmpty()) {
                     "搜索「${a.query}」没有结果"
                 } else {
-                    "搜索「${a.query}」结果：\n" + list.take(5).joinToString("\n") {
-                        "  id=${it["id"]} ${it["name"]} (${it["year"]}) 类型=${it["mediaType"]}"
+                    buildString {
+                        append("搜索「").append(a.query).append("」结果（请结合年份/类型/原名自行判断属于哪一部，必要时再 DETAIL）：\n")
+                        list.take(8).forEach { it2 ->
+                            append("  id=").append(it2["id"])
+                            append(" ").append(it2["name"])
+                            val orig = it2["originalName"]?.toString().orEmpty()
+                            if (orig.isNotBlank() && orig != it2["name"]) {
+                                append("（原名 ").append(orig).append("）")
+                            }
+                            append(" 年份=").append(it2["year"] ?: "未知")
+                            append(" 类型=").append(if ((it2["mediaType"] as? Int) == 2) "电影" else "剧集")
+                            ((it2["popularity"] as? Double) ?: 0.0).takeIf { it > 0 }?.let {
+                                append(" 热度=").append(String.format("%.0f", it))
+                            }
+                            (it2["genreIds"] as? List<*>)?.takeIf { it.isNotEmpty() }?.let {
+                                append(" genre=").append(it.joinToString(","))
+                            }
+                            val poster = it2["posterPath"]?.toString().orEmpty()
+                            if (poster.isNotBlank()) append(" 有海报")
+                            append('\n')
+                        }
                     }
                 }
             } else {
@@ -956,8 +980,21 @@ LOOK <fid>
   查看某个目录的完整内容
 
 SEARCH <关键词> | tv 或 movie | <年份或留空>
-  搜索 TMDB。中文名和英文名都值得试。
-  注意：这个工具可能因为网络原因失败，那时会返回错误信息。
+  搜索 TMDB。**关键词优先只用影视作品的名称本身**（片名原文或中文名），
+  不要在关键词里加年份、画质、季集、来源等修饰词——那些只会让 TMDB 搜不到。
+  年份只有在同名候选太多、需要消歧时才填到第三段（<年份>），
+  那是过滤条件，不是关键词的一部分。
+  中文名和英文名都值得试：有把握时两个语言各搜一次。
+
+  返回里会给你多个候选（id / 名称 / 原名 / 年份 / 类型 / 热度 / genre / 有无海报）。
+  **由你自行判断每个目录到底属于哪一部**：结合目录名里的年份线索、
+  文件数/总大小、当前绑定、候选的年份与类型来选；同名多版本（年份不同）
+  时按文件名里的年份/画质版本对上对应的候选，不要取第一个就交差。
+  选不准时先 DETAIL 拉详情（简介/时长/季数/演职员）再决定。
+
+  注意：这个工具可能因为网络原因失败，那时会返回带分类的错误信息
+  （无此条目 / 凭证被拒 / 限流 / 网络失败），按错误里的提示处理，
+  不要把「404 无此条目」误读成「TMDB 不可用」。
 
 DETAIL <tmdbId> | <2=电影 3=剧集>
   拉详情（年份、集数、简介）
@@ -1018,7 +1055,11 @@ SEARCH 和 DETAIL 可能返回「网络失败」或「没有配置」。
    如果有 18、19、20，那它是集号；如果只有一个，那是片名。
 
 4. **不确定就搜** —— 你的知识有截止时间，2026 年的新片你可能不认识。
-   搜 TMDB 比凭记忆猜准。但如果搜索不可用，就靠文件名结构判断。
+   搜 TMDB 比凭记忆猜准。搜的时候**只用片名本身**做关键词，
+   年份只填第三段做过滤；结果回来后结合年份/类型/原名/热度自行判断
+   属于哪一部，必要时拉 DETAIL 用简介和演职员再核实一遍。
+   但如果搜索真不可用（错误信息写明网络/限流/凭证问题），
+   就靠文件名结构判断，不要硬编 tmdbId。
 
 5. **拿不准就不要提 GROUP** —— 宁可漏掉，不要归错。
    归错会让用户看到完全不相干的片子。

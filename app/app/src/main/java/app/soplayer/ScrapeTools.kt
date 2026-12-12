@@ -176,7 +176,14 @@ class ScrapeTools(
 
         return try {
             val found = client.searchBothLanguages(query, isTv, year)
-            ToolResult.Ok(
+            if (found.isEmpty()) {
+                val f = client.lastFailure
+                if (f != null) {
+                    ToolResult.Err("搜索无结果：${f.describe()}。${searchHint(f)}")
+                } else {
+                    ToolResult.Err("搜索「$query」无结果（TMDB 返回空列表）")
+                }
+            } else ToolResult.Ok(
                 found.map {
                     mapOf(
                         "id" to it.id,
@@ -185,13 +192,19 @@ class ScrapeTools(
                         "mediaType" to it.mediaType,
                         "year" to it.year,
                         "popularity" to it.popularity,
+                        "posterPath" to it.posterPath,
+                        "genreIds" to it.genreIds,
                     )
                 }
             )
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            ToolResult.Err("搜索失败：${e.message}")
+            val f = client.lastFailure
+            ToolResult.Err(
+                if (f != null) "搜索失败：${f.describe()}。${searchHint(f)}"
+                else "搜索失败：${e.message ?: e::class.java.simpleName}"
+            )
         }
     }
 
@@ -205,8 +218,24 @@ class ScrapeTools(
 
         return try {
             val d = client.detail(id, mediaType)
-                ?: return ToolResult.Err("TMDB 没有这个条目：$id")
-            ToolResult.Ok(
+            if (d == null) {
+                val f = client.lastFailure
+                ToolResult.Err(
+                    when (f) {
+                        is TmdbClient.FetchFailure.NotFound ->
+                            "TMDB 无此条目（$id，type=$mediaType）：${f.describe()}。" +
+                                "换用另一类型重试过仍无，或 id 选错了；请用 SEARCH 重新查候选，不要直接判 TMDB 不可用。"
+                        is TmdbClient.FetchFailure.Auth ->
+                            "TMDB 凭证被拒：${f.describe()}。这是 key 问题，不是条目问题。"
+                        is TmdbClient.FetchFailure.RateLimited ->
+                            "TMDB 限流：${f.describe()}。短暂等待后可重试。"
+                        is TmdbClient.FetchFailure.Network,
+                        is TmdbClient.FetchFailure.ServerError ->
+                            "TMDB 暂时不可达：${f.describe()}。可降级用已有知识判断，但 tmdbId 不要瞎填。"
+                        null -> "TMDB 没有这个条目：$id（type=$mediaType）"
+                    }
+                )
+            } else ToolResult.Ok(
                 mapOf(
                     "id" to d.id,
                     "title" to d.title,
@@ -217,12 +246,25 @@ class ScrapeTools(
                     "runtime" to d.runtime,
                     "episodeCount" to d.episodeCount,
                     "seasonCount" to d.seasonCount,
+                    "genreIds" to d.genreIds,
+                    "showType" to d.showType,
+                    "posterPath" to d.posterPath,
+                    "cast" to d.cast.map {
+                        mapOf(
+                            "name" to it.name,
+                            "character" to it.character,
+                        )
+                    },
                 )
             )
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            ToolResult.Err("请求详情失败：${e.message}")
+            val f = client.lastFailure
+            ToolResult.Err(
+                if (f != null) "请求详情失败：${f.describe()}"
+                else "请求详情失败：${e.message ?: e::class.java.simpleName}"
+            )
         }
     }
 
@@ -255,6 +297,19 @@ class ScrapeTools(
         } catch (e: Exception) {
             ToolResult.Err("请求集列表失败：${e.message}")
         }
+    }
+
+    /** 按 TMDB 失败分类给 AI 一句可执行的下一步提示。 */
+    private fun searchHint(f: TmdbClient.FetchFailure): String = when (f) {
+        is TmdbClient.FetchFailure.NotFound ->
+            "这多半是片名写法或语言不对；只用片名本身重试，不要带年份、画质、季集等词。"
+        is TmdbClient.FetchFailure.Auth ->
+            "这是凭证问题，先去设置里检查 TMDB key；重试搜片名不会变好。"
+        is TmdbClient.FetchFailure.RateLimited ->
+            "限流了，稍后再搜；不要连环重试。"
+        is TmdbClient.FetchFailure.ServerError,
+        is TmdbClient.FetchFailure.Network ->
+            "这是网络/服务端问题；只搜片名再试一次，仍失败就只用片名本身再搜，不要加修饰词。"
     }
 
     // ============================================================ 提议

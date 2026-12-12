@@ -165,6 +165,92 @@ class TmdbClient(
      * @param pathBuilder 给定 host 后构造完整 URL
      * @param onBody 拿到成功响应后的解析
      */
+    /**
+     * 一次 TMDB 请求的失败分类。
+     *
+     * ## 为什么必须有（真机 bug 2026-12-12）
+     *
+     * 早先所有失败都归一成 `null`，上层（尤其 AI 工具层）只能说
+     * 「TMDB 没有这个条目」或笼统失败。实测日志里唯一的 TMDB
+     * 失败是一条 `HTTP 404 status_code=34` —— 这是 `DETAIL`
+     * 用错了 mediaType 或 id，不是网络不可用。
+     * 把 404、401、429、5xx、超时全压成 null，AI 只剩降级到
+     * 自身知识编 tmdbId=0，于是多部片子全是「TMDB 不可用」。
+     *
+     * 分类后每一类走不同处理：
+     *   · [NotFound]（404）→ 不重试、不熔断；DETAIL 层换 mediaType 再试
+     *   · [Auth]（401/403）→ 不重试、不熔断（key 的问题，重试无用）
+     *   · [RateLimited]（429）→ 尊重 Retry-After，退避后同 host 重试 1 次
+     *   · [ServerError]（5xx）→ 同 host 重试 1 次，再换下一个 host
+     *   · [Network]（超时/DNS/重置）→ 同 host 重试 1 次，再换下一个 host；
+     *     全部 host 都网络失败才计入熔断
+     *
+     * 熔断只计 Network/ServerError 全失败，404/401 绝不进计数 ——
+     * 否则一次错 id 就误判「TMDB 不可用」60 秒。
+     */
+    sealed interface FetchFailure {
+        val host: String
+        val elapsedMs: Long
+
+        data class NotFound(
+            override val host: String,
+            override val elapsedMs: Long,
+            val code: Int = 404,
+        ) : FetchFailure
+
+        data class Auth(
+            override val host: String,
+            override val elapsedMs: Long,
+            val code: Int,
+        ) : FetchFailure
+
+        data class RateLimited(
+            override val host: String,
+            override val elapsedMs: Long,
+            val retryAfterMs: Long,
+        ) : FetchFailure
+
+        data class ServerError(
+            override val host: String,
+            override val elapsedMs: Long,
+            val code: Int,
+        ) : FetchFailure
+
+        data class Network(
+            override val host: String,
+            override val elapsedMs: Long,
+            val message: String?,
+        ) : FetchFailure
+
+        /** 说人话版，给 AI 工具层和界面文案用。 */
+        fun describe(): String = when (this) {
+            is NotFound -> "TMDB 无此条目（HTTP $code，${elapsedMs}ms，$host）"
+            is Auth -> "TMDB 凭证被拒（HTTP $code，${elapsedMs}ms，$host）"
+            is RateLimited -> "TMDB 限流（429，${elapsedMs}ms，$host，建议 ${retryAfterMs}ms 后重试）"
+            is ServerError -> "TMDB 服务端错误（HTTP $code，${elapsedMs}ms，$host）"
+            is Network -> "TMDB 网络失败（${elapsedMs}ms，$host${if (message.isNullOrBlank()) "" else "：$message"}）"
+        }
+
+        /** 是否属于「网络真不通」，可以进熔断计数。 */
+        val countsToBreaker: Boolean
+            get() = this is Network || this is ServerError
+    }
+
+    /**
+     * 最近一次 TMDB 失败的分类结果。
+     *
+     * 请求层已经把 null 的原因写进日志了，但上层（AI 工具回执、
+     * 界面失败文案）拿不到 —— 它们只看到 null。
+     * 存一份最近失败，供 [com.app.soplayer.ScrapeTools] 之类上层
+     * 把「真不可用 / 只是 404 / key 被拒」写给 AI 和用户。
+     *
+     * 单请求内同步写入、调用后立刻读（同一协程链），不需要复杂同步；
+     * 用 @Volatile 保证跨协程可见即可。
+     */
+    @Volatile
+    var lastFailure: FetchFailure? = null
+        private set
+
     private suspend fun <T> requestWithFallback(
         pathBuilder: (host: String) -> HttpUrl.Builder,
         onBody: (body: String) -> T,
@@ -179,13 +265,23 @@ class TmdbClient(
          * 19 个目录 = 3 分多钟白等，用户看到的是「卡在 15/19、识别 0 部」，
          * 最后还整个失败 —— 体验上就是「卡死」。
          *
-         * 连续 3 次全域名失败，基本可以确定当前网络到不了 TMDB，
+         * 连续 3 次全域名网络失败，基本可以确定当前网络到不了 TMDB，
          * 再试只是继续浪费用户时间。直接返回 null 让上层降级
          * （按文件名识别 / 跳过），比干等有用。
+         *
+         * 注意：只有 Network/ServerError 全失败才熔断（见 [FetchFailure.countsToBreaker]）。
+         * 404（错 id）和 401（key 问题）不进计数，否则一次业务错误就误熔断 60 秒，
+         * 后面所有片子都被误报「TMDB 不可用」——这正是 2026-12-12 的 bug 现象。
          *
          * 冷却 60 秒：网络恢复（比如用户开了代理）后能自动重新尝试。
          */
         if (System.currentTimeMillis() < trippedUntil) {
+            lastFailure = FetchFailure.Network(
+                host = candidateHosts.firstOrNull().orEmpty(),
+                elapsedMs = 0,
+                message = "熔断冷却中（${(trippedUntil - System.currentTimeMillis()).coerceAtLeast(0)}ms）",
+            )
+            android.util.Log.w("Scrape", "TMDB 熔断中，跳过请求：${lastFailure?.describe()}")
             return@withContext null
         }
 
@@ -218,63 +314,139 @@ class TmdbClient(
             ordered
         }
 
+        var lastNetFailure: FetchFailure? = null
+
         for (host in order) {
-            val req = buildRequest(pathBuilder(host))
-            try {
-                client.newCall(req).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
+            var attempt = 0
+            while (attempt < MAX_ATTEMPTS_PER_HOST) {
+                attempt++
+                val startedAt = System.currentTimeMillis()
+                try {
+                    val req = buildRequest(pathBuilder(host))
+                    client.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string().orEmpty()
+                        val elapsed = System.currentTimeMillis() - startedAt
 
-                    if (resp.isSuccessful) {
-                        activeHost = host
-                        /* 成功了 → 清掉失败计数，历史抖动不该累积成误熔断 */
-                        synchronized(breakerLock) { consecutiveFailures = 0 }
-                        return@withContext onBody(body)
+                        if (resp.isSuccessful) {
+                            activeHost = host
+                            /* 成功了 → 清掉失败计数，历史抖动不该累积成误熔断 */
+                            synchronized(breakerLock) { consecutiveFailures = 0 }
+                            lastFailure = null
+                            android.util.Log.d(
+                                "Scrape",
+                                "TMDB $host HTTP ${resp.code} ${elapsed}ms attempt=$attempt",
+                            )
+                            return@withContext onBody(body)
+                        }
+
+                        val failure: FetchFailure = when {
+                            resp.code == 404 -> FetchFailure.NotFound(host, elapsed, resp.code)
+                            resp.code == 401 || resp.code == 403 ->
+                                FetchFailure.Auth(host, elapsed, resp.code)
+                            resp.code == 429 -> FetchFailure.RateLimited(
+                                host, elapsed,
+                                retryAfterMs = parseRetryAfterMs(resp.header("Retry-After")),
+                            )
+                            resp.code >= 500 -> FetchFailure.ServerError(host, elapsed, resp.code)
+                            else -> FetchFailure.ServerError(host, elapsed, resp.code)
+                        }
+                        lastFailure = failure
+                        android.util.Log.w(
+                            "Scrape",
+                            "TMDB $host 返回 HTTP ${resp.code} ${elapsed}ms attempt=$attempt/" +
+                                "$MAX_ATTEMPTS_PER_HOST：${body.take(120)}",
+                        )
+
+                        when (failure) {
+                            is FetchFailure.NotFound, is FetchFailure.Auth -> {
+                                // 业务错误：换域名/同域名重试都是同样的错，直接结束。
+                                // 清空失败计数不更新（不进熔断），只把分类留给上层。
+                                return@withContext null
+                            }
+                            is FetchFailure.RateLimited -> {
+                                if (attempt < MAX_ATTEMPTS_PER_HOST) {
+                                    val wait = failure.retryAfterMs.coerceIn(300L, 5_000L)
+                                    android.util.Log.w("Scrape", "TMDB $host 限流，退避 ${wait}ms 后重试")
+                                    kotlinx.coroutines.delay(wait)
+                                    continue
+                                }
+                                lastNetFailure = failure
+                                break
+                            }
+                            is FetchFailure.ServerError -> {
+                                if (attempt < MAX_ATTEMPTS_PER_HOST) {
+                                    android.util.Log.w("Scrape", "TMDB $host HTTP ${failure.code}，退避重试")
+                                    kotlinx.coroutines.delay(500L)
+                                    continue
+                                }
+                                lastNetFailure = failure
+                                break
+                            }
+                            is FetchFailure.Network -> {
+                                // 走不到这里（网络异常在 catch），占位防穷举告警
+                                lastNetFailure = failure
+                                break
+                            }
+                        }
                     }
-
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val elapsed = System.currentTimeMillis() - startedAt
+                    val failure = FetchFailure.Network(host, elapsed, e.message)
+                    lastFailure = failure
+                    lastNetFailure = failure
                     /*
-                     * 4xx/5xx：域名是通的，是业务层面的错。
-                     *
-                     * 不换域名重试 —— 换一个也是同样的错，
-                     * 只会让用户多等几轮。
+                     * 网络层失败（DNS / 超时 / 连接重置）→ 本轮先记下原因；
+                     * 同 host 还能重试就重试，试完再记「暂时不通」并换下一个。
                      */
                     android.util.Log.w(
                         "Scrape",
-                        "TMDB $host 返回 HTTP ${resp.code}：${body.take(120)}",
+                        "TMDB $host 不可达 ${elapsed}ms attempt=$attempt/$MAX_ATTEMPTS_PER_HOST：${e.message}",
                     )
-                    return@withContext null
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                /*
-                 * 网络层失败（DNS / 超时 / 连接重置）→ 记下这个域名暂时不通，
-                 * 然后换下一个。
-                 */
-                android.util.Log.w("Scrape", "TMDB $host 不可达：${e.message}")
-                synchronized(breakerLock) {
-                    hostDownUntil[host] = System.currentTimeMillis() + HOST_DOWN_COOLDOWN_MS
+                    if (attempt < MAX_ATTEMPTS_PER_HOST) {
+                        kotlinx.coroutines.delay(400L)
+                        continue
+                    }
+                    synchronized(breakerLock) {
+                        hostDownUntil[host] = System.currentTimeMillis() + HOST_DOWN_COOLDOWN_MS
+                    }
+                    break
                 }
             }
         }
 
         /*
-         * 所有域名都失败 → 记一次，连续够多次就熔断。
+         * 所有域名都失败 → 按分类决定是否熔断。
+         *
+         * 只有 Network/ServerError 全失败才进熔断计数；
+         * 404/401 已在上面提前 return，不会走到这里。
          *
          * 用 synchronized 是因为扫描是多协程并发的，
          * 计数不能丢（丢了熔断就不生效，又变成逐个等超时）。
          */
-        synchronized(breakerLock) {
-            consecutiveFailures++
-            if (consecutiveFailures >= BREAKER_THRESHOLD) {
-                trippedUntil = System.currentTimeMillis() + BREAKER_COOLDOWN_MS
-                consecutiveFailures = 0
-                android.util.Log.w(
-                    "Scrape",
-                    "TMDB 连续 $BREAKER_THRESHOLD 次全部域名失败，熔断 ${BREAKER_COOLDOWN_MS / 1000} 秒",
-                )
+        val netFailure = lastNetFailure
+        if (netFailure != null && netFailure.countsToBreaker) {
+            lastFailure = netFailure
+            synchronized(breakerLock) {
+                consecutiveFailures++
+                if (consecutiveFailures >= BREAKER_THRESHOLD) {
+                    trippedUntil = System.currentTimeMillis() + BREAKER_COOLDOWN_MS
+                    consecutiveFailures = 0
+                    android.util.Log.w(
+                        "Scrape",
+                        "TMDB 连续 $BREAKER_THRESHOLD 次全部域名网络失败，熔断 ${BREAKER_COOLDOWN_MS / 1000} 秒",
+                    )
+                }
             }
         }
         null
+    }
+
+    /** 解析 `Retry-After`（秒数或 HTTP 日期；只认秒数，日期按默认 1s）。 */
+    private fun parseRetryAfterMs(header: String?): Long {
+        val seconds = header?.trim()?.toLongOrNull() ?: return 1_000L
+        return (seconds * 1000L).coerceIn(300L, 5_000L)
     }
 
     /** 熔断状态：连续失败次数与冷却截止时刻。 */
@@ -913,6 +1085,29 @@ class TmdbClient(
         id: Int,
         mediaType: Int,
         language: String = "zh-CN",
+    ): Detail? {
+        /*
+         * 先按传入的 mediaType 请求；404 时换另一种 type 再试一次。
+         *
+         * ## 为什么必须换（真机 bug 2026-12-12）
+         *
+         * AI 经常把 2（电影）/3（剧集）说反，或者 SEARCH 返回的
+         * mediaType 与 DETAIL 期望的对不上。TMDB 对错误组合直接
+         * 回 404 `status_code=34`。早先代码把 404 一律当「不可用」，
+         * AI 只能降级用自身知识编 tmdbId=0，多部片子全变未验证。
+         *
+         * 换 type 只多一次请求，就能分清「type 说错了」和
+         * 「这个 id 真不存在」。
+         */
+        return detailOnce(id, mediaType, language)
+            ?: detailOnce(id, if (mediaType == 3) 2 else 3, language)
+    }
+
+    /** 只用当前协程上下文发一次 DETAIL（不换 type）。 */
+    private suspend fun detailOnce(
+        id: Int,
+        mediaType: Int,
+        language: String,
     ): Detail? = requestWithFallback(
         pathBuilder = { host ->
             HttpUrl.Builder()
@@ -1119,6 +1314,14 @@ class TmdbClient(
          * 但连着 3 次两个域名都不通，再试就是纯浪费用户时间。
          */
         private const val BREAKER_THRESHOLD = 3
+
+        /**
+         * 单个 host 上最多试几次（含首次）。
+         *
+         * 只对 429/5xx/网络异常重试；404/401 立刻结束不重试。
+         * 2 次意味着「抖一下还能救回来」，再多只会把一轮刮削拖慢。
+         */
+        private const val MAX_ATTEMPTS_PER_HOST = 2
 
         /**
          * 熔断冷却时长。

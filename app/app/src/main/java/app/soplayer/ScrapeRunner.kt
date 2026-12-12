@@ -175,7 +175,25 @@ class ScrapeRunner(
                 _state.value = State.Cancelled
             } catch (e: Exception) {
                 android.util.Log.w("Scrape", "刮削失败：${e.message}")
-                _state.value = State.Failed(e.message ?: "未知错误")
+                /*
+                 * 失败提示要说人话。
+                 *
+                 * ## 为什么不能直接 e.message（真机踩到）
+                 *
+                 * 网络类异常（超时、连接重置、NPE 包装）的 message
+                 * 常常是 null —— 界面显示「刮削失败：未知错误」，
+                 * 用户完全不知道发生了什么，只能来问「卡住了吗」。
+                 *
+                 * TMDB 不通是这里最常见的失败原因，优先如实说出来。
+                 */
+                val tmdbDown = components.tmdb?.isTmdbUnreachable() == true
+                _state.value = State.Failed(
+                    when {
+                        tmdbDown -> "连不上 TMDB（网络或代理问题），识别无法进行。稍后再试或检查网络。"
+                        !e.message.isNullOrBlank() -> e.message!!
+                        else -> "刮削中断了，原因未知。可以再试一次；反复失败请检查网络。"
+                    }
+                )
             } finally {
                 job = null
             }

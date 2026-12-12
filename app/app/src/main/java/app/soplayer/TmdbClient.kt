@@ -170,16 +170,52 @@ class TmdbClient(
         onBody: (body: String) -> T,
     ): T? = withContext(Dispatchers.IO) {
         /*
-         * 先试当前选中的主机。
+         * 熔断：连续失败太多次就本轮直接放弃，不再逐个目录等超时。
          *
-         * 选出来之后就固定用它 —— 不再每次遍历候选列表，
-         * 否则每次请求都要先等第一个域名超时。
+         * ## 为什么必须有（真机实测）
+         *
+         * 网络到不了 TMDB 时，每个目录都要走一遍「试两个域名」：
+         * 第一个连接被拒很快，第二个**吃满 10 秒 connectTimeout**。
+         * 19 个目录 = 3 分多钟白等，用户看到的是「卡在 15/19、识别 0 部」，
+         * 最后还整个失败 —— 体验上就是「卡死」。
+         *
+         * 连续 3 次全域名失败，基本可以确定当前网络到不了 TMDB，
+         * 再试只是继续浪费用户时间。直接返回 null 让上层降级
+         * （按文件名识别 / 跳过），比干等有用。
+         *
+         * 冷却 60 秒：网络恢复（比如用户开了代理）后能自动重新尝试。
          */
+        if (System.currentTimeMillis() < trippedUntil) {
+            return@withContext null
+        }
+
+        /*
+         * 主机顺序：当前选中的 → 其他候选，**跳过刚刚失败的**。
+         *
+         * ## 为什么要跳过刚失败的（真机实测）
+         *
+         * 本机网络下 `api.themoviedb.org` 完全不通（连 ping 都没响应），
+         * 而 `api.tmdb.org` 正常（curl 0.8 秒拿到 401，说明链路通）。
+         *
+         * 但早先 `activeHost` 只在**成功**时更新 —— 不通的域名没有任何
+         * 记忆，于是每个目录都要重新试它一次、吃满连接超时。
+         * 19 个目录就是白等一两分钟，表现成「卡在 15/19、识别 0 部」。
+         *
+         * 记下「这个 host 刚刚失败」，冷却期内直接跳过它。
+         */
+        val now = System.currentTimeMillis()
         val current = activeHost
-        val order = if (current != null) {
+        val ordered = if (current != null) {
             listOf(current) + candidateHosts.filter { it != current }
         } else {
             candidateHosts
+        }
+        val order = ordered.filter { host ->
+            val until = synchronized(breakerLock) { hostDownUntil[host] } ?: 0L
+            now >= until
+        }.ifEmpty {
+            /* 全都在冷却里 → 还是试一遍，别把用户彻底卡死 */
+            ordered
         }
 
         for (host in order) {
@@ -190,6 +226,8 @@ class TmdbClient(
 
                     if (resp.isSuccessful) {
                         activeHost = host
+                        /* 成功了 → 清掉失败计数，历史抖动不该累积成误熔断 */
+                        synchronized(breakerLock) { consecutiveFailures = 0 }
                         return@withContext onBody(body)
                     }
 
@@ -209,14 +247,52 @@ class TmdbClient(
                 throw e
             } catch (e: Exception) {
                 /*
-                 * 网络层失败（DNS / 超时 / 连接重置）→ 换下一个域名。
+                 * 网络层失败（DNS / 超时 / 连接重置）→ 记下这个域名暂时不通，
+                 * 然后换下一个。
                  */
                 android.util.Log.w("Scrape", "TMDB $host 不可达：${e.message}")
+                synchronized(breakerLock) {
+                    hostDownUntil[host] = System.currentTimeMillis() + HOST_DOWN_COOLDOWN_MS
+                }
             }
         }
 
+        /*
+         * 所有域名都失败 → 记一次，连续够多次就熔断。
+         *
+         * 用 synchronized 是因为扫描是多协程并发的，
+         * 计数不能丢（丢了熔断就不生效，又变成逐个等超时）。
+         */
+        synchronized(breakerLock) {
+            consecutiveFailures++
+            if (consecutiveFailures >= BREAKER_THRESHOLD) {
+                trippedUntil = System.currentTimeMillis() + BREAKER_COOLDOWN_MS
+                consecutiveFailures = 0
+                android.util.Log.w(
+                    "Scrape",
+                    "TMDB 连续 $BREAKER_THRESHOLD 次全部域名失败，熔断 ${BREAKER_COOLDOWN_MS / 1000} 秒",
+                )
+            }
+        }
         null
     }
+
+    /** 熔断状态：连续失败次数与冷却截止时刻。 */
+    private var consecutiveFailures = 0
+    private var trippedUntil = 0L
+
+    /**
+     * 单个 host 的「暂时别用」截止时刻。
+     *
+     * 和整轮熔断不同：熔断是「全都到不了」的兜底；
+     * 这里是「这个域名不通、那个域名还行」的精细跳过。
+     * 真机就是这种情况 —— themoviedb.org 不通，tmdb.org 正常。
+     */
+    private val hostDownUntil = HashMap<String, Long>()
+    private val breakerLock = Any()
+
+    /** 本轮是否处于熔断中（供上层决定要不要跳过识别）。 */
+    fun isTmdbUnreachable(): Boolean = System.currentTimeMillis() < trippedUntil
 
     // ============================================================ 数据模型
 
@@ -1036,6 +1112,31 @@ class TmdbClient(
             "api.themoviedb.org",
         )
 
+        /**
+         * 连续几次「全部域名都失败」后熔断。
+         *
+         * 3 次足够判定「当前网络到不了 TMDB」——单次抖动不该熔断，
+         * 但连着 3 次两个域名都不通，再试就是纯浪费用户时间。
+         */
+        private const val BREAKER_THRESHOLD = 3
+
+        /**
+         * 熔断冷却时长。
+         *
+         * 60 秒：用户中途开代理 / 换网络后，最多等一分钟就能自动恢复，
+         * 不用重启 App。太短则熔断没意义（又变成反复等超时）。
+         */
+        private const val BREAKER_COOLDOWN_MS = 60_000L
+
+        /**
+         * 单个域名失败后，多久内不再尝试它。
+         *
+         * 5 分钟：足够覆盖一轮刮削，又不会久到「网络其实已经恢复、
+         * App 还在用旧判断」。比整轮熔断的 60 秒长，因为单域名不通
+         * 通常是持续性的（DNS 污染 / 运营商拦截），不是瞬时抖动。
+         */
+        private const val HOST_DOWN_COOLDOWN_MS = 5 * 60_000L
+
         /*
          * TMDB 图片尺寸按用途分级。
          *
@@ -1070,8 +1171,23 @@ class TmdbClient(
         const val ATTRIBUTION =
             "本应用使用 TMDB 与 TMDB API，但未获 TMDB 认可、认证或批准。"
 
+        /**
+         * TMDB 用的 HTTP 客户端。
+         *
+         * ## 连接超时 6 秒（真机实测后从 10 秒收紧）
+         *
+         * 到不了 TMDB 时，每个域名都要吃满连接超时。两个域名 × 每个目录，
+         * 10 秒的代价是「19 个目录白等 3 分钟」。6 秒在正常移动网络下
+         * 建连绰绰有余（实测通的时候 1.1 秒内完成），
+         * 卡住时能少等 40%。
+         *
+         * ## 不设 callTimeout
+         *
+         * 搜索响应正常在 2 秒内；readTimeout 15 秒足够兜住慢响应，
+         * 再给 callTimeout 只会让「慢但能成」的请求被误杀。
+         */
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .build()
     }

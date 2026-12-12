@@ -319,14 +319,31 @@ class AiScrapeOrchestrator(
         while (rounds < MAX_ROUNDS) {
             rounds++
 
+            /*
+             * 每轮开始都留痕。
+             *
+             * ## 为什么（真机踩到）
+             *
+             * 之前只在整批失败时打日志。真机上 AI 卡在某一轮干等
+             * （连接 CLOSE_WAIT，OkHttp 等 readTimeout），
+             * 日志里 5 分钟一片空白 —— 完全看不出它在等模型、
+             * 在跑工具、还是已经死了。
+             */
+            log?.invoke("第 ${rounds}/${MAX_ROUNDS} 轮，等模型回复…")
+
             val completion = client.complete(
                 messages = messages,
                 maxTokens = RESPONSE_TOKENS,
             )
             val reply = completion.text.trim()
+            log?.invoke(
+                "第 ${rounds} 轮回复 ${reply.length} 字" +
+                    "（输入 ${completion.inputTokens} / 输出 ${completion.outputTokens} token）"
+            )
             if (reply.isBlank()) break
 
             val actions = parseActions(reply)
+            log?.invoke("第 ${rounds} 轮解析出 ${actions.size} 个动作")
 
             /*
              * 没有工具调用 → AI 判断完了。

@@ -499,15 +499,38 @@ class AiClient(
         private val JSON = "application/json; charset=utf-8".toMediaType()
 
         /**
-         * 超时给得比 TMDB 宽。
+         * AI 请求的超时。
          *
-         * 刮削时 AI 要读几十个目录名再判断，推理可能几十秒。
-         * TMDB 那边 10 秒够了，这里不够。
+         * ## 为什么必须有 callTimeout（真机 bug 2026-12-12）
+         *
+         * 真机实测：AI 刮削卡了 5 分钟，8 批一批都没完成，
+         * 连「第 N 批失败」都没打 —— 因为**根本没抛异常，就是在干等**。
+         *
+         * 抓 /proc/<pid>/net/tcp 看到多个连接处于 CLOSE_WAIT
+         * （st=08）、tx_queue 有积压 —— 对端已关闭连接，
+         * 但 OkHttp 不会主动发现，只能等 readTimeout。
+         *
+         * 而 readTimeout 是 180 秒，8 批 × 6 轮 × 180 秒 = 最坏几小时。
+         * 用户看到的就是「卡住不动」。
+         *
+         * ## 现在的取值
+         *
+         * · connectTimeout 20s —— 建连
+         * · readTimeout 60s —— 单次读；DeepSeek 实测 3.5 秒返回，
+         *   60 秒对推理型模型也够（思考型可能 20~40 秒）
+         * · writeTimeout 30s —— 请求体不大
+         * · **callTimeout 90s** —— 整个请求的硬上限。
+         *   这是关键：无论卡在哪个环节，90 秒必然结束，
+         *   失败会被 converse 的 catch 捕获并记录「第 N 批失败」。
+         *
+         * 宁可一批失败让其他批继续，也不要整体卡死几小时。
          */
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(180, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(90, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .build()
     }
 }

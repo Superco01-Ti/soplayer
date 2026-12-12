@@ -422,6 +422,69 @@
       });
     }
 
+    /*
+     * 刮削面板的「取消」与遮罩：关掉面板回到常态。
+     *
+     * ## 真机 bug（Master 报「取消点不动」）
+     *
+     * 设计稿里这两个都是纯链接：
+     *   <a class="scrape-mask" href="home.html?state=idle">
+     *   <a class="btn-sub" href="home.html?state=idle">取消</a>
+     * 靠导航关闭面板 —— 那是可点原型的做法。真机上：
+     *   · 点它触发导航，但 App 的页面切换要走桥，这种 href 到不了
+     *   · 就算到了，L490 那段「后端 idle 时保护 setup 面板」的逻辑
+     *     会把刚切到的 idle 又按回去
+     * 所以两个都点了没反应。
+     *
+     * 正确做法和「开始刮削」一致：拿掉 href，自己接管点击，直接切 data-state。
+     * 面板开合是本页状态，不该产生导航（也不该进返回栈）。
+     */
+    (function () {
+      var sheet = B.q('.scrape-sheet');
+      var cancelBtn = B.q('.scrape-sheet .sheet-actions .btn-sub')
+        || (sheet && sheet.querySelector('.btn-sub'));
+      var maskEl = B.q('.scrape-mask');
+
+      function closeSheet(ev) {
+        if (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+        document.documentElement.setAttribute('data-state', 'idle');
+      }
+
+      [cancelBtn, maskEl].forEach(function (el) {
+        if (!el) return;
+        /*
+         * ## 为什么必须打 data-bridge-manual（这才是点不动的真因）
+         *
+         * bridge-core.js L293 有个 document 级 click 委托：任何 a[href]
+         * 都会被它接住并调 AndroidBridge.navigate(href)。
+         *
+         * 我在元素上挂了 capture 监听并 preventDefault —— 但那只挡浏览器
+         * 默认行为，**挡不住 bridge 的 navigate**（它在冒泡阶段照样跑）。
+         * 于是点「取消」实际发生的是「导航到 home.html?state=idle」：
+         * 页面重载，data-state 回到默认，看起来就是"没反应"。
+         *
+         * data-bridge-manual 是 bridge 自己提供的跳过开关（L299），
+         * 打了它，bridge 就不接管这个元素。这是唯一正确的解法。
+         */
+        el.setAttribute('data-bridge-manual', '');
+        el.removeAttribute('href');
+        el.style.cursor = 'pointer';
+        el.addEventListener('click', closeSheet, true);
+      });
+
+      /* 兜底：面板内任何 .btn-sub 的点击都走同一个关闭逻辑 */
+      if (sheet && !sheet.__closeBound) {
+        sheet.__closeBound = true;
+        sheet.addEventListener('click', function (ev) {
+          var t = ev.target;
+          if (t && t.closest && t.closest('.btn-sub')) closeSheet(ev);
+        });
+      }
+    })();
+
     /* TMDB 未配置提示：点遮罩 / 稍后再说 → 回常态（不进返回栈） */
     B.qa('[data-action="tmdb-alert-close"]').forEach(function (el) {
       el.addEventListener('click', function (ev) {

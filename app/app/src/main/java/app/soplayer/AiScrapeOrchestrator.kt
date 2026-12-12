@@ -78,8 +78,22 @@ class AiScrapeOrchestrator(
          */
         val candidates = collectCandidates()
         if (candidates.isEmpty()) {
+            /*
+             * 空候选要留痕，不能静默返回。
+             *
+             * ## 真机踩到（2026-12-12）
+             *
+             * 这里直接 `return Outcome(emptyList(), 0, 0)`，一行日志都不打。
+             * 用户看到「AI 刮削跑完了，零提议」，日志里干干净净 ——
+             * 完全分不清是「AI 看过觉得没必要动」还是「根本没东西给它看」。
+             *
+             * 两种情况对用户的意义完全不同：前者是正常，后者是故障。
+             */
+            log?.invoke("AI 候选为空：没有可交给 AI 的目录（索引 ${tools.driveIndex.count()} 个节点）")
             return Outcome(emptyList(), 0, 0)
         }
+
+        log?.invoke("AI 候选 ${candidates.size} 个目录，分 ${candidates.size / BATCH_SIZE + 1} 批")
 
         val batches = candidates.chunked(BATCH_SIZE)
         var rounds = 0
@@ -152,6 +166,11 @@ class AiScrapeOrchestrator(
              * Master 的原话：AI 得能提议删增改，否则永远是盲人摸象。
              */
             val bound = tools.bindingOf(node.fid)
+            /*
+             * 父目录名 —— 让 AI 看出层级。
+             * 根目录（parentFid="0"）没有对应节点，给空串。
+             */
+            val parentName = tools.driveIndex.node(node.parentFid)?.name.orEmpty()
             out.add(
                 DirSummary(
                     fid = node.fid,
@@ -160,6 +179,9 @@ class AiScrapeOrchestrator(
                     videoCount = media.size,
                     boundTitle = bound?.first ?: "",
                     boundTmdbId = bound?.second ?: 0,
+                    parentName = parentName,
+                    /* 本层视频总大小：剧集单集几百 MB，电影通常几 GB */
+                    totalBytes = media.sumOf { it.size },
                 )
             )
         }
@@ -261,6 +283,21 @@ class AiScrapeOrchestrator(
         val boundTitle: String = "",
         /** 当前已绑定的 tmdbId（0 = 没绑）。 */
         val boundTmdbId: Int = 0,
+        /**
+         * 父目录名（空 = 根目录下）。
+         *
+         * ## 为什么必须给（关键可见度）
+         *
+         * 早先 AI 只看到孤立的目录名，不知道谁挂在谁下面。
+         * 于是 `第 1 季 - 2160p WEB-DL HDR` 这种画质子目录
+         * 会被当成独立作品——它明明挂在《谷雨》下面。
+         *
+         * 给了父目录名，AI 能看出层级关系，也能理解
+         * 「这个目录是某部剧的季目录」而不是一部新片。
+         */
+        val parentName: String = "",
+        /** 本层视频总大小（字节）。判断电影/剧集的重要旁证。 */
+        val totalBytes: Long = 0,
     )
 
     /**
@@ -335,8 +372,20 @@ class AiScrapeOrchestrator(
         appendLine()
         for (d in batch) {
             appendLine("--- 目录 fid=${d.fid}")
+            /* 层级：让 AI 知道它是谁的子目录，而不是孤立的一部片 */
+            if (d.parentName.isNotBlank()) {
+                appendLine("所在位置：${d.parentName} / ${d.name}")
+            }
             appendLine("目录名：${d.name}")
             appendLine("视频数：${d.videoCount}")
+            /*
+             * 总大小是判断「电影还是剧集」的关键旁证：
+             * 一部电影通常 1~10 GB；剧集单集几百 MB。
+             * 配合视频数还能算平均大小。
+             */
+            if (d.totalBytes > 0) {
+                appendLine("总大小：${fmtSize(d.totalBytes)}")
+            }
             /*
              * 当前绑定状态：AI 判断「认错了没有」的唯一依据。
              * 没给这行之前，AI 只看得到名字，无法提议改/删。
@@ -353,6 +402,13 @@ class AiScrapeOrchestrator(
             appendLine()
         }
         append("现在开始。可以先用 SEARCH 查证，再输出 GROUP / REBIND / UNGROUP。")
+    }
+
+    /** 字节数 → 人类可读（给 AI 看的，不用太精确）。 */
+    private fun fmtSize(bytes: Long): String = when {
+        bytes >= 1L shl 30 -> String.format("%.1f GB", bytes / 1073741824.0)
+        bytes >= 1L shl 20 -> String.format("%.0f MB", bytes / 1048576.0)
+        else -> "${bytes / 1024} KB"
     }
 
     // ============================================================ 解析
@@ -431,8 +487,30 @@ class AiScrapeOrchestrator(
             if (r.isOk) {
                 @Suppress("UNCHECKED_CAST")
                 val list = r.data as List<Map<String, Any?>>
-                "目录 ${a.fid} 内容：\n" + list.take(30).joinToString("\n") {
-                    "  ${it["name"]}"
+                /*
+                 * 给文件名 + 大小 + 是否目录。
+                 *
+                 * ## 早先只有名字（真机缺口）
+                 *
+                 * 只列文件名时，AI 看到 `01.mp4` 无法判断
+                 * 这是正片还是花絮、是电影还是剧集的一集。
+                 * 大小能提供关键旁证：单集几百 MB vs 整部几 GB。
+                 */
+                buildString {
+                    append("目录 ").append(a.fid).append(" 内容（共 ")
+                        .append(list.size).append(" 项")
+                    if (list.size > LOOK_LIMIT) {
+                        append("，只列前 ").append(LOOK_LIMIT).append(" 项")
+                    }
+                    append("）：\n")
+                    list.take(LOOK_LIMIT).forEach { item ->
+                        append("  ")
+                        if (item["isDir"] == true) append("[目录] ")
+                        append(item["name"])
+                        val sz = (item["size"] as? Long) ?: 0L
+                        if (sz > 0) append("  ").append(fmtSize(sz))
+                        append('\n')
+                    }
                 }
             } else {
                 r.error ?: "读取失败"
@@ -461,7 +539,45 @@ class AiScrapeOrchestrator(
             if (r.isOk) {
                 @Suppress("UNCHECKED_CAST")
                 val m = r.data as Map<String, Any?>
-                "id=${a.tmdbId} 标题=${m["title"]} 年份=${m["year"]} 集数=${m["episodeCount"]}"
+                /*
+                 * 把详情里**所有**字段都给 AI。
+                 *
+                 * ## 早先只拼三个（真机缺口）
+                 *
+                 * 原代码只输出 `id / title / year / episodeCount` ——
+                 * 而 ScrapeTools 明明返回了 9 个字段（含 overview、
+                 * runtime、seasonCount、voteAverage）。
+                 *
+                 * 判断「这是剧还是综艺」「是 2026 版还是 2019 版」
+                 * 「电影还是剧集」靠标题年份根本不够，简介和时长
+                 * 才是关键证据。信息就在手里，白扔掉。
+                 */
+                buildString {
+                    append("id=").append(m["id"])
+                    append(" 标题=").append(m["title"])
+                    val orig = m["originalTitle"]?.toString().orEmpty()
+                    if (orig.isNotEmpty() && orig != m["title"]) {
+                        append("（原名 ").append(orig).append("）")
+                    }
+                    append(" 年份=").append(m["year"] ?: "未知")
+                    append(" 类型=").append(if (a.mediaType == 2) "电影" else "剧集")
+                    (m["runtime"] as? Int)?.takeIf { it > 0 }?.let {
+                        append(" 时长=").append(it).append("分钟")
+                    }
+                    (m["seasonCount"] as? Int)?.takeIf { it > 0 }?.let {
+                        append(" 季数=").append(it)
+                    }
+                    (m["episodeCount"] as? Int)?.takeIf { it > 0 }?.let {
+                        append(" 总集数=").append(it)
+                    }
+                    (m["voteAverage"] as? Double)?.takeIf { it > 0 }?.let {
+                        append(" 评分=").append(String.format("%.1f", it))
+                    }
+                    val ov = m["overview"]?.toString().orEmpty()
+                    if (ov.isNotBlank()) {
+                        append("\n简介：").append(ov.take(200))
+                    }
+                }
             } else {
                 r.error ?: "详情失败"
             }
@@ -667,6 +783,15 @@ class AiScrapeOrchestrator(
 
         /** 每批处理多少个目录。太小则轮数多，太大则上下文吃紧。 */
         private const val BATCH_SIZE = 8
+
+        /**
+         * LOOK 最多列多少项。
+         *
+         * 30 够看清一个目录的结构（剧集通常 10~40 集），
+         * 又不至于把上下文塞爆。超出的部分会明确告诉 AI
+         * 「只列了前 N 项」，它自己知道信息不完整。
+         */
+        private const val LOOK_LIMIT = 40
 
         /** 最多处理多少个目录（防止一次跑几千个把额度打光）。 */
         private const val MAX_DIRS = 120

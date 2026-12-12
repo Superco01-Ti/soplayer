@@ -139,6 +139,21 @@ class MainActivity : ComponentActivity() {
         /* 系统「用其他应用打开」：把 URI 记下来，由 AppRoot 构造播放会话 */
         handleExternalView(intent)
 
+        /*
+         * 通知权限（Android 13+）。
+         *
+         * ## 为什么要在这里主动要
+         *
+         * 播放时用前台服务挂媒体通知，系统岛 / 锁屏的控制入口就是那个通知。
+         * Android 13 起通知是运行时权限：不授予时服务仍能跑（前台态成立），
+         * 但用户完全看不到通知 —— 也就没有任何后台控制入口，
+         * 表现就是「说好的岛没出来」，而且不报任何错。
+         *
+         * 启动时问一次（用户拒绝后再问系统不会弹，属正常行为），
+         * 不阻断任何功能，也不写在播放路径里打断起播。
+         */
+        requestNotificationPermissionIfNeeded()
+
         enableEdgeToEdge()
         // 主题是长期偏好，启动时读一次
         AppTheme.load(this)
@@ -216,9 +231,40 @@ class MainActivity : ComponentActivity() {
         viewModel.requestExternalPlay(uri.toString(), name)
     }
 
+    /**
+     * Android 13+ 的通知权限。
+     *
+     * ## 不申请会怎样
+     *
+     * 播放时前台服务照常运行、`startForeground` 也不报错，
+     * 但通知不显示 —— 系统岛、锁屏、通知栏全都看不到，
+     * 用户眼里就是「后台控制没做出来」。这类失败不抛异常，
+     * 所以必须主动申请，不能等它自己好。
+     *
+     * 拒绝也不影响播放；下次启动会再问一次（系统在用户选择
+     * 「不再询问」后不再弹窗，属平台行为）。
+     */
+    private fun requestNotificationPermissionIfNeeded() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU) return
+        val granted = checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (granted) return
+        runCatching {
+            requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                REQ_NOTIFICATION,
+            )
+        }.onFailure { e ->
+            android.util.Log.w("MainActivity", "申请通知权限失败：${e.message}")
+        }
+    }
+
     companion object {
         const val EXTRA_KEYWORD = "keyword"
         const val EXTRA_PLAY_FID = "playFid"
+
+        /** 通知权限的请求码。 */
+        private const val REQ_NOTIFICATION = 1001
     }
 }
 

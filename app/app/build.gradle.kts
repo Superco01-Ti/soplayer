@@ -35,8 +35,8 @@ android {
         applicationId = "app.soplayer"
         minSdk = 26
         targetSdk = 36
-        versionCode = 44
-        versionName = "0.2.42"
+        versionCode = 45
+        versionName = "0.2.43"
 
         /*
          * 只打真机架构。
@@ -154,6 +154,20 @@ dependencies {
      */
     implementation("androidx.media3:media3-datasource:1.5.1")
     implementation("androidx.media3:media3-common:1.5.1")
+
+    /*
+     * MediaSessionCompat + MediaStyle 通知。
+     *
+     * ## 为什么用 media 而不是 media3-session
+     *
+     * media3-session 要求把播放器实现成 `Player` 接口，
+     * 而播放器是 LibVLC（不是 ExoPlayer），要包一整层适配。
+     *
+     * 这里只需要「媒体会话 + 媒体通知」，compat 库正好够：
+     * 它不要求 Player 抽象，且被国产 OS 的岛统一识别
+     * （小米官方文档：已接入媒体通知的应用自动上超级岛）。
+     */
+    implementation("androidx.media:media:1.7.0")
 
     // 播放底座：自编译的 LibVLC（LGPL-2.1，可闭源商用，需保留声明）
     //

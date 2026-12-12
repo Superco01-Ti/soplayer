@@ -10,6 +10,23 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!--
+        播放期间的前台服务：媒体通知要它常驻，系统岛与锁屏控制也读它。
+
+        Android 14（API 34）起，前台服务必须声明具体类型并申请对应权限，
+        否则 startForeground 会直接抛异常。这里是纯播放场景，
+        用 mediaPlayback 类型。
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+
+    <!--
+        Android 13（API 33）起通知是运行时权限。
+        没授予时服务仍能跑（前台态成立），但用户看不到通知与岛 ——
+        所以播放页会主动请求一次。
+    -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!--
         本机音视频：Android 13+ 按类型拆分的媒体权限，
         更早版本统一用 READ_EXTERNAL_STORAGE（maxSdkVersion 限定，33+ 不再申请）。
     -->
@@ -97,6 +114,19 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!--
+            播放期间的前台服务：持有媒体会话与媒体通知。
+
+            foregroundServiceType 必须是 mediaPlayback，
+            且与上面的 FOREGROUND_SERVICE_MEDIA_PLAYBACK 权限配对，
+            否则 Android 14+ 启动即崩。
+            exported=false：只由本 App 启动，不接受外部拉起。
+        -->
+        <service
+            android:name=".PlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
 </application>
 
 </manifest>

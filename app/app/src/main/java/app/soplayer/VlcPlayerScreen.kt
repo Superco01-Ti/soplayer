@@ -138,6 +138,37 @@ fun VlcPlayerScreen(
     val context = LocalContext.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
+    /*
+     * 播放期间拉起前台服务。
+     *
+     * ## 为什么在这里而不是 MainActivity
+     *
+     * 服务的生命周期就该跟播放页走：进页面开始、离开页面结束。
+     * 放在 Activity 里要另外判断「当前是不是播放页」，
+     * 多一处需要同步的状态就多一处会漏的地方。
+     *
+     * 前台服务带来的两件事：
+     *   · 媒体通知（系统岛 / 锁屏 / 通知栏都读它）
+     *   · 进程前台优先级 —— 按 Home 退后台后播放器不被优先回收
+     */
+    DisposableEffect(Unit) {
+        PlaybackService.start(context)
+        onDispose { PlaybackService.stop(context) }
+    }
+
+    /*
+     * 标题跟随片名变化。
+     *
+     * 换集时播放器会重建（mediaUrl 是 effect key），attach 已经带上新
+     * displayName；但若只是同名换源（url 变、标题不变）或标题晚到，
+     * 会话里的文案需要单独对齐一次，否则通知会显示上一集的名称。
+     */
+    LaunchedEffect(displayName) {
+        if (displayName.isNotBlank()) {
+            PlaybackBridge.updateMeta(title = displayName, subtitle = session.resolution)
+        }
+    }
+
     var player by remember { mutableStateOf<MediaPlayer?>(null) }
     var videoLayout by remember { mutableStateOf<org.videolan.libvlc.util.VLCVideoLayout?>(null) }
 
@@ -1261,11 +1292,45 @@ fun VlcPlayerScreen(
         val mp = MediaPlayer(libVlc)
         player = mp
 
+        /*
+         * 接上后台控制桥。
+         *
+         * 系统岛 / 通知上的播放暂停按钮走 PendingIntent → PlaybackService
+         * → PlaybackBridge → 这里的 controller，最终落到真正的 VLC 播放器。
+         *
+         * VLC 的调用必须在它自己的线程上，controller 回调来自
+         * 服务的主线程 handler —— 同一个主线程，但仍统一 post 一遍，
+         * 免得将来桥的调用方换成别的线程时踩线程问题。
+         */
+        PlaybackBridge.attach(
+            controller = object : PlaybackBridge.Controller {
+                override fun play() {
+                    mainHandler.post { runCatching { mp.play() } }
+                }
+
+                override fun pause() {
+                    mainHandler.post { runCatching { mp.pause() } }
+                }
+
+                override fun seekTo(ms: Long) {
+                    mainHandler.post { runCatching { mp.setTime(ms, true) } }
+                }
+            },
+            title = displayName,
+            subtitle = session.resolution,
+        )
+
         mp.setEventListener { event ->
             when (event.type) {
-                MediaPlayer.Event.Playing -> mainHandler.post { isPlaying = true }
+                MediaPlayer.Event.Playing -> mainHandler.post {
+                    isPlaying = true
+                    PlaybackBridge.update(isPlaying = true)
+                }
                 MediaPlayer.Event.Paused,
-                MediaPlayer.Event.Stopped -> mainHandler.post { isPlaying = false }
+                MediaPlayer.Event.Stopped -> mainHandler.post {
+                    isPlaying = false
+                    PlaybackBridge.update(isPlaying = false)
+                }
 
                 MediaPlayer.Event.EndReached -> mainHandler.post {
                     isPlaying = false
@@ -1290,10 +1355,13 @@ fun VlcPlayerScreen(
 
                 MediaPlayer.Event.TimeChanged -> mainHandler.post {
                     positionMs = event.timeChanged
+                    /* 进度同步给后台会话：锁屏/岛展开时的进度条读它 */
+                    PlaybackBridge.update(positionMs = event.timeChanged)
                 }
 
                 MediaPlayer.Event.LengthChanged -> mainHandler.post {
                     durationMs = event.lengthChanged
+                    PlaybackBridge.update(durationMs = event.lengthChanged)
                     /*
                      * 这里不再问 VLC 要字幕轨。
                      *
@@ -1478,6 +1546,8 @@ fun VlcPlayerScreen(
             runCatching { mp.stop() }
             runCatching { mp.release() }
             player = null
+            /* 断开后台控制桥：服务据此收通知、结束前台态 */
+            PlaybackBridge.detach()
         }
     }
 

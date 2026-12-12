@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    媒体通知的小图标。
+
+    通知小图标必须是**单色剪影**：系统会把它的 alpha 通道染色，
+    彩色图会被压成一团灰块。所以这里只用一条白色路径、没有渐变。
+
+    形态取「播放三角 + 外框」：小尺寸下比纯三角形更容易辨认，
+    也和 App 的播放语义一致。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4,4h16a2,2 0 0 1 2,2v12a2,2 0 0 1 -2,2h-16a2,2 0 0 1 -2,-2v-12a2,2 0 0 1 2,-2zM4,6v12h16v-12h-16z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10,8.5v7l6,-3.5z" />
+</vector>

@@ -132,6 +132,24 @@
     color: #fff;
   }
 
+  /* ---------- 操作小提示（搜索框下方，轮换） ----------
+     长按等隐藏交互没人告诉就永远没人发现。
+     放在入口页一行小字，不弹窗、不打断，靠轮换反复露面。 */
+  .home-tip {
+    display: flex; align-items: center; gap: 6px;
+    width: 100%; max-width: 420px;
+    margin-top: var(--sp-3);
+    padding: 0 6px;
+    color: var(--text-dim); font-size: 12px; line-height: 1.4;
+    min-height: 18px;
+  }
+  .home-tip .tip-ico { flex: 0 0 auto; display: inline-flex; }
+  .home-tip .tip-text {
+    flex: 1; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    transition: opacity var(--dur-base) var(--ease);
+  }
+
 </style>
 </head>
 <body>
@@ -166,6 +184,14 @@
         </svg>
       </span>
     </a>
+
+    <!-- 操作小提示（轮换）：隐藏交互靠它被人发现 -->
+    <div class="home-tip" data-slot="home-tip" aria-live="polite">
+      <span class="tip-ico" aria-hidden="true">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.4 1 2.3h6c0-.9.4-1.8 1-2.3A7 7 0 0 0 12 2z"/></svg>
+      </span>
+      <span class="tip-text">长按海报可以打开操作菜单</span>
+    </div>
 
   </div>
 

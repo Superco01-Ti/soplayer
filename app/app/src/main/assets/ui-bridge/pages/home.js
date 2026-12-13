@@ -938,7 +938,12 @@
       if (grid) {
         if (list && list.length) {
           grid.innerHTML = '';
-          list.forEach(function (w) { grid.appendChild(B.posterCard(w, 'gcard')); });
+          list.forEach(function (w) {
+            var card = B.posterCard(w, 'gcard');
+            /* 长按 → 操作菜单（与主页横轨一致，补齐海报墙） */
+            bindWorkLongPress(card, w);
+            grid.appendChild(card);
+          });
         } else {
           B.emptyState(grid, '\u8fd9\u4e2a\u5206\u7c7b\u4e0b\u8fd8\u6ca1\u6709\u5185\u5bb9\n\u53bb\u300c\u7f51\u76d8\u300d\u91cc\u522e\u524a\u4e00\u6b21\u8bd5\u8bd5');
         }

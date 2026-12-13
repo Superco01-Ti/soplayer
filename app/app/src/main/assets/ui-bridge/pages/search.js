@@ -4,9 +4,12 @@
 
   var page = B.page();
 
-  /* index.html（搜索首页）不再有「继续观看」回访卡，无需填充，直接收尾 */
+  /* index.html（搜索首页）不再有「继续观看」回访卡 ——
+     但搜索框下方的操作小提示轮换在这一页（入口页最常停留，
+     隐藏交互靠它被人发现）。启动后收尾，不走搜索页逻辑。 */
   if (page === 'index.html') {
     B.cleanFakes();
+    startHomeTipRotate();
     return;
   }
 
@@ -21,6 +24,39 @@
   var clearBtn = B.q('.clear-btn', field);
   var realInput = B.q('.search-real-input', field);
   var histKey = 'so_search_hist';
+
+  /*
+   * 搜索框下方的操作小提示轮换（有 logo 的搜索主页 index.html）。
+   *
+   * ## 为什么需要
+   *
+   * 长按等隐藏交互如果没人告诉，用户永远发现不了。
+   * 入口页是用户最常停留的地方，放一行轮换 tips
+   * 是成本最低的发现方式（不弹窗、不打断操作）。
+   */
+  var HOME_TIPS = [
+    '长按海报可以打开操作菜单',
+    '长按网盘里的文件可以重命名',
+    '在网盘里长按，可以把文件改个好记的名字',
+    '播放时按住画面可以临时加速',
+    '点「刮削」让系统自动认片、补海报'
+  ];
+  function startHomeTipRotate() {
+    var host = B.q('[data-slot="home-tip"]');
+    if (!host) return;
+    var txt = B.q('.tip-text', host);
+    if (!txt || txt.dataset.bound) return;
+    txt.dataset.bound = '1';
+    var idx = 0;
+    setInterval(function () {
+      idx = (idx + 1) % HOME_TIPS.length;
+      txt.style.opacity = '0';
+      setTimeout(function () {
+        txt.textContent = HOME_TIPS[idx];
+        txt.style.opacity = '1';
+      }, 220);
+    }, 4000);
+  }
 
   /*
    * 搜索源：drive（网盘源，kuakeku 分享链接）/ online（在线源，荐片直链）。

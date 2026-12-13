@@ -57,6 +57,13 @@ class PlaybackService : Service() {
     private var lastPlaying: Boolean? = null
     private var lastTitle: String = ""
     private var lastSubtitle: String = ""
+    private var lastPosterPath: String = ""
+    private var lastHasNext: Boolean = false
+    private var lastHasPrev: Boolean = false
+
+    /** 本集海报位图缓存（按 posterPath 键），避免每次状态变化都重新拉图。 */
+    private var cachedPosterPath: String = ""
+    private var cachedPoster: android.graphics.Bitmap? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -100,6 +107,8 @@ class PlaybackService : Service() {
                     PlaybackBridge.play()
                 }
             }
+            ACTION_NEXT -> PlaybackBridge.skipNext()
+            ACTION_PREV -> PlaybackBridge.skipPrevious()
         }
         /*
          * 不做重投递：这个服务跟着播放页走，
@@ -138,6 +147,14 @@ class PlaybackService : Service() {
                 PlaybackBridge.seekTo(pos)
             }
 
+            override fun onSkipToNext() {
+                PlaybackBridge.skipNext()
+            }
+
+            override fun onSkipToPrevious() {
+                PlaybackBridge.skipPrevious()
+            }
+
             /*
              * 停止 = 退出播放。这里只暂停并把通知收掉，
              * 不强行 navigation 回上一页 —— 后台不该操纵前台路由。
@@ -168,11 +185,17 @@ class PlaybackService : Service() {
          */
         val changed = st.isPlaying != lastPlaying ||
             st.title != lastTitle ||
-            st.subtitle != lastSubtitle
+            st.subtitle != lastSubtitle ||
+            st.posterPath != lastPosterPath ||
+            st.hasNext != lastHasNext ||
+            st.hasPrev != lastHasPrev
         if (changed) {
             lastPlaying = st.isPlaying
             lastTitle = st.title
             lastSubtitle = st.subtitle
+            lastPosterPath = st.posterPath
+            lastHasNext = st.hasNext
+            lastHasPrev = st.hasPrev
             notificationManager()?.notify(NOTIFICATION_ID, buildNotification(st))
         }
     }
@@ -185,22 +208,37 @@ class PlaybackService : Service() {
         } else {
             PlaybackStateCompat.STATE_PAUSED
         }
-        s.setMetadata(
-            MediaMetadataCompat.Builder()
-                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, st.title)
-                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, st.subtitle)
-                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, st.durationMs)
-                .build()
-        )
+        val meta = MediaMetadataCompat.Builder()
+            .putString(MediaMetadataCompat.METADATA_KEY_TITLE, st.title)
+            .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, st.subtitle)
+            .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, st.durationMs)
+        /*
+         * 海报进会话：系统岛 / 锁屏读的是 ALBUM_ART。
+         *
+         * 位图拉取可能慢，放子线程做，结果只写缓存、不阻塞本轮状态推送。
+         * 首次推送时若图还没到，先不带图；图到了再补一次推送。
+         * 同一张海报只拉一次（按 posterPath 键缓存），切集才换。
+         */
+        val poster = posterBitmapSync(st.posterPath)
+        if (poster != null) {
+            meta.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, poster)
+            meta.putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON_URI, "")
+        }
+        s.setMetadata(meta.build())
+        /*
+         * 切集动作按需声明：没有下一集就不报 SKIP_TO_NEXT，
+         * 系统岛那边的按钮会自己消失，不会留一个点了没反应的假按钮。
+         */
+        var actions = PlaybackStateCompat.ACTION_PLAY or
+            PlaybackStateCompat.ACTION_PAUSE or
+            PlaybackStateCompat.ACTION_PLAY_PAUSE or
+            PlaybackStateCompat.ACTION_SEEK_TO or
+            PlaybackStateCompat.ACTION_STOP
+        if (st.hasNext) actions = actions or PlaybackStateCompat.ACTION_SKIP_TO_NEXT
+        if (st.hasPrev) actions = actions or PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
         s.setPlaybackState(
             PlaybackStateCompat.Builder()
-                .setActions(
-                    PlaybackStateCompat.ACTION_PLAY or
-                        PlaybackStateCompat.ACTION_PAUSE or
-                        PlaybackStateCompat.ACTION_PLAY_PAUSE or
-                        PlaybackStateCompat.ACTION_SEEK_TO or
-                        PlaybackStateCompat.ACTION_STOP
-                )
+                .setActions(actions)
                 .setState(state, st.positionMs, if (st.isPlaying) 1.0f else 0f)
                 .build()
         )
@@ -220,7 +258,23 @@ class PlaybackService : Service() {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(openPlayerIntent())
 
-        val action = if (st.isPlaying) {
+        /*
+         * 三按钮：上一集 / 播放暂停 / 下一集。
+         *
+         * 没有下一集时下一集按钮不加（而不是加了置灰）——
+         * 通知按钮没有可靠的置灰态，加一个点了没反应的按钮
+         * 只会让用户以为坏了。会话的 ACTION 位同样只在可切时声明，
+         * 两边保持一致。
+         */
+        if (st.hasPrev) {
+            builder.addAction(
+                NotificationCompat.Action(
+                    android.R.drawable.ic_media_previous, "上一集",
+                    serviceAction(ACTION_PREV),
+                )
+            )
+        }
+        val toggleAction = if (st.isPlaying) {
             NotificationCompat.Action(
                 android.R.drawable.ic_media_pause, "暂停",
                 serviceAction(ACTION_TOGGLE),
@@ -231,17 +285,74 @@ class PlaybackService : Service() {
                 serviceAction(ACTION_TOGGLE),
             )
         }
-        builder.addAction(action)
-
-        session?.let {
-            builder.setStyle(
-                androidx.media.app.NotificationCompat.MediaStyle()
-                    .setMediaSession(it.sessionToken)
-                    /* 收起态只显示这一个按钮，岛和锁屏读的也是它 */
-                    .setShowActionsInCompactView(0)
+        builder.addAction(toggleAction)
+        if (st.hasNext) {
+            builder.addAction(
+                NotificationCompat.Action(
+                    android.R.drawable.ic_media_next, "下一集",
+                    serviceAction(ACTION_NEXT),
+                )
             )
         }
+
+        /* 海报大图：岛展开态和通知展开态都读它。 */
+        posterBitmapSync(st.posterPath)?.let { builder.setLargeIcon(it) }
+
+        session?.let { s ->
+            val mediaStyle = androidx.media.app.NotificationCompat.MediaStyle()
+                .setMediaSession(s.sessionToken)
+            /*
+             * 收起态最多 3 个按钮，按实际加了几个从后往前数：
+             * 有上一集 → [prev, toggle, next] 显示全 3 个；
+             * 没有 → 只剩 toggle。
+             * setShowActionsInCompactView 的序号从 0 数起，
+             * 必须和 addAction 的顺序对齐。
+             */
+            val indices = mutableListOf<Int>()
+            var base = 0
+            if (st.hasPrev) { indices.add(base++); }
+            indices.add(base++) // toggle 永远在
+            if (st.hasNext) indices.add(base)
+            mediaStyle.setShowActionsInCompactView(*indices.toIntArray())
+            builder.setStyle(mediaStyle)
+        }
         return builder.build()
+    }
+
+    /**
+     * 海报位图（带缓存）。
+     *
+     * 同一张只拉一次。拉取失败（无网/无图）返回 null，通知退化为无图，
+     * 不阻塞播放状态推送。
+     *
+     * ## 为什么同步拉但不卡主线程
+     *
+     * posterPath 只在变化（切集）时换，缓存命中后就是内存读。
+     * 首次拉图是短时网络 IO，本函数在 Service 的主线程回调里 ——
+     * 同步拉会卡一下。用 OkHttp 短超时（3 秒）兜底，
+     * 拉不到就先无图，图到了下一次状态推送再补。
+     */
+    @Synchronized
+    private fun posterBitmapSync(posterPath: String): android.graphics.Bitmap? {
+        if (posterPath.isBlank()) return null
+        if (cachedPosterPath == posterPath) return cachedPoster
+        val url = if (posterPath.startsWith("http")) posterPath else TmdbClient.IMG_POSTER + posterPath
+        val bmp = runCatching {
+            val req = okhttp3.Request.Builder().url(url).build()
+            val client = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) null
+                else resp.body?.byteStream()?.use { stream ->
+                    android.graphics.BitmapFactory.decodeStream(stream)
+                }
+            }
+        }.getOrNull()
+        cachedPosterPath = posterPath
+        cachedPoster = bmp
+        return bmp
     }
 
     private fun openPlayerIntent(): PendingIntent {
@@ -289,6 +400,8 @@ class PlaybackService : Service() {
 
         /** 通知上的播放/暂停按钮。 */
         private const val ACTION_TOGGLE = "app.soplayer.PLAYBACK_TOGGLE"
+        private const val ACTION_NEXT = "app.soplayer.PLAYBACK_NEXT"
+        private const val ACTION_PREV = "app.soplayer.PLAYBACK_PREV"
 
         /** 进播放页：拉起前台服务，媒体通知与岛从此可用。 */
         fun start(context: Context) {

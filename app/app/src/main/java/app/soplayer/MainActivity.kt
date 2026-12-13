@@ -202,6 +202,28 @@ class MainActivity : ComponentActivity() {
         }
         /* 已在运行时又被「打开方式」唤起 */
         handleExternalView(intent)
+        /* 更新通知点进来：已在前台，直接拉起安装 */
+        handleUpdateInstallIntent(intent)
+    }
+
+    /**
+     * 更新下载完成的通知点进来时拉起安装器。
+     *
+     * ## 为什么在这里
+     *
+     * 后台下载完不自动弹安装（平台也限制后台拉 Activity），
+     * 所以完成态只挂在系统通知上：点通知 → 进 App → 到这里
+     * 才真正执行 installApk。用户切回前台没点通知时，
+     * 下次点通知或手动检查更新仍能装（APK 还在 cacheDir/updates）。
+     */
+    private fun handleUpdateInstallIntent(intent: Intent?) {
+        if (intent?.action != UpdateDownloader.ACTION_INSTALL) return
+        val path = intent.getStringExtra(UpdateDownloader.EXTRA_APK_PATH).orEmpty()
+        if (path.isBlank()) return
+        runCatching { WebSupport.installApkStatic(this, path) }
+            .onFailure { e ->
+                android.util.Log.w("MainActivity", "拉起安装失败：${e.message}")
+            }
     }
 
     /**
@@ -362,6 +384,41 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
     }
 
     val scope = rememberCoroutineScope()
+
+    /*
+     * 启动自动检测更新。
+     *
+     * ## 流程
+     *
+     * App 启动后延迟 1.2 秒查一次（不挡首帧）。有新版且未忽略过该版本时，
+     * 把结果推给当前页面（更新面板走既有 __onUpdateCheck 通道，
+     * 和手动检查同一套 UI）。
+     *
+     * 点「忽略」记版本号（UpdatePrefs.ignoredVersion），
+     * 装上该版本后 shouldAutoPrompt 自然失效（current==latest）；
+     * 手动检查更新不受忽略影响。
+     *
+     * 推送函数由 WebUiHost 的 onUpdateCheckReady 回填（见 WebUiHost 参数），
+     * WebView 还没创建时它为空，本次跳过，下次启动再判。
+     */
+    var pushUpdateCheck by remember { mutableStateOf<((String) -> Unit)?>(null) }
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(1200)
+        val json = withContext(kotlinx.coroutines.Dispatchers.IO) {
+            webSupport.checkUpdate()
+        }
+        val d = runCatching { org.json.JSONObject(json) }.getOrNull() ?: return@LaunchedEffect
+        if (!d.optBoolean("ok") || !d.optBoolean("hasUpdate")) return@LaunchedEffect
+        val latest = d.optString("latest")
+        val current = d.optString("current")
+        if (latest.isBlank() || d.optString("apkUrl").isBlank()) return@LaunchedEffect
+        val prefs = UpdatePrefs(context)
+        if (!prefs.shouldAutoPrompt(latest, current)) {
+            android.util.Log.i("UpdateCheck", "自动检测：$latest 已被忽略，本次不弹")
+            return@LaunchedEffect
+        }
+        pushUpdateCheck?.invoke(json)
+    }
     /*
      * 资源检测代次：关开关/新搜索时递增，正在跑的循环据此停下。
      * 放 AppRoot 内（WebUiHost 调用同在这里），协程捕获的是 .intValue 快照。
@@ -1008,6 +1065,22 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     displayName = current.title,
                     onBack = { viewModel.onBackPressed() },
                     api = quark,
+                    /*
+                     * 海报路径：fid → 绑定（目录级优先，文件级兜底）→ tmdbId → 元信息。
+                     *
+                     * 播放页不持有 ScrapeStore/MediaLibrary，由这里注入。
+                     * 元信息可能还没缓存（刚刮完还没拉详情）—— meta() 返回 null
+                     * 时给空串，通知退化为无图，不报错。
+                     */
+                    posterPathOf = { fid ->
+                        runCatching {
+                            val scrape = viewModel.scrape
+                            val tmdbId = scrape.store.loadFile(fid)?.tmdbId
+                                ?: scrape.store.loadSeries(fid)?.tmdbId
+                                ?: 0
+                            if (tmdbId <= 0) "" else scrape.library.meta(tmdbId)?.posterPath.orEmpty()
+                        }.getOrDefault("")
+                    },
                     listDir = { fid ->
                         if (current.session.sourceId == SourceRegistry.QUARK_ID) {
                             quark.siblingsOf(store.cookie, fid)
@@ -1612,34 +1685,36 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                             )
                         }
                     },
+                    /*
+                     * 更新下载：走后台服务，App 切后台仍继续。
+                     *
+                     * ## 为什么不用 updateTo 一条龙
+                     *
+                     * updateTo 是「下载完直接 installApk」——
+                     * 后台时拉安装器会被系统拦，且用户没机会决定何时装。
+                     * 新的要求是：后台下载、完成不自动弹、
+                     * 点通知或回前台才装。所以这里只启动服务，
+                     * 进度由服务自己的通知显示，页面侧的
+                     * __onUpdateProgress 保留（前台时还能看到行内进度）。
+                     */
                     onUpdateDownloadRequest = { url, onProgress, onResult ->
-                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                            webSupport.updateTo(
-                                apkUrl = url,
-                                onProgress = { done, total ->
-                                    onProgress(
-                                        org.json.JSONObject()
-                                            .put("done", done)
-                                            .put("total", total)
-                                            .toString(),
-                                    )
-                                },
-                            ).onSuccess {
-                                onResult(org.json.JSONObject().put("ok", true).toString())
-                            }.onFailure { e ->
-                                onResult(
-                                    org.json.JSONObject()
-                                        .put("ok", false)
-                                        .put("error", e.message ?: "下载失败")
-                                        .toString(),
-                                )
-                            }
-                        }
+                        val version = runCatching {
+                            url.substringAfterLast("/v", "").substringBefore("/")
+                        }.getOrDefault("")
+                        UpdateDownloader.start(context, url, version)
+                        onResult(org.json.JSONObject().put("ok", true).put("background", true).toString())
                     },
                     onCheckUpdateRequest = { deliver ->
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                             deliver(webSupport.checkUpdate())
                         }
+                    },
+                    onIgnoreUpdateRequest = { version ->
+                        UpdatePrefs(context).ignoredVersion = version
+                    },
+                    /* 启动自动检测的推送函数回填（见上面 LaunchedEffect） */
+                    onUpdateCheckReady = { pushFn ->
+                        pushUpdateCheck = pushFn
                     },
                     onThumbnailRequest = { fid, deliver ->
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {

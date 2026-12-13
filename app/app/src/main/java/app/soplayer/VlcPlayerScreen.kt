@@ -127,6 +127,17 @@ fun VlcPlayerScreen(
      * 默认空实现，方便单独预览播放页时不必接这个回调。
      */
     onPickEpisode: (fid: String, name: String) -> Unit = { _, _ -> },
+    /**
+     * 取当前集的海报相对路径（TMDB poster_path）。
+     *
+     * ## 为什么注入而不是播放器自己查
+     *
+     * 海报在 MediaLibrary 的元信息缓存里（tmdbId → posterPath），
+     * 播放页不持有 ScrapeStore/MediaLibrary。
+     * 由调用方按 fid 查绑定再查元信息后注入，播放页只负责把路径
+     * 交给后台桥渲染通知/灵动岛。查不到返回空串，通知退化为无图。
+     */
+    posterPathOf: (fid: String) -> String = { "" },
     /** 夸克 API 实例，用于加载播放列表（列同目录）。 */
     api: QuarkApi = QuarkApi(),
     /**
@@ -166,6 +177,26 @@ fun VlcPlayerScreen(
     LaunchedEffect(displayName) {
         if (displayName.isNotBlank()) {
             PlaybackBridge.updateMeta(title = displayName, subtitle = session.resolution)
+        }
+    }
+
+    /*
+     * 海报与切集可用性跟随集变化。
+     *
+     * 海报和列表都是异步的（元信息缓存 / 列目录），刚进播放页时
+     * 可能还没到。各自独立对齐到桥：列表到了补 hasNext/hasPrev，
+     * 海报路径变了补 posterPath。任一不到都不阻塞另外两个。
+     * （playlist 变量在下面声明区，这里用 LaunchedEffect(session.mediaUrl)
+     *  等它可用后在列表加载完成的 effect 里同步，见下方 playlist 加载段。）
+     */
+    LaunchedEffect(session.fid) {
+        val poster = runCatching { posterPathOf(session.fid) }.getOrDefault("")
+        if (poster.isNotBlank() || PlaybackBridge.state.posterPath.isNotBlank()) {
+            PlaybackBridge.updateMeta(
+                title = displayName,
+                subtitle = session.resolution,
+                posterPath = poster,
+            )
         }
     }
 
@@ -922,6 +953,18 @@ fun VlcPlayerScreen(
         }
         playlist = loaded
         playlistLoading = false
+        /*
+         * 列表到了，同步切集可用性到后台桥。
+         *
+         * 灵动岛 / 通知的上下集按钮只在真能切时才显示，
+         * 这里跟着 playlist 状态走（加载完那一刻补一次）。
+         */
+        PlaybackBridge.updateMeta(
+            title = displayName,
+            subtitle = session.resolution,
+            hasNext = loaded?.let { it.currentIndex + 1 in it.items.indices } == true,
+            hasPrev = loaded?.let { it.currentIndex - 1 in it.items.indices } == true,
+        )
     }
 
     /*
@@ -1315,9 +1358,35 @@ fun VlcPlayerScreen(
                 override fun seekTo(ms: Long) {
                     mainHandler.post { runCatching { mp.setTime(ms, true) } }
                 }
+
+                /*
+                 * 切集：复用播放列表面板的同一条路（onPickEpisode）。
+                 *
+                 * 列表是异步加载的，Controller 回调时用 remember 的
+                 * playlist 状态取当前下标的下一项。没有列表/已到末集
+                 * 就忽略（桥的 hasNext 已在按钮层挡过一次，这里再挡一次）。
+                 */
+                override fun skipNext() {
+                    val pl = playlist ?: return
+                    val next = pl.currentIndex + 1
+                    if (next !in pl.items.indices) return
+                    val item = pl.items[next]
+                    mainHandler.post { onPickEpisode(item.fid, item.name) }
+                }
+
+                override fun skipPrevious() {
+                    val pl = playlist ?: return
+                    val prev = pl.currentIndex - 1
+                    if (prev !in pl.items.indices) return
+                    val item = pl.items[prev]
+                    mainHandler.post { onPickEpisode(item.fid, item.name) }
+                }
             },
             title = displayName,
             subtitle = session.resolution,
+            posterPath = runCatching { posterPathOf(session.fid) }.getOrDefault(""),
+            hasNext = (playlist?.let { it.currentIndex + 1 in it.items.indices } == true),
+            hasPrev = (playlist?.let { it.currentIndex - 1 in it.items.indices } == true),
         )
 
         mp.setEventListener { event ->
@@ -3258,6 +3327,48 @@ fun VlcPlayerScreen(
                     maxLines = 1,
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        // ---------------------------------------------------------- 中央快捷键
+        /*
+         * 画面中央的快捷播放/暂停键。
+         *
+         * ## 为什么需要（之前没有）
+         *
+         * 控制栏在底部，竖屏/全屏躺着看时拇指够到底部要挪手。
+         * 中央大按钮是主流播放器（B站/腾讯视频）的标准做法：
+         * 点一下就暂停/继续，不用找控制栏。
+         *
+         * ## 显隐与控制栏同步
+         *
+         * 单击画面切 `showControls`（已有逻辑），这个键跟同一个状态走，
+         * 消失时长也走同一套 `LaunchedEffect(showControls)` 计时，
+         * 不另起一套计时器 —— 两边永远同进同退。
+         *
+         * 锁定时不显示：锁定就是为了防误触，中央键出现等于锁了个寂寞。
+         * 这里用 `showControls && !screenLocked` 双条件。
+         */
+        if (showControls && !screenLocked) {
+            IconButton(
+                onClick = {
+                    if (isPlaying) player?.pause() else player?.play()
+                },
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(72.dp)
+                    .background(Color(0x99000000), androidx.compose.foundation.shape.CircleShape),
+            ) {
+                Icon(
+                    imageVector = if (isPlaying) {
+                        Icons.Filled.Pause
+                    } else {
+                        Icons.Filled.PlayArrow
+                    },
+                    contentDescription = if (isPlaying) "暂停" else "播放",
+                    tint = Color.White,
+                    modifier = Modifier.size(40.dp),
                 )
             }
         }

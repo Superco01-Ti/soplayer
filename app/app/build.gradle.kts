@@ -35,8 +35,8 @@ android {
         applicationId = "app.soplayer"
         minSdk = 26
         targetSdk = 36
-        versionCode = 48
-        versionName = "0.2.46"
+        versionCode = 49
+        versionName = "0.3.0"
 
         /*
          * 只打真机架构。

@@ -112,6 +112,20 @@ fun WebUiHost(
         { _, deliver -> deliver("{}") },
     /** 检查更新：结果推页面 __onUpdateCheck。 */
     onCheckUpdateRequest: ((String) -> Unit) -> Unit = { deliver -> deliver("{}") },
+    /** 忽略某个版本：记下版本号，启动自动检测不再弹。 */
+    onIgnoreUpdateRequest: (String) -> Unit = {},
+    /**
+     * 桥就绪回调：入参是「往页面推更新结果」的函数。
+     *
+     * ## 为什么需要它
+     *
+     * 启动自动检测要在 Compose 层查完更新后把结果推给页面 ——
+     * 但推送能力在 WebBridge 内部，Compose 层拿不到实例。
+     * 通过这个回调回填一个只推 __onUpdateCheck 的函数，
+     * 启动检测就能复用手动检查的同一条推送通道，
+     * 并在调用前先判忽略（手动检查不判）。
+     */
+    onUpdateCheckReady: ((String) -> Unit) -> Unit = {},
     /** 下载并安装新版本：进度推 __onUpdateProgress，结果推 __onUpdateResult。 */
     onUpdateDownloadRequest: (String, (String) -> Unit, (String) -> Unit) -> Unit =
         { _, _, _ -> },
@@ -394,6 +408,19 @@ fun WebUiHost(
         }
     }
 
+    /* 启动自动检测专用：把一次检查结果广播给所有已有 WebView（顶层函数没有桥实例时用）。 */
+    fun pushUpdateCheckToPages(json: String) {
+        mainHandler.post {
+            val arg = jsString(json)
+            allViews().forEach { view ->
+                view.evaluateJavascript(
+                    "window.__onUpdateCheck && window.__onUpdateCheck($arg);",
+                    null,
+                )
+            }
+        }
+    }
+
     /*
      * 每个 WebView 一个 bridge 实例：闭包捕获自己的 wv，
      * 异步 push 结果只回推给发起它的那页，不会串台到别的 tab。
@@ -597,6 +624,7 @@ fun WebUiHost(
                 onPolishSubtitleRequest(url) { json -> deliver(json) }
             },
             onCheckUpdate = { deliver -> onCheckUpdateRequest { json -> deliver(json) } },
+            onIgnoreUpdate = { version -> onIgnoreUpdateRequest(version) },
             onUpdateDownload = { url, onProgress, onResult ->
                 onUpdateDownloadRequest(url, onProgress, onResult)
             },
@@ -697,6 +725,18 @@ fun WebUiHost(
                     }
                 }
                 addJavascriptInterface(createBridge(this), WebBridge.JS_NAME)
+                /*
+                 * 回填更新结果推送函数（启动自动检测用）。
+                 *
+                 * WebView 创建后桥已有推送能力，此时把
+                 * 「推 __onUpdateCheck」的函数交给上层，
+                 * 上层查完、判完忽略后直接调它即可。
+                 */
+                runCatching {
+                    onUpdateCheckReady { json ->
+                        pushUpdateCheckToPages(json)
+                    }
+                }
                 visibility = android.view.View.INVISIBLE
             }
 
@@ -965,6 +1005,8 @@ class WebBridge(
         { _, deliver -> deliver("{}") },
     /** 检查更新。 */
     private val onCheckUpdate: ((String) -> Unit) -> Unit = { deliver -> deliver("{}") },
+    /** 忽略某个版本（启动自动检测不再弹，手动检查不受影响）。 */
+    private val onIgnoreUpdate: (String) -> Unit = {},
     /** 下载并安装更新：(apkUrl, 进度回调, 结果回调)。 */
     private val onUpdateDownload: (String, (String) -> Unit, (String) -> Unit) -> Unit =
         { _, _, _ -> },
@@ -1388,6 +1430,18 @@ class WebBridge(
     @JavascriptInterface
     fun checkUpdate() = onCheckUpdate { json -> push("__onUpdateCheck", json) }
 
+    /**
+     * 启动自动检测专用：把一次 checkUpdate 的结果直接推给页面。
+     *
+     * 和 [checkUpdate] 的区别：这个不重新发请求 ——
+     * 调用方（MainActivity 启动检测）已经查过、判过忽略，
+     * 拿着现成 JSON 推过来即可。手动检查走原 [checkUpdate]，
+     * 不受忽略记忆影响。
+     */
+    fun pushUpdateCheck(json: String) {
+        push("__onUpdateCheck", json)
+    }
+
     /** 下载并安装新版本。进度推 `__onUpdateProgress`，结果推 `__onUpdateResult`。 */
     @JavascriptInterface
     fun downloadAndInstall(apkUrl: String) = onUpdateDownload(
@@ -1395,6 +1449,17 @@ class WebBridge(
         { json -> push("__onUpdateProgress", json) },
         { json -> push("__onUpdateResult", json) },
     )
+
+    /**
+     * 忽略某个版本：启动自动检测下次不再弹该版本。
+     *
+     * 手动检查更新不受影响（仍可查到、仍可更新），
+     * 装上该版本后忽略记忆自然失效（见 UpdatePrefs.shouldAutoPrompt）。
+     */
+    @JavascriptInterface
+    fun ignoreUpdate(version: String) {
+        if (version.isNotBlank()) onIgnoreUpdate(version)
+    }
 
     /** 当前版本号（同步，页面一进来就能显示）。 */
     @JavascriptInterface

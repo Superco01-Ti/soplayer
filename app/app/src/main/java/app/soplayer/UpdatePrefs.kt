@@ -33,6 +33,34 @@ class UpdatePrefs(context: Context) {
 
     private val prefs = context.getSharedPreferences("update_source", Context.MODE_PRIVATE)
 
+    /**
+     * 用户忽略过的版本号。
+     *
+     * ## 语义（Master 定）
+     *
+     * 启动自动检测弹面板，用户点「忽略」后记下该版本号；
+     * 下次启动不再自动弹（手动检查仍可弹）。
+     * 直到用户真正装上这个版本（当前版本 == 忽略版本）才清除 ——
+     * 那时 [shouldAutoPrompt] 自然返回 false（已是最新），
+     * 记忆留在那也没害；但若之后又发了同号重发版，会误判。
+     * 更稳妥的清除条件写在 [current] 里：每次读都比对，
+     * 当前版本 != 忽略版本才认为是待忽略的更新。
+     */
+    var ignoredVersion: String
+        get() = prefs.getString(KEY_IGNORED, "").orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_IGNORED, value).apply()
+        }
+
+    /** 本次启动自动检测是否该弹：有新版、且不是被忽略过的那个版本。 */
+    fun shouldAutoPrompt(latest: String, current: String): Boolean {
+        if (latest.isBlank() || current.isBlank()) return false
+        val ignored = ignoredVersion
+        if (ignored.isBlank()) return true
+        /* 忽略的正是当前待更新的版本 → 不弹；是别的版本（更新换代）→ 该弹 */
+        return ignored != latest
+    }
+
     enum class Source(val id: String) {
         /** 镜像优先，失败回退官方 */
         AUTO("auto"),
@@ -53,6 +81,7 @@ class UpdatePrefs(context: Context) {
 
     companion object {
         private const val KEY_SOURCE = "source"
+        private const val KEY_IGNORED = "ignored_version"
 
         /**
          * 镜像前缀列表，**按实测速度排序**，第一个最快。

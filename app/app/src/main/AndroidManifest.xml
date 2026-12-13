@@ -18,6 +18,7 @@
     -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
     <!--
         Android 13（API 33）起通知是运行时权限。
@@ -127,6 +128,17 @@
             android:name=".PlaybackService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+
+        <!--
+            应用更新后台下载：用户选升级后切后台仍继续下。
+
+            dataSync 是 Android 14+ 为「需要持续跑的后台任务」留的类型；
+            更新下载没有更贴切的分类，用它和权限配对后可正常启前台。
+        -->
+        <service
+            android:name=".UpdateDownloader"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 </application>
 
 </manifest>

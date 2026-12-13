@@ -40,23 +40,34 @@ object PlaybackBridge {
         val isPlaying: Boolean = false,
         val positionMs: Long = 0L,
         val durationMs: Long = 0L,
+        /** 本集海报的 TMDB 相对路径（拼 w500 给通知用）。空 = 无海报。 */
+        val posterPath: String = "",
+        /** 是否有下一集可切。Controller 计算后写入，Service 据此决定按钮是否置灰。 */
+        val hasNext: Boolean = false,
+        /** 是否有上一集可切。 */
+        val hasPrev: Boolean = false,
     )
 
     /**
      * UI 侧提供的控制能力。
      *
-     * ## 边界（明确写下来，避免以后误以为支持）
+     * ## 切集为什么放在这里
      *
-     * 这里只转发「播放 / 暂停 / 跳转到某个位置」三种动作。
-     * 上一集 / 下一集没有接：切集要走 `MainActivity` 的
-     * `onPickEpisode`（要重新取播放地址、转存、找字幕），
-     * 那是 ViewModel 的职责，不是播放器的。
-     * 需要时再加一个回调注入，不要在桥里现造。
+     * 需求是「灵动岛上能切前后集」。切集本身要走 `MainActivity` 的
+     * `onPickEpisode`（重新取播放地址、转存、找字幕），那是
+     * ViewModel 的职责 —— 播放页的 Controller 只负责把
+     * 「切下一集」翻译成对 `onPickEpisode` 的调用，
+     * 桥不直接碰会话、不现造切集逻辑。
+     *
+     * 没有列表时（单集电影）hasNext/hasPrev 为 false，
+     * 服务端不显示按钮，不报错。
      */
     interface Controller {
         fun play()
         fun pause()
         fun seekTo(ms: Long)
+        fun skipNext()
+        fun skipPrevious()
     }
 
     @Volatile
@@ -76,7 +87,14 @@ object PlaybackBridge {
     var onStateChanged: ((State) -> Unit)? = null
 
     /** UI 创建播放器后调用：注册控制并点亮桥。 */
-    fun attach(controller: Controller, title: String, subtitle: String) {
+    fun attach(
+        controller: Controller,
+        title: String,
+        subtitle: String,
+        posterPath: String = "",
+        hasNext: Boolean = false,
+        hasPrev: Boolean = false,
+    ) {
         this.controller = controller
         state = State(
             active = true,
@@ -85,6 +103,9 @@ object PlaybackBridge {
             isPlaying = false,
             positionMs = 0L,
             durationMs = 0L,
+            posterPath = posterPath,
+            hasNext = hasNext,
+            hasPrev = hasPrev,
         )
         notifyChanged()
     }
@@ -95,9 +116,21 @@ object PlaybackBridge {
      * 换集不重建播放器（见 VlcPlayerScreen 的 DisposableEffect key），
      * 所以 controller 还是同一个；只更新展示文案。
      */
-    fun updateMeta(title: String, subtitle: String) {
+    fun updateMeta(
+        title: String,
+        subtitle: String,
+        posterPath: String? = null,
+        hasNext: Boolean? = null,
+        hasPrev: Boolean? = null,
+    ) {
         if (!state.active) return
-        state = state.copy(title = title, subtitle = subtitle)
+        state = state.copy(
+            title = title,
+            subtitle = subtitle,
+            posterPath = posterPath ?: state.posterPath,
+            hasNext = hasNext ?: state.hasNext,
+            hasPrev = hasPrev ?: state.hasPrev,
+        )
         notifyChanged()
     }
 
@@ -138,6 +171,17 @@ object PlaybackBridge {
 
     fun seekTo(ms: Long) {
         controller?.seekTo(ms.coerceAtLeast(0L))
+    }
+
+    /** 切下一集。无列表/无下一集时静默忽略（按钮本身已置灰，这里是第二道闸）。 */
+    fun skipNext() {
+        if (!state.hasNext) return
+        controller?.skipNext()
+    }
+
+    fun skipPrevious() {
+        if (!state.hasPrev) return
+        controller?.skipPrevious()
     }
 
     private fun notifyChanged() {

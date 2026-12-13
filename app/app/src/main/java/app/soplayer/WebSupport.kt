@@ -297,7 +297,7 @@ class WebSupport(
     }
 
     /**
-     * 下载新版本 APK。
+     * 下载新版本 APK（实例入口，转发到静态实现）。
      *
      * 落 `cacheDir/updates/`，与 FileProvider 的 `file_paths.xml` 白名单对应 ——
      * 只有这个目录下的文件能被交给系统安装器。
@@ -308,126 +308,7 @@ class WebSupport(
         url: String,
         onProgress: ((Long, Long) -> Unit)? = null,
         onStage: ((String) -> Unit)? = null,
-    ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val ctx = ctx()
-            val dir = java.io.File(ctx.cacheDir, "updates").apply { mkdirs() }
-            /* 只留一个，避免旧包堆着占空间 */
-            dir.listFiles()?.forEach { it.delete() }
-
-            val pref = UpdatePrefs(ctx).source
-            /* 镜像按实测速度排好序，全试一遍才回退官方 */
-            val mirrors = UpdatePrefs.allMirrorsOf(url)
-
-            /*
-             * 选源策略：镜像优先（主备全试），官方兜底。
-             *
-             * ## 为什么不再测速挑快（2026-12-12 改）
-             *
-             * 早先 AUTO 是「并发探两个源，谁先给首包用谁」。听着聪明，
-             * 实际把"已经配好镜像"这件事废掉了：国内偶尔官方首包也能先到
-             * （连接建立快、后续几 KB/s），于是走了官方，进度条慢慢磨。
-             *
-             * Master 的原话：「明明我们已经配置了镜像源，就应该镜像源直接优先」。
-             * 镜像存在的意义就是解决这个场景，不该让测速把它选掉。
-             *
-             * ## 为什么镜像是一个列表
-             *
-             * 公共镜像会随时失效（实测原来的 ghproxy.net 已经 SSL 失败）。
-             * 押注单个等于赌运气 —— 一个连不上就整条链路退化到官方。
-             * 这里把可用镜像按速度排好，逐个试，全挂才回退官方。
-             *
-             * 安全性不受影响：下载完必验签名，镜像换不了包。
-             */
-            val attempts = when (pref) {
-                UpdatePrefs.Source.OFFICIAL -> listOf("官方" to url)
-                UpdatePrefs.Source.MIRROR -> mirrors.mapIndexed { i, m ->
-                    (if (i == 0) "镜像" else "镜像${i + 1}") to m
-                }
-                UpdatePrefs.Source.AUTO -> mirrors.mapIndexed { i, m ->
-                    (if (i == 0) "镜像" else "镜像${i + 1}") to m
-                } + ("官方" to url)
-            }
-
-            val out = java.io.File(dir, "update.apk")
-            var lastError: Exception? = null
-            var usedMirror = false
-
-            for ((label, target) in attempts) {
-                try {
-                    /* label 可能是「镜像」「镜像2」「镜像3」…，用 startsWith 判 */
-                    val viaMirror = label.startsWith("镜像")
-                    onStage?.invoke(if (viaMirror) "经镜像下载…" else "下载中…")
-                    var done = 0L
-                    /*
-                     * 超时按源区分。
-                     *
-                     * 镜像排第一顺位，它挂了的话用户要干等 —— 15 秒太久了。
-                     * 公共镜像的失效往往是**连接阶段就挂**（SSL 握手失败、
-                     * 域名没了），给 6 秒足够判断，判不了就回退官方。
-                     *
-                     * 官方反而要宽松：它慢但通常能连上，连接建立后还要
-                     * 传 69MB，readTimeout 给足 60 秒。
-                     */
-                    val connectSec = if (viaMirror) 6L else 15L
-                    val client = okhttp3.OkHttpClient.Builder()
-                        .connectTimeout(connectSec, java.util.concurrent.TimeUnit.SECONDS)
-                        .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
-                        .build()
-                    client.newCall(
-                        okhttp3.Request.Builder()
-                            .url(target)
-                            .header("User-Agent", "SoPlayer-updater")
-                            .build(),
-                    ).execute().use { resp ->
-                        if (!resp.isSuccessful) throw IllegalStateException("HTTP " + resp.code)
-                        val body = resp.body ?: throw IllegalStateException("空响应")
-                        val total = body.contentLength()
-                        body.byteStream().use { input ->
-                            out.outputStream().use { fos ->
-                                val buf = ByteArray(64 * 1024)
-                                while (true) {
-                                    val n = input.read(buf)
-                                    if (n <= 0) break
-                                    fos.write(buf, 0, n)
-                                    done += n
-                                    onProgress?.invoke(done, if (total > 0) total else 0)
-                                }
-                            }
-                        }
-                    }
-                    if (out.length() < 1024 * 1024) {
-                        throw IllegalStateException("下载的包太小，可能不是 APK")
-                    }
-                    usedMirror = viaMirror
-                    lastError = null
-                    break
-                } catch (e: Exception) {
-                    lastError = e
-                    out.delete()
-                }
-            }
-            if (lastError != null) throw lastError!!
-
-            /*
-             * **签名校验**：镜像可以加速，但没有换包的权力。
-             *
-             * 拿下载到的 APK 读它的签名证书，与当前运行的这个包比对；
-             * 不一致就删包报错。这挡得住「镜像返回了别人签的包」，
-             * 也顺带挡住「镜像返回了一个 HTML 错误页」。
-             */
-            onStage?.invoke("校验安装包…")
-            val expected = currentSignatureDigest(ctx)
-            val actual = archiveSignatureDigest(ctx, out.absolutePath)
-            if (expected.isEmpty() || actual.isEmpty() || expected != actual) {
-                out.delete()
-                throw IllegalStateException(
-                    "安装包校验失败（签名不一致），已丢弃" + if (usedMirror) "。可能镜像返回了错误内容" else "",
-                )
-            }
-            out.absolutePath
-        }
-    }
+    ): Result<String> = downloadUpdateStatic(ctx(), url, onProgress, onStage)
 
     /** 当前已安装包的签名摘要（SHA-256，十六进制）。 */
     private fun currentSignatureDigest(ctx: android.content.Context): String = runCatching {
@@ -692,4 +573,177 @@ class WebSupport(
         put("error", message)
         put("message", message)
     }.toString()
+    companion object {
+    /**
+     * 下载核心（静态版）：页面协程与后台服务共用同一份逻辑。
+     *
+     * ## 为什么抽出来
+     *
+     * 后台下载服务没有 ViewModel，构造不出 WebSupport 实例。
+     * 抽成静态函数后两边共用，镜像策略、签名校验只有一份，不会漂移。
+     * 唯一差别：ctx 由调用方传入。
+     */
+    suspend fun downloadUpdateStatic(
+        ctx: android.content.Context,
+        url: String,
+        onProgress: ((Long, Long) -> Unit)? = null,
+        onStage: ((String) -> Unit)? = null,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val dir = java.io.File(ctx.cacheDir, "updates").apply { mkdirs() }
+            /* 只留一个，避免旧包堆着占空间 */
+            dir.listFiles()?.forEach { it.delete() }
+
+            val pref = UpdatePrefs(ctx).source
+            /* 镜像按实测速度排好序，全试一遍才回退官方 */
+            val mirrors = UpdatePrefs.allMirrorsOf(url)
+
+            /*
+             * 选源策略：镜像优先（主备全试），官方兜底。
+             *
+             * ## 为什么不再测速挑快（2026-12-12 改）
+             *
+             * 早先 AUTO 是「并发探两个源，谁先给首包用谁」。听着聪明，
+             * 实际把"已经配好镜像"这件事废掉了：国内偶尔官方首包也能先到
+             * （连接建立快、后续几 KB/s），于是走了官方，进度条慢慢磨。
+             *
+             * Master 的原话：「明明我们已经配置了镜像源，就应该镜像源直接优先」。
+             * 镜像存在的意义就是解决这个场景，不该让测速把它选掉。
+             *
+             * ## 为什么镜像是一个列表
+             *
+             * 公共镜像会随时失效（实测原来的 ghproxy.net 已经 SSL 失败）。
+             * 押注单个等于赌运气 —— 一个连不上就整条链路退化到官方。
+             * 这里把可用镜像按速度排好，逐个试，全挂才回退官方。
+             *
+             * 安全性不受影响：下载完必验签名，镜像换不了包。
+             */
+            val attempts = when (pref) {
+                UpdatePrefs.Source.OFFICIAL -> listOf("官方" to url)
+                UpdatePrefs.Source.MIRROR -> mirrors.mapIndexed { i, m ->
+                    (if (i == 0) "镜像" else "镜像${i + 1}") to m
+                }
+                UpdatePrefs.Source.AUTO -> mirrors.mapIndexed { i, m ->
+                    (if (i == 0) "镜像" else "镜像${i + 1}") to m
+                } + ("官方" to url)
+            }
+
+            val out = java.io.File(dir, "update.apk")
+            var lastError: Exception? = null
+            var usedMirror = false
+
+            for ((label, target) in attempts) {
+                try {
+                    /* label 可能是「镜像」「镜像2」「镜像3」…，用 startsWith 判 */
+                    val viaMirror = label.startsWith("镜像")
+                    onStage?.invoke(if (viaMirror) "经镜像下载…" else "下载中…")
+                    var done = 0L
+                    /*
+                     * 超时按源区分。
+                     *
+                     * 镜像排第一顺位，它挂了的话用户要干等 —— 15 秒太久了。
+                     * 公共镜像的失效往往是**连接阶段就挂**（SSL 握手失败、
+                     * 域名没了），给 6 秒足够判断，判不了就回退官方。
+                     *
+                     * 官方反而要宽松：它慢但通常能连上，连接建立后还要
+                     * 传 69MB，readTimeout 给足 60 秒。
+                     */
+                    val connectSec = if (viaMirror) 6L else 15L
+                    val client = okhttp3.OkHttpClient.Builder()
+                        .connectTimeout(connectSec, java.util.concurrent.TimeUnit.SECONDS)
+                        .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+                        .build()
+                    client.newCall(
+                        okhttp3.Request.Builder()
+                            .url(target)
+                            .header("User-Agent", "SoPlayer-updater")
+                            .build(),
+                    ).execute().use { resp ->
+                        if (!resp.isSuccessful) throw IllegalStateException("HTTP " + resp.code)
+                        val body = resp.body ?: throw IllegalStateException("空响应")
+                        val total = body.contentLength()
+                        body.byteStream().use { input ->
+                            out.outputStream().use { fos ->
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    fos.write(buf, 0, n)
+                                    done += n
+                                    onProgress?.invoke(done, if (total > 0) total else 0)
+                                }
+                            }
+                        }
+                    }
+                    if (out.length() < 1024 * 1024) {
+                        throw IllegalStateException("下载的包太小，可能不是 APK")
+                    }
+                    usedMirror = viaMirror
+                    lastError = null
+                    break
+                } catch (e: Exception) {
+                    lastError = e
+                    out.delete()
+                }
+            }
+            if (lastError != null) throw lastError!!
+
+            /*
+             * **签名校验**：镜像可以加速，但没有换包的权力。
+             *
+             * 拿下载到的 APK 读它的签名证书，与当前运行的这个包比对；
+             * 不一致就删包报错。这挡得住「镜像返回了别人签的包」，
+             * 也顺带挡住「镜像返回了一个 HTML 错误页」。
+             */
+            onStage?.invoke("校验安装包…")
+            val expected = currentSignatureDigestStatic(ctx)
+            val actual = archiveSignatureDigestStatic(ctx, out.absolutePath)
+            if (expected.isEmpty() || actual.isEmpty() || expected != actual) {
+                out.delete()
+                throw IllegalStateException(
+                    "安装包校验失败（签名不一致），已丢弃" + if (usedMirror) "。可能镜像返回了错误内容" else "",
+                )
+            }
+            out.absolutePath
+        }
+    }
+
+    /** 当前已安装包签名摘要（静态版，与实例版共用实现）。 */
+    internal fun currentSignatureDigestStatic(ctx: android.content.Context): String = runCatching {
+        val pm = ctx.packageManager
+        val info = pm.getPackageInfo(ctx.packageName, android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES)
+        val signers = info.signingInfo?.apkContentsSigners ?: return ""
+        signers.joinToString(",") { sha256HexStatic(it.toByteArray()) }
+    }.getOrDefault("")
+
+    /** 指定 APK 文件签名摘要（静态版）。 */
+    internal fun archiveSignatureDigestStatic(ctx: android.content.Context, path: String): String = runCatching {
+        val pm = ctx.packageManager
+        val flags = android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+        val info = pm.getPackageArchiveInfo(path, flags) ?: return ""
+        val signers = info.signingInfo?.apkContentsSigners ?: return ""
+        signers.joinToString(",") { sha256HexStatic(it.toByteArray()) }
+    }.getOrDefault("")
+
+    private fun sha256HexStatic(data: ByteArray): String = runCatching {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        md.digest(data).joinToString("") { "%02x".format(it) }
+    }.getOrDefault("")
+    /** 拉起系统安装器（静态版：后台完成点通知时用）。 */
+    fun installApkStatic(ctx: android.content.Context, path: String) {
+        val file = java.io.File(path)
+        if (!file.isFile) throw IllegalStateException("安装包不存在")
+        val uri = androidx.core.content.FileProvider.getUriForFile(
+            ctx,
+            ctx.packageName + ".fileprovider",
+            file,
+        )
+        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(intent)
+    }
+    }
 }

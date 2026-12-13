@@ -387,10 +387,12 @@
      * 行内状态保留「有新版本 x.x.x」，随时可以再点。
      */
     var pendingApk = '';
+    var pendingVersion = '';
     function showUpdateSheet(d) {
       var sheet = document.querySelector('[data-slot="upd-sheet"]');
       if (!sheet) return;
       pendingApk = d.apkUrl || '';
+      pendingVersion = d.latest || '';
       var ver = document.querySelector('[data-slot="upd-ver"]');
       if (ver) ver.textContent = '当前 ' + (d.current || '—') + ' → ' + (d.latest || '—');
       var body = document.querySelector('[data-slot="upd-notes"]');
@@ -408,7 +410,16 @@
       var go = document.querySelector('[data-action="upd-go"]');
       function close() { sheet.hidden = true; }
 
-      if (later) later.addEventListener('click', function (ev) { ev.preventDefault(); close(); });
+      if (later) later.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        /*
+         * 点「以后再说」= 忽略这个版本：
+         * 记下版本号，后续启动自动检测不再弹它；
+         * 手动检查更新仍可查到。装上该版本后记忆自然失效。
+         */
+        try { if (pendingVersion && AndroidBridge.ignoreUpdate) AndroidBridge.ignoreUpdate(pendingVersion); } catch (e) {}
+        close();
+      });
       if (go) go.addEventListener('click', function (ev) {
         ev.preventDefault();
         close();

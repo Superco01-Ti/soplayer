@@ -303,7 +303,21 @@ fun WebUiHost(
     }
 
     /**
-     * 返回：先让页面消费内部状态，再沿自管栈逐级退，栈空回来源 tab。
+     * 页面声明的回退目标页（骨架 `data-back` 的 href）。
+     *
+     * ## 为什么需要它（真机 bug）
+     *
+     * 在线详情页骨架写的是 href="online-history.html"，
+     * 但 `onGoBack = { fallback -> routeGoBack() }` 把参数丢了，
+     * 栈空时直接清栈回来源 Tab —— 用户从详情返回就落到媒体库根页，
+     * 而不是他声明的播放历史页。
+     *
+     * 现在：栈退不动时先按这个 href 导航，真跳不了才回来源 Tab。
+     */
+    var backFallbackHref: String = ""
+
+    /**
+     * 返回：先让页面消费内部状态，再沿自管栈逐级退，栈空回声明的回退页。
      *
      * 完全不看 WebView 的 canGoBack —— 那个历史跨流程累积，会把用户
      * 带回上一次别处的页面（曾经的「搜索结果返回却到我的网盘」）。
@@ -318,9 +332,36 @@ fun WebUiHost(
                 showView("__sub__")
                 return@post
             }
-            /* 到底：清栈，回来源 tab（root 页由 BackHandler 决定是否拦返回键） */
+            /*
+             * 栈空：先按页面声明的回退目标导航（骨架 data-back 的 href）。
+             * 在线详情 → 播放历史根页，而不是来源 Tab（媒体库）。
+             * 目标为空或就是根页时，才清栈回来源 Tab。
+             *
+             * href 归一：骨架写相对名（online-history.html），
+             * loadPage 吃完整 URL —— 缺前缀时补上 ASSET_BASE。
+             * 在线历史页是 MEDIA 子页但不是 Tab 根页，
+             * 进 subView 压栈，和正常点进详情同一条路。
+             */
+            val rawTarget = backFallbackHref.trim()
+            val target = when {
+                rawTarget.isBlank() -> ""
+                rawTarget.startsWith(ASSET_BASE) -> rawTarget
+                rawTarget.contains("://") -> rawTarget
+                else -> ASSET_BASE + rawTarget.trimStart('/')
+            }
+            val targetPage = target.substringAfter(ASSET_BASE).substringBefore('?').substringBefore('#')
             subStack.clear()
-            showView(subOriginTab)
+            if (target.isNotBlank() && targetPage.isNotBlank() && targetPage !in ROOT_ASSET_PAGES) {
+                /* 子页目标：压栈进 subView，和正常导航一致 */
+                subStack.add(target)
+                subView?.let { loadPage(it, target) }
+                showView("__sub__")
+            } else if (targetPage.isNotBlank() && targetPage in ROOT_ASSET_PAGES) {
+                /* 根页目标：切到对应 Tab */
+                showView(targetPage)
+            } else {
+                showView(subOriginTab)
+            }
         }
     }
 
@@ -463,7 +504,7 @@ fun WebUiHost(
                 }
             },
             onNavigate = { href -> routeNavigate(href) },
-            onGoBack = { fallback -> routeGoBack() },
+            onGoBack = { fallback -> backFallbackHref = fallback; routeGoBack() },
             /* 用户原始选择（设置页单选要显示「跟随系统」） */
             onGetTheme = { AppTheme.mode.webThemeName() },
             /*

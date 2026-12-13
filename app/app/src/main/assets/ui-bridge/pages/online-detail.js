@@ -26,22 +26,37 @@
 
   function render() {
     if (!work) return;
+    /*
+     * 每个 slot 先取到局部变量再判空。
+     *
+     * ## 真机 bug（Master 报「某些片子 NullPointer」）
+     *
+     * 早先全是 `B.q(...).textContent = ...` 裸解引用：
+     * 页面重建时骨架还没解析完、或某个 slot 在该态下被隐藏移除，
+     * 第一个找不到的就直接抛，整页白屏（setLoading 也到不了）。
+     *
+     * 现在缺谁跳谁，页面其余部分照常渲染，绝不整页崩。
+     */
+    function el(sel) { return B.q(sel); }
+
     root.setAttribute('data-state', work.kind === 'movie' ? 'movie' : 'tv');
     /* 沉浸海报轮播：TMDB 匹配到的多张头图，横向 scroll-snap */
-    var track = B.q('[data-slot="od-gallery"]');
-    var dots = B.q('[data-slot="od-dots"]');
-    track.innerHTML = '';
+    var track = el('[data-slot="od-gallery"]');
+    var dots = el('[data-slot="od-dots"]');
     var slides = (work.gallery || []).filter(Boolean);
     if (!slides.length && work.posterUrl) slides = [work.posterUrl];
-    if (!slides.length) {
-      var ph = document.createElement('div'); ph.className = 'od-slide ph'; track.appendChild(ph);
-    } else {
-      slides.forEach(function (url) {
-        var s = document.createElement('div');
-        s.className = 'od-slide';
-        s.style.backgroundImage = 'url("' + url + '")';
-        track.appendChild(s);
-      });
+    if (track) {
+      track.innerHTML = '';
+      if (!slides.length) {
+        var ph = document.createElement('div'); ph.className = 'od-slide ph'; track.appendChild(ph);
+      } else {
+        slides.forEach(function (url) {
+          var s = document.createElement('div');
+          s.className = 'od-slide';
+          s.style.backgroundImage = 'url("' + url + '")';
+          track.appendChild(s);
+        });
+      }
     }
     if (dots) {
       dots.innerHTML = '';
@@ -49,87 +64,101 @@
         slides.forEach(function (_, i) {
           var d = document.createElement('i'); if (i === 0) d.className = 'on'; dots.appendChild(d);
         });
-        /* 滚动时更新指示点 */
+        /* 滚动时更新指示点（用已取到的 track，不再重查） */
         var dotEls = [].slice.call(dots.children);
-        B.q('[data-slot="od-gallery"]').addEventListener('scroll', function () {
+        if (track) track.addEventListener('scroll', function () {
           var idx = Math.round(track.scrollLeft / track.clientWidth);
           dotEls.forEach(function (d, i) { d.className = i === idx ? 'on' : ''; });
         });
       }
     }
-    B.q('[data-slot="od-title"]').textContent = work.title;
-    var meta = B.q('[data-slot="od-meta"]');
-    meta.innerHTML = '';
-    var bits = [String(work.year || ''), work.area || '', work.language || '', KIND_CN[work.kind] || '剧集'];
-    if (work.score) bits.unshift('★ ' + work.score);
-    if (work.heatScore) bits.push('热度 ' + work.heatScore);
-    bits.filter(Boolean).forEach(function (t, i) {
-      if (i) { var s = document.createElement('span'); s.className = 'dot-sep'; meta.appendChild(s); }
-      var span = document.createElement('span');
-      if (String(t).indexOf('★') === 0) span.className = 'od-score';
-      span.textContent = t;
-      meta.appendChild(span);
-    });
+    var titleEl = el('[data-slot="od-title"]');
+    if (titleEl) titleEl.textContent = work.title;
+    var meta = el('[data-slot="od-meta"]');
+    if (meta) {
+      meta.innerHTML = '';
+      var bits = [String(work.year || ''), work.area || '', work.language || '', KIND_CN[work.kind] || '剧集'];
+      if (work.score) bits.unshift('★ ' + work.score);
+      if (work.heatScore) bits.push('热度 ' + work.heatScore);
+      bits.filter(Boolean).forEach(function (t, i) {
+        if (i) { var s = document.createElement('span'); s.className = 'dot-sep'; meta.appendChild(s); }
+        var span = document.createElement('span');
+        if (String(t).indexOf('★') === 0) span.className = 'od-score';
+        span.textContent = t;
+        meta.appendChild(span);
+      });
+    }
 
     /* 类型标签 */
-    var tagsEl = B.q('[data-slot="od-tags"]');
-    tagsEl.innerHTML = '';
-    (work.classes || []).forEach(function (t) {
-      var s = document.createElement('span'); s.textContent = t; tagsEl.appendChild(s);
-    });
+    var tagsEl = el('[data-slot="od-tags"]');
+    if (tagsEl) {
+      tagsEl.innerHTML = '';
+      (work.classes || []).forEach(function (t) {
+        var s = document.createElement('span'); s.textContent = t; tagsEl.appendChild(s);
+      });
+    }
     /* 简介 */
-    var overviewEl = B.q('[data-slot="od-overview"]');
-    var moreBtn = B.q('[data-slot="od-more-btn"]');
-    var toggle = B.q('#od-syn-toggle');
-    overviewEl.textContent = work.synopsis || '';
+    var overviewEl = el('[data-slot="od-overview"]');
+    var moreBtn = el('[data-slot="od-more-btn"]');
+    var toggle = el('#od-syn-toggle');
+    if (overviewEl) overviewEl.textContent = work.synopsis || '';
     if (toggle) toggle.checked = false;  /* 每次渲染重置为收起 */
     /*
      * 只有真被 3 行截断时才显示「展开」（Master：如有省略的部分要能展开）。
      * 填完文本后量 scrollHeight > clientHeight 就是有省略。
      */
-    if (moreBtn) {
+    if (moreBtn && overviewEl) {
       moreBtn.classList.toggle('show',
         !!work.synopsis && overviewEl.scrollHeight > overviewEl.clientHeight + 1);
     }
     /* 演职员 */
-    var creditsEl = B.q('[data-slot="od-credits"]');
-    creditsEl.innerHTML = '';
-    (work.credits || []).slice(0, 12).forEach(function (c) {
-      var d = document.createElement('div'); d.className = 'od-credit';
-      var av = document.createElement('div'); av.className = 'av';
-      if (c.avatarUrl) {
-        var img = document.createElement('img'); img.src = c.avatarUrl; img.alt = ''; av.appendChild(img);
-      } else {
-        av.textContent = (c.name || '?').slice(0, 1);
-      }
-      var role = document.createElement('div'); role.className = 'role'; role.textContent = c.role;
-      var name = document.createElement('div'); name.className = 'name'; name.textContent = c.name;
-      d.appendChild(av); d.appendChild(role); d.appendChild(name); creditsEl.appendChild(d);
-    });
+    var creditsEl = el('[data-slot="od-credits"]');
+    if (creditsEl) {
+      creditsEl.innerHTML = '';
+      (work.credits || []).slice(0, 12).forEach(function (c) {
+        var d = document.createElement('div'); d.className = 'od-credit';
+        var av = document.createElement('div'); av.className = 'av';
+        if (c.avatarUrl) {
+          var img = document.createElement('img'); img.src = c.avatarUrl; img.alt = ''; av.appendChild(img);
+        } else {
+          av.textContent = (c.name || '?').slice(0, 1);
+        }
+        var role = document.createElement('div'); role.className = 'role'; role.textContent = c.role;
+        var name = document.createElement('div'); name.className = 'name'; name.textContent = c.name;
+        d.appendChild(av); d.appendChild(role); d.appendChild(name); creditsEl.appendChild(d);
+      });
+    }
 
     /* 继续观看条：定位第一个未看完的集 */
     var resume = episodes.find(function (e) { return !e.finished && e.positionMs > 0; })
       || episodes.find(function (e) { return !e.finished; });
-    var resumeEl = B.q('[data-slot="od-resume"]');
-    if (resume && work.kind !== 'movie') {
-      resumeEl.style.display = 'flex';
-      B.q('[data-slot="od-resume-t1"]').textContent = '继续播放 · 第 ' + (resume.index + 1) + ' 集';
-      B.q('[data-slot="od-resume-t2"]').textContent =
-        '已看 ' + resume.watchedMinutes + ' 分钟 / 共 ' + resume.totalMinutes + ' 分钟';
-      resumeEl.onclick = function () { play(resume.index); };
-    } else {
-      resumeEl.style.display = 'none';
+    var resumeEl = el('[data-slot="od-resume"]');
+    if (resumeEl) {
+      if (resume && work.kind !== 'movie') {
+        resumeEl.style.display = 'flex';
+        var rt1 = el('[data-slot="od-resume-t1"]');
+        var rt2 = el('[data-slot="od-resume-t2"]');
+        if (rt1) rt1.textContent = '继续播放 · 第 ' + (resume.index + 1) + ' 集';
+        if (rt2) rt2.textContent =
+          '已看 ' + resume.watchedMinutes + ' 分钟 / 共 ' + resume.totalMinutes + ' 分钟';
+        resumeEl.onclick = function () { play(resume.index); };
+      } else {
+        resumeEl.style.display = 'none';
+      }
     }
 
     /* 电影：直接播放按钮 */
-    B.q('[data-slot="od-movie-play"]').onclick = function () {
+    var moviePlayEl = el('[data-slot="od-movie-play"]');
+    if (moviePlayEl) moviePlayEl.onclick = function () {
       if (episodes.length) play(episodes[0].index);
       else AndroidBridge.onlineManifest(workId); /* 兜底：还没 manifest 时取一次 */
     };
 
     /* 剧集列表 */
-    B.q('[data-slot="od-ep-count"]').textContent = episodes.length + ' 集';
-    var list = B.q('[data-slot="od-ep-list"]');
+    var epCountEl = el('[data-slot="od-ep-count"]');
+    if (epCountEl) epCountEl.textContent = episodes.length + ' 集';
+    var list = el('[data-slot="od-ep-list"]');
+    if (!list) return;
     list.innerHTML = '';
     episodes.forEach(function (ep) {
       var row = document.createElement('div');

@@ -398,10 +398,26 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
      * 装上该版本后 shouldAutoPrompt 自然失效（current==latest）；
      * 手动检查更新不受忽略影响。
      *
-     * 推送函数由 WebUiHost 的 onUpdateCheckReady 回填（见 WebUiHost 参数），
-     * WebView 还没创建时它为空，本次跳过，下次启动再判。
+     * ## 就绪竞态（真机踩坑）
+     *
+     * 推送函数由 WebUiHost 的 onUpdateCheckReady 回填，
+     * WebView 还没创建完时它为 null。早先直接 `?.invoke` 跳过，
+     * 这次启动就永远不弹了（日志只有「查到了」没有后续）。
+     *
+     * 现在：查到结果先存进 pendingUpdateJson；推送函数就绪时
+     * 若有待推结果立刻补推一次。只推一次，推完清空。
      */
     var pushUpdateCheck by remember { mutableStateOf<((String) -> Unit)?>(null) }
+    var pendingUpdateJson by remember { mutableStateOf<String?>(null) }
+
+    /* 推送函数就绪（WebView 创建完）→ 补推一次待推的检查结果 */
+    LaunchedEffect(pushUpdateCheck) {
+        val fn = pushUpdateCheck ?: return@LaunchedEffect
+        val pending = pendingUpdateJson ?: return@LaunchedEffect
+        pendingUpdateJson = null
+        fn.invoke(pending)
+    }
+
     LaunchedEffect(Unit) {
         kotlinx.coroutines.delay(1200)
         val json = withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -417,7 +433,13 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
             android.util.Log.i("UpdateCheck", "自动检测：$latest 已被忽略，本次不弹")
             return@LaunchedEffect
         }
-        pushUpdateCheck?.invoke(json)
+        val fn = pushUpdateCheck
+        if (fn != null) {
+            fn.invoke(json)
+        } else {
+            android.util.Log.i("UpdateCheck", "自动检测：页面未就绪，结果暂存待补推")
+            pendingUpdateJson = json
+        }
     }
     /*
      * 资源检测代次：关开关/新搜索时递增，正在跑的循环据此停下。

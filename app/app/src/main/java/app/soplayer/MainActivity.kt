@@ -1727,8 +1727,32 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                         val version = runCatching {
                             url.substringAfterLast("/v", "").substringBefore("/")
                         }.getOrDefault("")
+                        /*
+                         * 注册页面进度桥：后台服务下载时同时回喂本页
+                         * __onUpdateProgress（行内进度条），结果回来
+                         * 走 onResult。服务自己摘桥，这里不重复摘。
+                         */
+                        UpdateDownloader.pageProgress = { done, total ->
+                            onProgress(
+                                org.json.JSONObject()
+                                    .put("done", done)
+                                    .put("total", total)
+                                    .toString(),
+                            )
+                        }
+                        UpdateDownloader.pageResult = { ok, error ->
+                            if (ok) {
+                                onResult(org.json.JSONObject().put("ok", true).toString())
+                            } else {
+                                onResult(
+                                    org.json.JSONObject()
+                                        .put("ok", false)
+                                        .put("error", error ?: "下载失败")
+                                        .toString(),
+                                )
+                            }
+                        }
                         UpdateDownloader.start(context, url, version)
-                        onResult(org.json.JSONObject().put("ok", true).put("background", true).toString())
                     },
                     onCheckUpdateRequest = { deliver ->
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {

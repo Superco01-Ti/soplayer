@@ -64,6 +64,8 @@ class UpdateDownloader : Service() {
                 ctx = this@UpdateDownloader,
                 url = url,
                 onProgress = { done, total ->
+                    /* 回喂页面行内进度（设置页手动检查时看得到） */
+                    pageProgress?.invoke(done, total)
                     val pct = if (total > 0) ((done * 100) / total).toInt() else 0
                     if (pct != lastPct) {
                         lastPct = pct
@@ -88,6 +90,10 @@ class UpdateDownloader : Service() {
 
         result.fold(
             onSuccess = { path ->
+                /* 先回喂页面结果（行内状态），再摘桥避免重复回调 */
+                pageResult?.invoke(true, null)
+                pageProgress = null
+                pageResult = null
                 mainHandler.post {
                     notificationManager()?.notify(
                         NOTIFICATION_ID,
@@ -97,6 +103,9 @@ class UpdateDownloader : Service() {
                 }
             },
             onFailure = { e ->
+                pageResult?.invoke(false, e.message)
+                pageProgress = null
+                pageResult = null
                 mainHandler.post {
                     notificationManager()?.notify(
                         NOTIFICATION_ID,
@@ -205,6 +214,26 @@ class UpdateDownloader : Service() {
         const val EXTRA_URL = "apk_url"
         const val EXTRA_VERSION = "version"
         const val EXTRA_APK_PATH = "apk_path"
+
+        /**
+         * 页面进度桥（进程内单例）。
+         *
+         * ## 为什么需要它
+         *
+         * 设置页手动检查更新时，页面靠 `__onUpdateProgress` 看行内进度。
+         * 下载挪进后台服务后，服务只更新系统通知、不回喂页面，
+         * 页面进度条就断了（真机报）。
+         *
+         * 这里挂一个回调：MainActivity 起下载时注册（绑到本次
+         * onProgress），服务每次进度变化同时调它；
+         * 结果回来（成功/失败）调一次 onResult 后自动摘掉。
+         * 没注册（纯启动自动检测触发的后台下载）时静默跳过。
+         */
+        @Volatile
+        var pageProgress: ((done: Long, total: Long) -> Unit)? = null
+
+        @Volatile
+        var pageResult: ((ok: Boolean, error: String?) -> Unit)? = null
 
         /** 用户选升级：拉起后台下载服务。 */
         fun start(context: Context, url: String, version: String) {

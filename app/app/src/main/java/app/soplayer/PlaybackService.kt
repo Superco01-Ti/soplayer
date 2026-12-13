@@ -65,6 +65,9 @@ class PlaybackService : Service() {
     private var cachedPosterPath: String = ""
     private var cachedPoster: android.graphics.Bitmap? = null
 
+    /** 正在拉哪一张海报（防重复起线程）。主线程读写。 */
+    private var posterLoadingPath: String = ""
+
     override fun onCreate() {
         super.onCreate()
         createChannel()
@@ -215,14 +218,21 @@ class PlaybackService : Service() {
         /*
          * 海报进会话：系统岛 / 锁屏读的是 ALBUM_ART。
          *
-         * 位图拉取可能慢，放子线程做，结果只写缓存、不阻塞本轮状态推送。
-         * 首次推送时若图还没到，先不带图；图到了再补一次推送。
-         * 同一张海报只拉一次（按 posterPath 键缓存），切集才换。
+         * ## 为什么异步拉（真机踩坑）
+         *
+         * 早先在主线程同步拉图：CDN 首拉约 1.9 秒，主线程被堵住，
+         * 状态推送赶不上，图拉失败还把空结果写进缓存，
+         * 之后再也不重试 —— 表现就是「只有片名、没有海报」。
+         *
+         * 现在：主线程只读缓存；没命中就起子线程拉，
+         * 拉到回主线程补一次会话+通知推送；拉失败不写缓存，
+         * 下次状态变化再试。同一路径只起一个线程。
          */
-        val poster = posterBitmapSync(st.posterPath)
+        val poster = cachedPoster?.takeIf { cachedPosterPath == st.posterPath }
         if (poster != null) {
             meta.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, poster)
-            meta.putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON_URI, "")
+        } else {
+            ensurePosterLoading(st.posterPath)
         }
         s.setMetadata(meta.build())
         /*
@@ -295,8 +305,8 @@ class PlaybackService : Service() {
             )
         }
 
-        /* 海报大图：岛展开态和通知展开态都读它。 */
-        posterBitmapSync(st.posterPath)?.let { builder.setLargeIcon(it) }
+        /* 海报大图：岛展开态和通知展开态都读它（只读缓存，异步拉到后会补推送）。 */
+        cachedPoster?.takeIf { cachedPosterPath == st.posterPath }?.let { builder.setLargeIcon(it) }
 
         session?.let { s ->
             val mediaStyle = androidx.media.app.NotificationCompat.MediaStyle()
@@ -320,41 +330,54 @@ class PlaybackService : Service() {
     }
 
     /**
-     * 海报位图（带缓存）。
+     * 子线程拉海报，拉到回主线程补推送。
      *
-     * 同一张只拉一次。拉取失败（无网/无图）返回 null，通知退化为无图，
-     * 不阻塞播放状态推送。
+     * ## 失败不写缓存
      *
-     * ## 为什么同步拉但不卡主线程
+     * 早先的同步版拉失败也写缓存（null），之后同路径再也不重试。
+     * 现在只有成功才写缓存；失败只清掉「正在拉」标记，
+     * 下次状态变化（暂停/切集/进度推送）会再试。
      *
-     * posterPath 只在变化（切集）时换，缓存命中后就是内存读。
-     * 首次拉图是短时网络 IO，本函数在 Service 的主线程回调里 ——
-     * 同步拉会卡一下。用 OkHttp 短超时（3 秒）兜底，
-     * 拉不到就先无图，图到了下一次状态推送再补。
+     * 真机实测 CDN 首拉约 1.9 秒，超时给 8 秒；
+     * 拉不到不阻塞播放，只是不带图。
      */
-    @Synchronized
-    private fun posterBitmapSync(posterPath: String): android.graphics.Bitmap? {
-        if (posterPath.isBlank()) return null
-        if (cachedPosterPath == posterPath) return cachedPoster
-        val url = if (posterPath.startsWith("http")) posterPath else TmdbClient.IMG_POSTER + posterPath
-        val bmp = runCatching {
-            val req = okhttp3.Request.Builder().url(url).build()
-            val client = okhttp3.OkHttpClient.Builder()
-                /* 真机实测海报 CDN 首拉约 1.9 秒，3 秒太紧：放宽到 8 秒，
-                   慢网络下也能拉到；拉不到就先无图，下次状态推送再补。 */
-                .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) null
-                else resp.body?.byteStream()?.use { stream ->
-                    android.graphics.BitmapFactory.decodeStream(stream)
+    private fun ensurePosterLoading(posterPath: String) {
+        if (posterPath.isBlank()) return
+        if (cachedPosterPath == posterPath && cachedPoster != null) return
+        if (posterLoadingPath == posterPath) return
+        posterLoadingPath = posterPath
+        Thread {
+            val url = if (posterPath.startsWith("http")) posterPath else TmdbClient.IMG_POSTER + posterPath
+            val bmp = runCatching {
+                val req = okhttp3.Request.Builder().url(url).build()
+                val client = okhttp3.OkHttpClient.Builder()
+                    .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) null
+                    else resp.body?.byteStream()?.use { stream ->
+                        android.graphics.BitmapFactory.decodeStream(stream)
+                    }
+                }
+            }.getOrNull()
+            mainHandler.post {
+                if (posterLoadingPath == posterPath) posterLoadingPath = ""
+                if (bmp != null) {
+                    cachedPosterPath = posterPath
+                    cachedPoster = bmp
+                    /* 图到了：立刻补一次会话+通知（用户正在盯着岛看） */
+                    val st = PlaybackBridge.state
+                    if (st.active && st.posterPath == posterPath) {
+                        pushSessionState(st)
+                        notificationManager()?.notify(NOTIFICATION_ID, buildNotification(st))
+                        lastPosterPath = st.posterPath
+                    }
+                } else {
+                    android.util.Log.w("PlaybackService", "海报拉取失败 path=$posterPath")
                 }
             }
-        }.getOrNull()
-        cachedPosterPath = posterPath
-        cachedPoster = bmp
-        return bmp
+        }.apply { name = "poster-load"; start() }
     }
 
     private fun openPlayerIntent(): PendingIntent {

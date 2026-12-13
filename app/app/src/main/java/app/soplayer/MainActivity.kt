@@ -1066,18 +1066,44 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     onBack = { viewModel.onBackPressed() },
                     api = quark,
                     /*
-                     * 海报路径：fid → 绑定（目录级优先，文件级兜底）→ tmdbId → 元信息。
+                     * 海报路径：fid → 绑定 → tmdbId → 元信息。
                      *
-                     * 播放页不持有 ScrapeStore/MediaLibrary，由这里注入。
-                     * 元信息可能还没缓存（刚刮完还没拉详情）—— meta() 返回 null
-                     * 时给空串，通知退化为无图，不报错。
+                     * ## 为什么必须向上找父目录（真机踩到）
+                     *
+                     * 绑定是**目录级**的：`奥德赛` 这个目录绑到 tmdbId，
+                     * 而播放传进来的是**文件** fid。早先只查
+                     * loadFile(fid) 和 loadSeries(fid) 都命中不了，
+                     * 于是 tumdbId=0、海报永远空 —— 通知里只剩片名。
+                     *
+                     * 现在的查找顺序：
+                     *   ① 文件级绑定（单文件被单独认领的情况）
+                     *   ② 本 fid 是否是目录且已绑
+                     *   ③ 沿 DriveIndex 的父目录链往上找（最多 6 层），
+                     *      第一个已绑的目录就是它所属的作品
                      */
                     posterPathOf = { fid ->
                         runCatching {
                             val scrape = viewModel.scrape
-                            val tmdbId = scrape.store.loadFile(fid)?.tmdbId
-                                ?: scrape.store.loadSeries(fid)?.tmdbId
-                                ?: 0
+                            val idx = scrape.driveIndex
+
+                            fun boundTmdbOf(f: String): Int {
+                                scrape.store.loadFile(f)?.tmdbId?.takeIf { it > 0 }?.let { return it }
+                                scrape.store.loadSeries(f)?.tmdbId?.takeIf { it > 0 }?.let { return it }
+                                return 0
+                            }
+
+                            var tmdbId = boundTmdbOf(fid)
+                            if (tmdbId <= 0) {
+                                /* 沿父目录往上找，最多 6 层（深层分类目录） */
+                                var cur = idx.node(fid)?.parentFid.orEmpty()
+                                var depth = 0
+                                while (cur.isNotBlank() && cur != "0" && depth < 6) {
+                                    tmdbId = boundTmdbOf(cur)
+                                    if (tmdbId > 0) break
+                                    cur = idx.node(cur)?.parentFid.orEmpty()
+                                    depth++
+                                }
+                            }
                             if (tmdbId <= 0) "" else scrape.library.meta(tmdbId)?.posterPath.orEmpty()
                         }.getOrDefault("")
                     },

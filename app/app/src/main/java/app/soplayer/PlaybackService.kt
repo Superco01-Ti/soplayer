@@ -340,8 +340,10 @@ class PlaybackService : Service() {
         val bmp = runCatching {
             val req = okhttp3.Request.Builder().url(url).build()
             val client = okhttp3.OkHttpClient.Builder()
-                .connectTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+                /* 真机实测海报 CDN 首拉约 1.9 秒，3 秒太紧：放宽到 8 秒，
+                   慢网络下也能拉到；拉不到就先无图，下次状态推送再补。 */
+                .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) null

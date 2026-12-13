@@ -1064,6 +1064,8 @@ class WebData(
             fileName = title,
             sourceId = SourceRegistry.ONLINE_ID,
             embeddedPlaylist = embedded,
+            /* 在线源海报完整 URL：通知/灵动岛要用，绑定表里查不到。 */
+            posterUrl = posterUrl,
         )
         /* 记一条个人历史（按 workId 去重，保留最新元数据） */
         OnlineHistory.record(

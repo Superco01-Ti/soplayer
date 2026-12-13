@@ -190,7 +190,16 @@ fun VlcPlayerScreen(
      *  等它可用后在列表加载完成的 effect 里同步，见下方 playlist 加载段。）
      */
     LaunchedEffect(session.fid) {
-        val poster = runCatching { posterPathOf(session.fid) }.getOrDefault("")
+        /*
+         * 海报优先级：会话自带完整 URL（在线源）> 绑定查询（网盘/本机）。
+         *
+         * 在线源没有绑定表，posterUrl 只在建会话时有这一份；
+         * 统一在这里交汇，桥只认一种形态（完整 URL 或 TMDB 相对路径，
+         * Service 侧 posterBitmapSync 已兼容两种）。
+         */
+        val poster = session.posterUrl.ifBlank {
+            runCatching { posterPathOf(session.fid) }.getOrDefault("")
+        }
         if (poster.isNotBlank() || PlaybackBridge.state.posterPath.isNotBlank()) {
             PlaybackBridge.updateMeta(
                 title = displayName,
@@ -1384,7 +1393,9 @@ fun VlcPlayerScreen(
             },
             title = displayName,
             subtitle = session.resolution,
-            posterPath = runCatching { posterPathOf(session.fid) }.getOrDefault(""),
+            posterPath = session.posterUrl.ifBlank {
+                runCatching { posterPathOf(session.fid) }.getOrDefault("")
+            },
             hasNext = (playlist?.let { it.currentIndex + 1 in it.items.indices } == true),
             hasPrev = (playlist?.let { it.currentIndex - 1 in it.items.indices } == true),
         )

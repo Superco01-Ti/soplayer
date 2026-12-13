@@ -343,6 +343,14 @@ data class PlaySession(
      * 网盘源保持 null，维持原逻辑。
      */
     val embeddedPlaylist: List<Playlist.Item>? = null,
+    /**
+     * 完整海报 URL（可选）。
+     *
+     * 在线源没有绑定表可查，海报只在建会话时那个 `posterUrl` 里有，
+     * 不存进会话就丢了。网盘/本机源保持空串（海报路径走绑定查询）。
+     * 播放页优先用它，通知/灵动岛闭环用。
+     */
+    val posterUrl: String = "",
 ) {
     /** 画质摘要，直接显示给用户，例如 `1920×1080 · 2024kbps · 原画`。 */
     val qualityLabel: String

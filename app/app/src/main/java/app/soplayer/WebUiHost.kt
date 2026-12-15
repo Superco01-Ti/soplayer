@@ -474,6 +474,15 @@ fun WebUiHost(
                 wv.evaluateJavascript("window.$fn && window.$fn($arg);", null)
             }
         }
+        /*
+         * 刮削状态推送的稳定回调（每个 WebView 固定一个实例）。
+         *
+         * 多页面广播按这个对象的**身份**去重：同一 WebView 重载后再
+         * subscribeScrape 拿到的还是同一个 deliver，上层不会为它重复
+         * 起 collector。早先是每次 subscribe 现造 lambda 且全局只留
+         * 最后一个 collector —— 分类页一进就抢走首页的订阅（真机）。
+         */
+        val scrapeDeliver: (String) -> Unit = { json -> evalCallback("__onScrapeState", json) }
 
         return WebBridge(
             appContext = appCtx,
@@ -628,9 +637,7 @@ fun WebUiHost(
                 mainHandler.post { onBeginSave(title, shareUrl, size) }
             },
             /* 刮削状态：页面订阅后，每次状态变化推给 window.__onScrapeState */
-            onSubscribeScrape = {
-                subscribeScrapeState { json -> evalCallback("__onScrapeState", json) }
-            },
+            onSubscribeScrape = { subscribeScrapeState(scrapeDeliver) },
             onScrapeStateNow = { data?.scrapeStateNow() ?: "{}" },
             onAckScrape = { mainHandler.post { onAckScrape() } },
             onSaveTmdbKey = { key -> data?.saveTmdbKey(key) ?: "{}" },

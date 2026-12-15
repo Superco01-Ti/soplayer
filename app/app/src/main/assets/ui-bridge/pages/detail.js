@@ -150,8 +150,10 @@
     var syn = B.q('.synopsis, .overview, .intro');
     if (syn) syn.textContent = w.overview || '';
     var moreBtn = B.q('.more-btn');
-    if (moreBtn && (!w.overview || w.overview.length < 70)) {
-      moreBtn.style.display = 'none';
+    if (moreBtn) {
+      /* 元信息后来补齐时也要能重新显示「展开」—— 早先只隐藏不复原 */
+      if (!w.overview || w.overview.length < 70) moreBtn.style.display = 'none';
+      else moreBtn.style.display = '';
     }
   }
 
@@ -574,26 +576,65 @@
     });
   };
 
+  /*
+   * ==================== 应用 / 刷新作品详情 ====================
+   *
+   * ## 为什么抽成函数 + 订阅刮削状态（真机 bug）
+   *
+   * 详情页可能是在刮削进行中点开的（被识别的作品还只有占位标题，
+   * 海报 / 简介 / 演职员 / 集数都是空的），或者从「占位卡」点进来。
+   * 早先页面只加载一次：之后元信息到了也不会变，必须退出重进。
+   *
+   * 现在：首次加载与后续刷新共用 applyWorkDetail；
+   * 订阅刮削状态，推送时节流重查 workDetail，
+   * 数据真变了才重绘 —— 元信息到了，海报与各区块当场更新。
+   */
+  var lastDetailSig = '';
+  var lastProvidersSig = '';
+
+  function detailSigOf(w) {
+    return [w.title, w.originalTitle, w.posterPath, w.backdropPath,
+      w.overview, w.voteAverage, w.year, w.episodeCount,
+      (w.cast || []).length, (w.sources || []).length].join('|');
+  }
+
+  function providersSigOf(providers) {
+    try { return JSON.stringify(providers || []); } catch (e) { return String((providers || []).length); }
+  }
+
+  function applyWorkDetail(d, refresh) {
+    curWork = d.work;
+    curProviders = d.providers || [];
+    if (!refresh) selectedVariantIdx = 0; /* 换作品要重置版本选择 */
+    var st = curWork.isMovie ? 'movie' : (curWork.isVariety ? 'variety' : 'tv');
+    document.documentElement.setAttribute('data-state', st);
+    document.documentElement.setAttribute('data-kind', st);
+
+    renderHeroArt(curWork);
+    renderHeaderMeta(curWork);
+    renderCast(curWork);
+
+    var psig = providersSigOf(curProviders);
+    /*
+     * 刷新时选集数据没变 → 不碰来源/选集区：
+     * 保留用户正在看的季与版本选择（renderProvider 会重置到第一季）。
+     */
+    if (refresh && psig === lastProvidersSig) return;
+    lastProvidersSig = psig;
+    if (curProviders.length) {
+      renderSources(curWork, curProviders);
+      renderProvider(curWork, curProviders[0]);
+    } else {
+      renderEpisodesForSeason(curWork, { season: 1, episodes: [] });
+    }
+  }
+
   try {
     var d = JSON.parse(AndroidBridge.workDetail(parseInt(wid, 10)));
     if (d && d.ok && d.work) {
-      curWork = d.work;
-      curProviders = d.providers || [];
-      selectedVariantIdx = 0; /* 换作品要重置版本选择 */
-      var st = curWork.isMovie ? 'movie' : (curWork.isVariety ? 'variety' : 'tv');
-      document.documentElement.setAttribute('data-state', st);
-      document.documentElement.setAttribute('data-kind', st);
-
-      renderHeroArt(curWork);
-      renderHeaderMeta(curWork);
-      renderCast(curWork);
-
-      if (curProviders.length) {
-        renderSources(curWork, curProviders);
-        renderProvider(curWork, curProviders[0]);
-      } else {
-        renderEpisodesForSeason(curWork, { season: 1, episodes: [] });
-      }
+      lastDetailSig = detailSigOf(d.work);
+      lastProvidersSig = providersSigOf(d.providers || []);
+      applyWorkDetail(d, false);
     } else {
       /*
        * 有 work 参数但后端没这部作品（清数据 / 深链过期）——
@@ -604,6 +645,38 @@
   } catch (e) {
     showBlank('\u8bfb\u53d6\u4f5c\u54c1\u4fe1\u606f\u5931\u8d25\n\u8bf7\u7a0d\u540e\u91cd\u8bd5');
   }
+
+  /* ---- 元信息实时同步：刮削推送 → 节流重查 → 数据变了才重绘 ---- */
+  var refreshTimer = null;
+  function refreshWorkDetail() {
+    try {
+      var j = JSON.parse(AndroidBridge.workDetail(parseInt(wid, 10)));
+      if (!j || !j.ok || !j.work) return;
+      var sig = detailSigOf(j.work);
+      var psig = providersSigOf(j.providers || []);
+      if (sig === lastDetailSig && psig === lastProvidersSig) return;
+      lastDetailSig = sig;
+      applyWorkDetail(j, true);
+    } catch (e) {}
+  }
+
+  window.__onScrapeState = function (json) {
+    var s;
+    try { s = JSON.parse(json); } catch (e) { return; }
+    if (!s || !s.ok) return;
+    if (s.phase !== 'running' && s.phase !== 'done') return;
+    if (refreshTimer) return;
+    refreshTimer = setTimeout(function () {
+      refreshTimer = null;
+      refreshWorkDetail();
+    }, 700);
+  };
+
+  try { if (AndroidBridge.subscribeScrape) AndroidBridge.subscribeScrape(); } catch (e) {}
+  try {
+    /* 进页面时可能正刮到一半：补拉一次当前状态（推送可能在订阅前就过去了） */
+    if (AndroidBridge.scrapeStateNow) window.__onScrapeState(AndroidBridge.scrapeStateNow());
+  } catch (e) {}
 
   /*
    * ==================== 上滑收起海报，扩大下方信息可视区 ====================

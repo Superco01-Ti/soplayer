@@ -29,9 +29,21 @@
     if (!section) return;
     var box = section.querySelector('.rail-track, .rail-scroll, .scroll-x, .rail-body') || section;
     var firstCard = box.querySelector('a.mini, a.gcard, .mini, .gcard');
-    if (!firstCard) return;
-
-    var parent = firstCard.parentNode;
+    /*
+     * 锚点卡片不存在时**不能早退**。
+     *
+     * ## 清数据后重刮的场景（真机 bug）
+     *
+     * 新用户空数据进来时这个函数把占位卡摘掉、写进「这个分类下还没有内容」
+     * 的空态 —— 此后 `.rail-track` 里只剩 `.so-empty`，没有卡片了。
+     * 早先这里 `if (!firstCard) return;`：之后刮削每补完一部、状态推送
+     * 触发重绘，全都卡在这一行静默返回，横排永远停在空态 ——
+     * 直到重启重新加载页面（模板里的占位卡又回来了）才一次性全出来。
+     *
+     * 修法：没有卡片就拿外层容器当父节点（[box]），空态节点在下面
+     * 清理分支里会被顺手摘掉，数据到了照常把卡片填回去。
+     */
+    var parent = firstCard ? firstCard.parentNode : box;
     var live = [].slice.call(parent.children).filter(function (n) {
       return n.matches && n.matches('a.mini, a.gcard, .mini, .gcard');
     });

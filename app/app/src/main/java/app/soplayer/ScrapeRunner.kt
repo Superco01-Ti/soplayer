@@ -1075,6 +1075,83 @@ class ScrapeRunner(
     }
 
     /**
+     * 接受 AI 提议后，为**刚写入绑定**的作品补拉元信息。
+     *
+     * ## 为什么必须单独补（真机 bug）
+     *
+     * 整轮刮削里 `fillMissingMeta` 跑在「AI 生成提议之后、用户确认之前」：
+     * 那时新提议指向的 tmdbId 还没写入绑定表，missingMeta 看不到它们。
+     * 用户点「接受」后绑定才落盘 —— 这些新作品从没拉过 TMDB 详情，
+     * 海报墙只剩占位无图，要等下一次整轮刮削才补上，看起来就是
+     * 「刮削完图片没马上出来」。
+     *
+     * 这里只对传入的 tmdbId 补缺：每补完一条推一次 Scanning 进度，
+     * 页面照常按 running 节流重绘（海报一张张冒出来）；
+     * 全部补完推 Done 让提示条复位，数据已齐的不重复请求。
+     */
+    fun fillMetaForIds(tmdbIds: Collection<Int>) {
+        val wanted = tmdbIds.filter { it > 0 }.toSet()
+        if (wanted.isEmpty()) return
+        val tmdb = components.tmdb ?: return
+        scope.launch {
+            val lastProgress = java.util.concurrent.atomic.AtomicReference<State?>(null)
+            try {
+                val missing = components.library
+                    .missingMeta(components.store.allSeries(), components.store.allFiles())
+                    .filter { it.first in wanted }
+                if (missing.isEmpty()) return@launch
+                val total = missing.size
+                val done = java.util.concurrent.atomic.AtomicInteger(0)
+                val gate = Semaphore(META_CONCURRENCY)
+                fun publish(scanned: Int) {
+                    val st = State.Scanning(
+                        LibraryScanner.Progress(scanned, total, "正在补全海报与简介…", 0)
+                    )
+                    lastProgress.set(st)
+                    _state.value = st
+                }
+                publish(0)
+                coroutineScope {
+                    missing.map { (tmdbId, mediaType) ->
+                        async(Dispatchers.IO) {
+                            gate.withPermit {
+                                try {
+                                    val detail = tmdb.detail(tmdbId, mediaType)
+                                    if (detail != null) {
+                                        components.library.putMeta(MediaLibrary.metaOf(detail))
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    android.util.Log.w("Scrape", "补元信息 $tmdbId 失败：${e.message}")
+                                }
+                                publish(done.incrementAndGet())
+                            }
+                        }
+                    }.awaitAll()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("Scrape", "接受提议后补元信息失败：${e.message}", e)
+            } finally {
+                /*
+                 * 只在状态仍是我们最后一帧进度时复位 Done ——
+                 * 若中途用户又点了新一轮刮削，不能把新状态盖掉。
+                 */
+                if (_state.value === lastProgress.get()) {
+                    _state.value = State.Done(
+                        mode = ScrapeMode.AI,
+                        dirs = 0,
+                        works = countWorks(),
+                        message = "已补全海报与简介",
+                    )
+                }
+            }
+        }
+    }
+
+    /**
      * TMDB 信息补全（「重新识别」的真正语义）。
      *
      * ## 三件事（Master 2026-11-24 明确）

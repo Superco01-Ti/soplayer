@@ -1600,6 +1600,15 @@ class WebData(
         var skippedUnverified = 0
         val changed = JSONArray()
         val now = System.currentTimeMillis()
+        /*
+         * 这次接受动作新绑定到的 tmdbId。
+         *
+         * 它们在整轮刮削的 fillMissingMeta 之后才写进绑定表 ——
+         * 当时没有绑定所以没人给它们拉过 TMDB 详情。
+         * 接受完要立刻补（见下方 fillMetaForIds），否则新作品
+         * 只有占位无海报，要等下次整轮刮削才出现。
+         */
+        val touchedTmdbIds = LinkedHashSet<Int>()
 
         for (i in picked) {
             val p = pending.getOrNull(i) ?: continue
@@ -1684,6 +1693,7 @@ class WebData(
                             )
                         )
                         applied++
+                        touchedTmdbIds.add(p.tmdbId)
                         changed.put(JSONObject().apply {
                             put("fid", fid)
                             put("action", if (p.kind == ScrapeTools.GroupProposal.Kind.REBIND) "rebind" else "merge")
@@ -1708,6 +1718,16 @@ class WebData(
         val acceptedProps = picked.mapNotNull { pending.getOrNull(it) }
         viewModel.scrapeRunner.forgetAcceptedProposals(acceptedProps)
         viewModel.scrapeRunner.clearProposals()
+        /*
+         * 新绑定 / 改绑到的作品立刻补元信息（海报 / 简介）。
+         *
+         * fillMissingMeta 在整轮刮削里跑在用户确认之前，新 tmdbId 那时
+         * 还没绑定所以没被补过。这里后台补并在每条完成后推进度，
+         * 页面照常节流重绘，海报会一张张出现。
+         */
+        if (touchedTmdbIds.isNotEmpty()) {
+            viewModel.scrapeRunner.fillMetaForIds(touchedTmdbIds)
+        }
 
         JSONObject().apply {
             put("ok", true)

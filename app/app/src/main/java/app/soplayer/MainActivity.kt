@@ -453,9 +453,27 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
      * 页面重新订阅时要先取消旧的 —— 否则每进一次媒体库就多一个
      * collector 往同一个 WebView 推状态，重复且泄漏。
      */
-    val scrapeCollector = remember { androidx.compose.runtime.mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    /*
+     * 刮削状态订阅表：每个订阅它的 WebView 一条 collector
+     * （见下面的 subscribeScrapeState 处理）。
+     *
+     * ## 为什么是表不是单个 Job（真机 bug）
+     *
+     * 早先只留一个 collector：谁后订阅就取消前一个 —— 首页预加载时
+     * 订阅了，切去「全部」分类页后订阅被抢走，回首页再点刮削时
+     * 推送全发往分类页，首页从不重绘（海报看不到流式出现）。
+     *
+     * 键是 WebUiHost 里每个 WebView 固定的 deliver 回调对象（按身份），
+     * 值是该订阅的 Job。同一 WebView 重载重复订阅时按同一个 deliver 去重。
+     */
+    val scrapeCollectors = remember {
+        java.util.concurrent.ConcurrentHashMap<(String) -> Unit, kotlinx.coroutines.Job>()
+    }
     DisposableEffect(Unit) {
-        onDispose { scrapeCollector.value?.cancel() }
+        onDispose {
+            scrapeCollectors.values.forEach { it.cancel() }
+            scrapeCollectors.clear()
+        }
     }
 
     var busyText by remember { mutableStateOf<String?>(null) }
@@ -1481,12 +1499,33 @@ private fun AppRoot(viewModel: AppViewModel, initialKeyword: String = "") {
                     },
                     onCancelScrape = { viewModel.scrapeRunner.cancel() },
                     onAckScrape = { viewModel.scrapeRunner.acknowledgeTerminal() },
+                    /*
+                     * 刮削状态订阅：**多页面各自订阅，互不抢占**。
+                     *
+                     * ## 真机 bug（清数据后重刮看不到海报刷新）
+                     *
+                     * 早先只有一个全局 collector：谁后调 subscribeScrape
+                     * 就 cancel 掉前一个。首页预加载时订阅了；用户切去
+                     * 「全部」分类页（同一个 home.js，另一支订阅）后，
+                     * 订阅被分类页抢走 —— 之后在首页点刮削，推送全发往
+                     * 分类页，首页再也不重绘，直到重启重新加载页面。
+                     *
+                     * 现在按 deliver 身份（每个 WebView 一个稳定实例）各建一条
+                     * collector，状态变化广播到所有已订阅页面；同一 WebView
+                     * 重复订阅（页面重载）不重复起，只补推当前状态。
+                     */
                     subscribeScrapeState = { deliver ->
-                        scrapeCollector.value?.cancel()
-                        scrapeCollector.value = scope.launch {
-                            viewModel.scrapeRunner.state.collect { st ->
-                                deliver(webData.scrapeState(st))
+                        val existing = scrapeCollectors[deliver]
+                        if (existing != null && existing.isActive) {
+                            /* 已订阅过：立刻补推当前状态，让刚重载的页面跟上 */
+                            scope.launch { deliver(webData.scrapeState(viewModel.scrapeRunner.state.value)) }
+                        } else {
+                            val job = scope.launch {
+                                viewModel.scrapeRunner.state.collect { st ->
+                                    deliver(webData.scrapeState(st))
+                                }
                             }
+                            scrapeCollectors[deliver] = job
                         }
                     },
                     onBeginSave = { title, shareUrl, sizeBytes ->
